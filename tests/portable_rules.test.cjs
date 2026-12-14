@@ -4,6 +4,31 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
 
+test('minimum recovery progress uses confirmed fills and yields to emergency controls',async()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../frontend/portable.html'),'utf8');
+  const elements=new Map();const element=id=>{if(!elements.has(id))elements.set(id,{});return elements.get(id)};
+  const m={original_units:70,added_units:0,exited_units:0,current:{units:80,reduce_only:false}};
+  const s={status:'recovering_exposure',stop_requested:true,deferred_rules_recovery:true,lots:[],config:{market:'openai'},
+    pending:{action:'close',minimum_recovery:m}};
+  const ctx=vm.createContext({document:{getElementById:element,querySelectorAll:()=>[]},setInterval(){},
+    fetch:async(url,opts)=>{assert.ok(!opts?.method);return {json:async()=>({ok:true,data:{view:{snapshot:s}}})}}});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../frontend/glass-ui.js'),'utf8'),ctx);
+  vm.runInContext(html.match(/<script>\s*([\s\S]*?)<\/script>/)[1],ctx);
+  await ctx.refresh();
+  assert.match(element('summary').textContent,/正在配平/);
+  assert.match(element('control-status').textContent,/原差额 0\.007 份.*补入 0 份.*临时补单.*不会重发/);
+  s.deferred_rules_recovery=false;
+  m.current={units:150,reduce_only:true};m.added_units=80;m.exited_units=30;
+  assert.match(ctx.controlStateText(s),/补入 0\.008 份.*已平 0\.003 份.*合并平仓.*不会重发/);
+  m.current=null;s.status='needs_attention';s.reason='剩余金额不足';
+  assert.match(ctx.controlStateText(s),/剩余金额不足/);
+  s.config.market='anth';m.original_units=700;
+  assert.match(ctx.controlStateText(s),/原差额 0\.007 份/);
+  s.status='closing';s.close_requested=true;s.emergency_exit={remaining_units:[700,0]};
+  assert.match(ctx.controlStateText(s),/紧急平仓.*5%/);
+  assert.doesNotMatch(ctx.controlStateText(s),/临时补/);
+});
+
 test('stop and close receipts remain distinct from completed execution, even during slow commands',async()=>{
   const html=fs.readFileSync(path.join(__dirname,'../frontend/portable.html'),'utf8');
   const elements=new Map();const element=id=>{if(!elements.has(id))elements.set(id,{});return elements.get(id)};

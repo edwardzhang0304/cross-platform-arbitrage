@@ -84,7 +84,20 @@ impl Bucket {
 struct Attribution {
     complete: bool,
     groups: BTreeMap<String, [Bucket; 2]>,
+    minimum: MinimumExposure,
     unallocated: Decimal,
+}
+
+/// A minimum-size top-up is temporary Entropy exposure inside a single close,
+/// never another lot. Keep its cash and settlement shares separate even when
+/// the original lot was only partially closed. At most one operation is active.
+#[derive(Default)]
+struct MinimumExposure {
+    operation: String,
+    emergency: bool,
+    units: i64,
+    cash: Decimal,
+    funding: Decimal,
 }
 
 fn owns(order: &str, operation: &str) -> bool {
@@ -120,8 +133,9 @@ fn attribute_with_reservation(s: &Snapshot, allow_unsent_close: bool) -> Attribu
         // Without venue sequence numbers, a fill in the settlement millisecond is ambiguous.
         let boundary_ambiguous = fills[cursor..].iter().take_while(|x| x.time_ms == f.time_ms)
             .any(|x| x.venue == f.venue);
-        let total = other[i].units + result.groups.values().map(|b| b[i].units).sum::<i64>();
-        let mixed = result.groups.values().map(|b| b[i].units).chain([other[i].units])
+        let extra = if f.venue == Venue::Entropy { result.minimum.units } else { 0 };
+        let total = other[i].units + extra + result.groups.values().map(|b| b[i].units).sum::<i64>();
+        let mixed = result.groups.values().map(|b| b[i].units).chain([other[i].units, extra])
             .any(|u| u != 0 && u.signum() != total.signum());
         if f.amount.is_zero() { continue; }
         if boundary_ambiguous || total == 0 || mixed {
@@ -133,11 +147,17 @@ fn attribute_with_reservation(s: &Snapshot, allow_unsent_close: bool) -> Attribu
             .map(|(id, b)| (id.clone(), b[i].units.abs())).collect();
         let mut left = f.amount;
         for (n, (id, units)) in active.iter().enumerate() {
-            let part = if n + 1 == active.len() && other[i].units == 0 { left }
+            let part = if n + 1 == active.len() && other[i].units == 0 && extra == 0 { left }
                 else { f.amount * Decimal::from(*units) / Decimal::from(total.abs()) };
             let bucket = &mut result.groups.get_mut(id).unwrap()[i];
             bucket.total += part;
             bucket.remaining += part;
+            left -= part;
+        }
+        if extra != 0 {
+            let part = if other[i].units == 0 { left }
+                else { f.amount * Decimal::from(extra.abs()) / Decimal::from(total.abs()) };
+            result.minimum.funding += part;
             left -= part;
         }
         other[i].total += left;
@@ -146,6 +166,7 @@ fn attribute_with_reservation(s: &Snapshot, allow_unsent_close: bool) -> Attribu
     for f in &fills[cursor..] {
         apply_fill(f, s, &ids, &mut result, &mut other, &mut closed_used);
     }
+    if result.minimum.units != 0 { result.complete = false; }
     for i in 0..2 {
         let total = other[i].units + result.groups.values().map(|b| b[i].units).sum::<i64>();
         if total != s.positions[i].units { result.complete = false; }
@@ -166,6 +187,7 @@ fn attribute_with_reservation(s: &Snapshot, allow_unsent_close: bool) -> Attribu
 // pre-submit profit check must use the same funding as candidate selection.
 fn unsent_close(s: &Snapshot) -> bool {
     s.pending.as_ref().is_some_and(|p| p.action == Action::Close
+        && p.minimum_recovery.is_none()
         && p.first.is_none() && p.hedge.is_none() && p.repair.is_none()
         && p.align_close.is_none() && p.unwind_hedge.is_none()
         && p.first_filled == 0 && p.hedge_filled == 0 && p.repair_filled == 0
@@ -202,7 +224,41 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
     other: &mut [Bucket; 2], used: &mut BTreeMap<(String, usize), i64>) {
     let i = f.venue.index();
     let cash = -s.config.quantity(f.units) * f.price * Decimal::from(f.side.sign()) - f.fee;
-    let forced=s.emergency_fill_allocations.get(&format!("{:?}:{}",f.venue,f.id));
+    let key = format!("{:?}:{}", f.venue, f.id);
+    let forced = s.emergency_fill_allocations.get(&key);
+    let minimum = f.order_id.rsplit_once("-v2-min-");
+    if let Some((op, phase)) = minimum {
+        let (kind, attempt) = phase.split_once('-').unwrap_or_default();
+        let add = kind == "add";
+        let extra = &mut result.minimum;
+        if f.venue != Venue::Entropy || op.is_empty() || !matches!(kind, "add" | "exit")
+            || !attempt.parse::<u64>().is_ok_and(|n| n > 0)
+            || s.fill_opening.get(&key) != Some(&add)
+            || (forced.is_none() && !s.closed_lot_allocations.contains_key(op))
+            || (extra.units != 0 && (extra.operation != op || extra.emergency != forced.is_some()))
+        {
+            result.complete = false;
+            return;
+        }
+        if add {
+            if forced.is_some_and(|a| !a.is_empty())
+                || (extra.units != 0 && extra.units.signum() != f.side.sign()) {
+                result.complete = false;
+                return;
+            }
+            extra.operation = op.to_owned();
+            extra.emergency = forced.is_some();
+            extra.units += f.units * f.side.sign();
+            extra.cash += cash;
+            return;
+        }
+        // An unfilled top-up may become unnecessary after prices recover.
+        // Without an actual add, the exit must fit the original allocations.
+        if extra.units != 0 && extra.units.signum() != -f.side.sign() {
+            result.complete = false;
+            return;
+        }
+    }
     if let Some(id) = ids.iter().find(|id| forced.is_none() && owns(&f.order_id, id)) {
         let b = &mut result.groups.get_mut(id).unwrap()[i];
         b.opening_units += f.units * f.side.sign();
@@ -221,7 +277,11 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
             skip = (skip - a.units).max(0);
             let take = left.min(available);
             if take > 0 {
-                let b = &mut result.groups.get_mut(&a.lot_id).unwrap()[i];
+                let Some(buckets) = result.groups.get_mut(&a.lot_id) else {
+                    result.complete = false;
+                    return;
+                };
+                let b = &mut buckets[i];
                 if b.units == 0 || b.units.signum() == f.side.sign() || take > b.units.abs() {
                     result.complete = false;
                 }
@@ -235,8 +295,25 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 left -= take;
             }
         }
-        *offset += f.units;
-        if left > 0 { if forced.is_none() {result.complete = false;} other[i].fill(left * f.side.sign()); }
+        *offset += f.units - left;
+        if left > 0 {
+            // Original allocations are consumed first. Only the excess of
+            // this same close (or its emergency takeover) offsets the top-up.
+            let extra = &mut result.minimum;
+            let takeover = extra.emergency && forced.is_some()
+                && s.closed_lot_allocations.keys().any(|id| owns(&f.order_id, id));
+            if f.venue == Venue::Entropy && extra.units != 0 && (minimum.is_some() || takeover) {
+                if extra.units.signum() != -f.side.sign() || left > extra.units.abs() {
+                    result.complete = false;
+                    return;
+                }
+                extra.units += left * f.side.sign();
+                extra.cash += cash_left;
+            } else {
+                if forced.is_none() || minimum.is_some() { result.complete = false; }
+                other[i].fill(left * f.side.sign());
+            }
+        }
     } else {
         other[i].fill(f.units * f.side.sign());
     }
@@ -253,7 +330,7 @@ fn closed_net_profit(s: &Snapshot, a: &Attribution) -> Option<Decimal> {
     // Old ledgers may count closed groups without retaining their allocation records.
     let complete_groups = closed.keys().filter(|id| !s.lots.iter().any(|l| l.id == **id)).count();
     if (complete_groups as u64) < s.closed_groups { return None; }
-    let mut net = Decimal::ZERO;
+    let mut net = a.minimum.cash + a.minimum.funding;
     for (id, closed_units) in closed {
         let remaining = s.lots.iter().find(|l| l.id == id).map_or(0, |l| l.units);
         let original = remaining.checked_add(closed_units)?;
@@ -281,6 +358,8 @@ struct CacheKey {
     records: usize,
     ids: usize,
     fills: usize,
+    fill_sides: usize,
+    emergency_allocations: usize,
     closes: usize,
     lots: Vec<(String, i64)>,
     units: [i64; 2],
@@ -297,6 +376,7 @@ impl AccountingCache {
     pub fn report(&mut self, s: &Snapshot, books: &[Book; 2], now: u64) -> NetProfitAccounting {
         let key = CacheKey { records: s.funding_records.len(), ids: s.funding_ids.len(),
             fills: s.fills.len(), closes: s.closed_lot_allocations.len(),
+            fill_sides: s.fill_opening.len(), emergency_allocations: s.emergency_fill_allocations.len(),
             lots: s.lots.iter().map(|l| (l.id.clone(), l.units)).collect(),
             units: s.positions.each_ref().map(|p| p.units),
             funding: s.positions.each_ref().map(|p| p.funding),

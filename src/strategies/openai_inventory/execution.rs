@@ -7,6 +7,8 @@ use rust_decimal::Decimal;
 pub(super) mod entry_hedge_retry;
 #[path = "minimum_close.rs"]
 mod minimum_close;
+#[path = "minimum_recovery.rs"]
+pub(crate) mod minimum_recovery;
 pub(crate) use minimum_close::{legal_reduction, minimum_close_resume_eligible, repair_ready};
 #[cfg(test)]
 #[path = "minimum_recovery_tests.rs"]
@@ -18,7 +20,7 @@ pub(super) const REPAIR_RETRY_DELAY_MS: u64 = 3_000;
 pub const RECOVERY_INITIAL_SLIPPAGE_BPS: u32 = 2;
 pub const RECOVERY_MAX_SLIPPAGE_BPS: u32 = 5;
 /// Read-only capability used to verify that a user-requested reload took effect.
-pub const RESIDUAL_RECOVERY_VERSION: u32 = 5;
+pub const RESIDUAL_RECOVERY_VERSION: u32 = 6;
 pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
     let legacy = InventoryConfig::default();
     let config = config.unwrap_or(&legacy);
@@ -27,7 +29,7 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "step_slippage_bps":1,"max_slippage_bps":RECOVERY_MAX_SLIPPAGE_BPS,
         "unknown_order_action":"lookup_only",
         "close_alignment":"remaining_original_close_budget",
-        "minimum_order_failure":"wait_for_legal_verified_close",
+        "minimum_order_failure":"verified_single_topup_then_reduce",
         "entry_hedge_retry":{"retry_interval_ms":3000,"initial_slippage_bps":config.entry_slippage(),
             "slippage_bps":(1..=4).map(|attempt|entry_hedge_retry::slippage(config,attempt)).collect::<Vec<_>>(),
             "after_exhaustion":"reduce_unpaired_exposure","unknown_order_action":"lookup_only"}})
@@ -82,7 +84,7 @@ fn price_unavailable(e:&anyhow::Error)->bool {matches!(e.to_string().as_str(),
 // A terminal failure can be retried; an unknown request must only be looked up.
 fn recovery_phase(s: &Snapshot) -> Option<RecoveryPhase> {
     let p = s.pending.as_ref()?;
-    if !p.first_terminal { return None; }
+    if p.minimum_recovery.is_some() || !p.first_terminal { return None; }
     if s.reason == RESIDUAL_HALT && p.hedge_terminal && p.repair_terminal
         && p.align_close.as_ref().is_none_or(|_| p.align_close_terminal)
         && p.unwind_hedge.as_ref().is_none_or(|_| p.unwind_hedge_terminal
@@ -137,6 +139,7 @@ pub fn resume_terminal_repair(
             && p.unwind_hedge.as_ref().is_none_or(|_| p.unwind_hedge_terminal),
         "paired legs are not terminal"
     );
+    ensure!(p.minimum_recovery.is_none(), "minimum close owns recovery");
     ensure!(p.repair_terminal, "repair outcome is not terminal");
     let residual = p.first_filled - p.paired_filled() - p.repair_filled;
     ensure!(residual > 0, "no residual exposure requires repair");
@@ -627,6 +630,7 @@ pub(super) async fn advance_with_hedge_evidence(
     s:&mut Snapshot, store:&mut Store, workers:&[AccountWorker;2], books:&[Book;2],
     now:u64, accounts:Option<&[AccountEvidence;2]>,
 ) -> Result<()> {
+    ensure!(!minimum_recovery::active(s), "minimum close owns recovery");
     if (s.paused || s.stop_requested || s.close_requested || s.loss_stop.is_some() || s.automatic_entry_pause.is_some())
         && cancel_unsent_entry(s) {
         store.commit(s, now, "unsent_entry_cancelled")?;
@@ -1058,6 +1062,7 @@ pub async fn recheck_timed_out(
         .pending
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("missing pending request"))?;
+    ensure!(p.minimum_recovery.is_none(), "minimum close owns recovery");
     let (which, r) = if !p.first_terminal {
         (0, p.first.as_ref())
     } else if p.align_close.is_some() && !p.align_close_terminal {

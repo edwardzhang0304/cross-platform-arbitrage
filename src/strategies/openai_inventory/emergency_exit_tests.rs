@@ -31,7 +31,7 @@ async fn manual_emergency_bypasses_strategy_halts_and_flattens_both_markets() {
 use super::venue::{VenueBackend,BoxFuture};
 use std::sync::Mutex;
 #[derive(Default)]
-struct Faults { account_down:bool, unknown:bool, lose_ack:bool, cap:Option<i64>, wrong_account:bool, stale:bool, lookups:usize, accounts:usize, lookup_error:bool, unknown_submission:bool }
+struct Faults { account_down:bool, unknown:bool, lose_ack:bool, cap:Option<i64>, wrong_account:bool, stale:bool, lookups:usize, accounts:usize, lookup_error:bool, unknown_submission:bool, proof:Option<venue::LookupEvidence> }
 struct Backend {inner:PaperBackend,faults:Arc<Mutex<Faults>>,sent:Arc<Mutex<Vec<OrderRequest>>>,deferred:Option<OrderRequest>}
 impl VenueBackend for Backend {
  fn submit(&mut self,mut r:OrderRequest)->BoxFuture<'_,OrderResult> {Box::pin(async move {
@@ -43,6 +43,10 @@ impl VenueBackend for Backend {
     if lost {anyhow::bail!("synthetic acknowledgement lost after fill");}
     Ok(result)
  })}
+ fn lookup_reconciled(&mut self,r:OrderRequest,proof:venue::LookupEvidence)->BoxFuture<'_,OrderResult>{
+    self.faults.lock().unwrap().proof=Some(proof);
+    self.lookup(r)
+ }
  fn lookup(&mut self,r:OrderRequest)->BoxFuture<'_,OrderResult>{Box::pin(async move {
     self.faults.lock().unwrap().lookups+=1;
     if self.faults.lock().unwrap().lookup_error {anyhow::bail!("synthetic info quota unavailable");}
@@ -205,6 +209,70 @@ async fn prior_close_rollback_opening_is_not_misattributed_as_a_lot_close() {
  assert!(f.s.emergency_fill_allocations["Entropy:unwind-previous"].is_empty());
  let report=accounting::AccountingCache::default().report(&f.s,&f.books.read().unwrap(),crate::domain::now_ms());
  assert!(report.closed_net_profit.is_some());
+}
+
+#[tokio::test]
+async fn emergency_takes_over_unknown_minimum_order_and_reconciles_after_restart() {
+    for lost_exit in [false,true] {
+        let mut f=Fixture::new(MarketPair::Openai,Some(Action::Close),true).await;
+        let now=crate::domain::now_ms();
+        {
+            let mut books=f.books.write().unwrap();
+            books[1].bids[0].price=1415.into();
+            books[1].asks[0].price=1416.into();
+        }
+        let add=OrderRequest{id:"blocked-v2-min-add-1".into(),venue:Venue::Entropy,side:Side::Buy,
+            units:80,limit:1416.into(),arrival_mid:None,reduce_only:false,created_ms:now,
+            expires_ms:now+5000,signed_expires_ms:None};
+        let exit=OrderRequest{id:"blocked-v2-min-exit-1".into(),side:Side::Sell,units:150,
+            limit:1415.into(),reduce_only:true,..add.clone()};
+        let unknown=if lost_exit {
+            let result=f.workers[1].submit(add.clone()).await.unwrap();
+            assert_eq!(result.fills[0].units,80);
+            for fill in result.fills {f.s.record_fill(&fill,None).unwrap();}
+            exit
+        } else {add.clone()};
+        let recovery=f.s.pending.as_mut().unwrap().minimum_recovery.get_or_insert_with(Default::default);
+        recovery.original_units=70;
+        recovery.add_attempts=1;
+        recovery.exit_attempts=u32::from(lost_exit);
+        recovery.added_units=if lost_exit {80}else{0};
+        recovery.current=Some(unknown.clone());
+        f.faults[1].lock().unwrap().lose_ack=true;
+        assert!(f.workers[1].submit(unknown.clone()).await.is_err());
+        // Keep the paper execution timestamps ordered independently of the
+        // random emergency id used as a tie breaker in accounting replay.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        f.sent[1].lock().unwrap().clear();
+        f.faults[1].lock().unwrap().unknown=true;
+        f.s.emergency_exit=None;
+        emergency_exit::latch(&mut f.s,now).unwrap();
+        f.step().await;
+        f.reload();
+        let journal=f.s.emergency_exit.as_ref().unwrap();
+        assert_eq!(journal.remaining_units,[Some(0),Some(0)]);
+        assert!(journal.completed_ms.is_none());
+        assert_eq!(journal.prior.iter().filter(|o|!o.terminal).map(|o|&o.request.id).collect::<Vec<_>>(),vec![&unknown.id]);
+        assert_eq!(f.sent[1].lock().unwrap()[0].units,if lost_exit {30}else{180});
+        let proof=f.faults[1].lock().unwrap().proof.clone().unwrap();
+        assert_eq!(proof.request_id,unknown.id);
+        assert_eq!(proof.position_units,if lost_exit {150}else{-80});
+        assert!(proof.known_fills.iter().any(|fill|fill.order_id==journal.orders.iter()
+            .find(|o|o.request.venue==Venue::Entropy).unwrap().request.id));
+        assert_eq!(proof.known_fills.iter().any(|fill|fill.order_id==add.id),lost_exit);
+        f.faults[1].lock().unwrap().unknown=false;
+        f.next_lookup();f.step().await;f.step().await;
+        assert!(!emergency_exit::active(&f.s),"{:?}",f.s.emergency_exit);
+        assert!(f.s.pending.is_none() && f.s.positions.iter().all(|p|p.units==0));
+        assert_eq!([f.count(0),f.count(1)],[1,1]);
+        assert!(f.sent[1].lock().unwrap().iter().all(|r|r.reduce_only));
+        assert_eq!(f.s.fills.values().filter(|fill|fill.order_id==add.id).count(),1);
+        let report=accounting::AccountingCache::default().report(&f.s,&f.books.read().unwrap(),crate::domain::now_ms());
+        let cash=f.s.fills.values().map(|fill|
+            -f.s.config.quantity(fill.units)*fill.price*Decimal::from(fill.side.sign())-fill.fee
+        ).sum::<Decimal>();
+        assert_eq!(report.closed_net_profit,Some(cash));
+    }
 }
 
 #[test]

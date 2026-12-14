@@ -180,6 +180,7 @@ impl InventoryService {
             let mut timeout_operation = String::new();
             let mut order_lookup_note = String::new();
             let mut last_repair_check = 0;
+            let mut minimum_backoff = ReadBackoff::default();
             let mut last_emergency_poll = 0;
             let mut emergency_accounts: [Option<AccountEvidence>;2] = [None,None];
             loop {
@@ -289,7 +290,21 @@ impl InventoryService {
                             }
                             let operation=state.pending.as_ref().map(|p|p.id.as_str()).unwrap_or_default();
                             if operation!=timeout_operation {timeout_operation=operation.to_string();timeout_lookup=ReadBackoff::default();}
-                            if state.pending.is_some() && state.status==Status::NeedsAttention
+                            let minimum=execution::minimum_recovery::active(&state)
+                                || execution::minimum_recovery::candidate(&state,&current,now);
+                            let unresolved_minimum=state.pending.as_ref().and_then(|p|p.minimum_recovery.as_ref())
+                                .is_some_and(|m|m.current.is_some());
+                            if minimum && (minimum_backoff.due(now) || unresolved_minimum) {
+                                if minimum_backoff.due(now) {
+                                    minimum_backoff.defer(now,true);
+                                    let progress=execution::minimum_recovery::advance(
+                                        &mut state,&mut store,&workers,&books,&mut accounts,&mut order_lookup_note).await?;
+                                    if progress {minimum_backoff=ReadBackoff::default();} else {
+                                        minimum_backoff.after_ms=crate::domain::now_ms().saturating_add(execution::REPAIR_RETRY_DELAY_MS);
+                                    }
+                                    if progress {last_accounts=0;}
+                                }
+                            } else if !minimum && state.pending.is_some() && state.status==Status::NeedsAttention
                                 && state.reason.starts_with("order unresolved past execution deadline")
                                 && timeout_lookup.due(now) {
                                 let fill_count=state.fills.len();
@@ -330,7 +345,7 @@ impl InventoryService {
                                         order_lookup_note=format!("entry hedge retry account check: {error:#}");
                                     }
                                 }
-                            } else if state.pending.is_some() && state.status!=Status::NeedsAttention {
+                            } else if !minimum && state.pending.is_some() && state.status!=Status::NeedsAttention {
                                 execution::advance(&mut state,&mut store,&workers,&current,now).await?;
                                 last_accounts=0;
                             } else if now.saturating_sub(last_repair_check)>=execution::REPAIR_RETRY_DELAY_MS
@@ -384,6 +399,9 @@ impl InventoryService {
                                         funding_warning.clear();next.funding_synced_ms=now;store.commit(&next,now,"funding_reconciled")?;state=next;
                                     }else {funding_warning="资金费同步暂不可用，等待重新核验".into();}
                                 }
+                                // During a terminal minimum wait, keep funds, funding and loss
+                                // valuation current, without activating the ordinary strategy.
+                                if minimum {return Ok(());}
                                 let mismatch=accounts.as_ref().is_some_and(|a|state.assert_reconciled(a).is_err());
                                 let recovery_due=state.recovery_after_ms.is_some_and(|t|now>=t);
                                 let mut fresh_recovery_evidence=false;

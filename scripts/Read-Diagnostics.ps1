@@ -56,6 +56,7 @@ function Request-View($r) {
 function Pending-View($p) {
   if ($null -eq $p) { return $null }
   $r=[ordered]@{}
+  $m=$p.minimum_recovery
   foreach ($phase in @('first','hedge','repair','align_close','unwind_hedge')) { $r[$phase]=Request-View $p.$phase }
   return [ordered]@{
     operation_ref=(Ref $p.id); action=$p.action; level=$p.level; min_entry_spread=$p.min_entry_spread; created_ms=$p.created_ms; requested_units=$p.requested_units
@@ -66,6 +67,11 @@ function Pending-View($p) {
     close_lot_ref=(Ref $p.close_lot_id); close_allocations=@($p.close_allocations | Where-Object { $null -ne $_ } | ForEach-Object { [ordered]@{lot_ref=(Ref $_.lot_id); units=$_.units} })
     failed=$p.failed; repair_attempt=$p.repair_attempt; repair_retry_after_ms=$p.repair_retry_after_ms
     recovery_slippage_bps=$p.recovery_slippage_bps; recovery_wait_reason=(SafeText $p.recovery_wait_reason)
+    minimum_recovery=$(if ($null -ne $m) { [ordered]@{
+      original_units=$m.original_units; added_units=$m.added_units; exited_units=$m.exited_units
+      add_attempts=$m.add_attempts; exit_attempts=$m.exit_attempts; add_blocked=$m.add_blocked; current=(Request-View $m.current)
+      retry_after_ms=$m.retry_after_ms; last_fill_ms=$m.last_fill_ms; reason=(SafeText $m.reason)
+    } })
     entry_hedge_retry=$(if ($null -ne $p.entry_hedge_retry) { [ordered]@{attempt=$p.entry_hedge_retry.attempt; after_ms=$p.entry_hedge_retry.after_ms; abandoned=$p.entry_hedge_retry.abandoned; reason=(SafeText $p.entry_hedge_retry.reason)} })
     quote_wait_started_ms=$p.quote_wait_started_ms; requests=$r
   }
@@ -88,7 +94,13 @@ function Snapshot-View($s) {
   $fills=@($s.fills.PSObject.Properties.Value)
   $from=if ($null -ne $s.pending) { [long]$s.pending.created_ms-300000 } else { [long]0 }
   $to=if ($null -ne $s.pending) { [long]$s.pending.created_ms+600000 } else { [long]::MaxValue }
-  $selected=@($fills | Where-Object { $null -ne $_ -and $_.time_ms -ge $from -and $_.time_ms -le $to } | Sort-Object time_ms -Descending | Select-Object -First 120)
+  # A late recovery can fill hours after the original close. Retain just
+  # this operation's additional fills outside the normal diagnostic window.
+  $minimumPrefix=if ($null -ne $s.pending.minimum_recovery -and $s.pending.id) { [string]$s.pending.id+'-v2-min-' }
+  $selected=@($fills | Where-Object {
+    $null -ne $_ -and (($_.time_ms -ge $from -and $_.time_ms -le $to) -or
+      ($minimumPrefix -and ([string]$_.order_id).StartsWith($minimumPrefix,[StringComparison]::Ordinal)))
+  } | Sort-Object time_ms -Descending | Select-Object -First 120)
   return [ordered]@{
     status=$s.status; reason=(SafeText $s.reason); reason_ref=(Ref $s.reason)
     emergency_exit=(Emergency-View $s.emergency_exit)

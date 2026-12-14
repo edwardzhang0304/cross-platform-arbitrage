@@ -95,6 +95,15 @@ test('automatic pause keeps manual hold available without a misleading resume bu
  s.status='needs_attention';s.deferred_rules_recovery=true;s.pending={action:'close'};
  ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
  assert.match(get('status-description').textContent,/仅接续旧平仓/);
+ s.status='recovering_exposure';s.stop_requested=true;s.pending.minimum_recovery={original_units:70,added_units:0,exited_units:0};
+ ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
+ assert.equal(get('strategy-badge').textContent,'正在配平');
+ assert.match(get('status-description').textContent,/停止常规交易后.*临时补足.*合并平仓/);
+ assert.equal(get('start-control').hidden,true);
+ s.status='needs_attention';s.pending.minimum_recovery.added_units=80;
+ ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
+ assert.equal(get('strategy-badge').textContent,'需要处理');
+ assert.match(get('status-description').textContent,/后续只减仓/);
  s.status='stopped';s.pending=null;
  ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
  assert.equal(get('start-control').hidden,true);

@@ -419,6 +419,7 @@ fn ordinary_start_clears_exhausted_bounded_entry_budget() {
         first: None,
         hedge: None,
         repair: None,
+        minimum_recovery: None,
         repair_attempt: 0,
         recovery_slippage_bps: 0,
         recovery_wait_reason: String::new(),

@@ -199,6 +199,20 @@ fn paper_and_live_share_the_same_decision_trace() {
         }
         trace.push(serde_json::json!({"minimum_close":case,"ready":execution::repair_ready(&paper,&books,now)}));
     }
+    for (case,price,depth,expected) in [("topup",1354,150,Some(80)), ("thin_exit",1354,140,None),
+            ("direct",1430,200,None), ("stale",1354,200,None)] {
+        let now=100_000;
+        let paper=execution::minimum_close_fixture(now);
+        let mut live=paper.clone();
+        live.config.mode=Mode::Live;
+        let b=[1450,price].map(|p|Book{bids:vec![Level{price:d(p),units:depth}],
+            asks:vec![Level{price:d(p+1),units:depth}],received_ms:if case=="stale"{1}else{now},connected:true});
+        let decision=|s:&Snapshot|execution::minimum_recovery::plan(s,&b,now).ok();
+        let action=decision(&paper);
+        assert_eq!(action.as_ref().map(|r|r.units),expected);
+        assert_eq!(serde_json::to_value(&action).unwrap(),serde_json::to_value(decision(&live)).unwrap());
+        trace.push(serde_json::json!({"minimum_bridge":case,"request":action}));
+    }
     if let Some(path) = std::env::var_os("STRATEGY_PARITY_REPORT") {
         let mut report = crate::build_info::current();
         report["trace_sha256"] = format!("{:x}", Sha256::digest(serde_json::to_vec(&trace).unwrap())).into();

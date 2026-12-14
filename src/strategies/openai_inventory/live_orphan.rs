@@ -271,6 +271,33 @@ mod tests {
     }
 
     #[test]
+    fn pending_minimum_close_keeps_exclusive_ownership_of_the_residual() {
+        let now=crate::domain::now_ms();
+        let mut s=execution::minimum_close_fixture(now);
+        s.config.mode=Mode::Live;
+        let accounts=[Venue::Lighter,Venue::Entropy].map(|venue| AccountEvidence {
+            venue,account:if venue==Venue::Lighter {s.config.lighter_account.clone()} else {s.config.entropy_account.clone()},
+            observed_ms:now,position_units:if venue==Venue::Entropy {0}else{s.positions[0].units},
+            free_margin:Decimal::from(100),equity:Decimal::from(100),leverage:3,isolated:true,
+            open_orders:0,authenticated:true,entry_margin:None,liquidation_price:None,
+        });
+        for exit in [false,true] {
+            let p=s.pending.as_mut().unwrap();
+            let mut r=p.hedge.clone().unwrap();
+            let phase=if exit {"exit"}else{"add"};
+            r.id=format!("{}-v2-min-{phase}-1",p.id);
+            r.side=if exit {Side::Sell}else{Side::Buy};
+            r.reduce_only=exit;
+            r.units=if exit {150}else{80};
+            p.minimum_recovery=Some(MinimumRecovery {original_units:70,added_units:if exit {80}else{0},
+                current:Some(r),..Default::default()});
+            assert_eq!(candidate(&s,&accounts,now),None);
+        }
+        s.pending=None;
+        assert_eq!(candidate(&s,&accounts,now),Some(Venue::Entropy));
+    }
+
+    #[test]
     fn emergency_order_is_reduce_only_and_capped_by_protected_depth() {
         let mut c = InventoryConfig::default();
         c.mode = Mode::Live;

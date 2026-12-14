@@ -37,9 +37,12 @@ function Get-CpaRoot([string]$Path) {
     return [IO.Path]::GetFullPath($Path).TrimEnd('\')
 }
 
-function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
+function Get-CpaLedgerPath([string]$Root,[string]$Id) {
     $relative=if ($Id -eq 'openai') { 'runtime\openai-inventory\live.sqlite' } else { "profiles\$Id-live\runtime\inventory.sqlite" }
-    $path=Join-Path $Root $relative
+    return Join-Path $Root $relative
+}
+function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
+    $path=Get-CpaLedgerPath $Root $Id
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
         Assert-CpaCheck (!$Configured) '未加载账户缺少账本，无法确认已停止。'
         return $null
@@ -90,6 +93,39 @@ public static class CpaDormantLedger {
 '@
     }
     return ([CpaDormantLedger]::Read($path) | ConvertFrom-Json)
+}
+
+# rc38 persists attempt_started in SQLite before dispatch. The HTTP snapshot
+# can lag this commit. While all old threads are suspended, read through the
+# existing WAL, never immutable=1 or just the main file. Reject a suspension
+# mid-write, mid-checkpoint or mid-recovery (SQLite WAL-index locks 120..122).
+function Read-CpaSuspendedState([string]$Root,[string]$Id) {
+    $path=Get-CpaLedgerPath $Root $Id
+    $script:CpaBlocker='无法只读核对挂起的账本，可能正有写入或文件被锁定。'
+    Assert-CpaCheck ((Test-Path -LiteralPath $path -PathType Leaf) -and
+        (Test-Path -LiteralPath "$path-wal" -PathType Leaf) -and
+        !(Test-Path -LiteralPath "$path-journal")) $script:CpaBlocker
+    if (!('CpaDiagnosticsSqlite' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'DiagnosticsSqlite.cs') }
+    $guard=[IO.File]::Open("$path-shm",[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+    try {
+        Assert-CpaCheck ($guard.Length -ge 136) $script:CpaBlocker
+        $guard.Lock(120,3)
+        $rows=[CpaDiagnosticsSqlite]::State($path)
+        Assert-CpaCheck ($rows.Length -eq 1) $script:CpaBlocker
+        return ($rows[0] | ConvertFrom-Json)
+    } finally { $guard.Dispose() }
+}
+
+function Test-CpaSuspended($Worker) {
+    $p=Get-Process -Id $Worker.Pid -ErrorAction Stop
+    Assert-CpaCheck ($p.StartTime.Ticks -eq $Worker.Started -and $p.Path -ceq $Worker.Path) '旧进程身份已改变。'
+    $threads=$p.Threads
+    if (!$threads.Count) { return $false }
+    foreach ($thread in $threads) {
+        if ($thread.ThreadState -ne [Diagnostics.ThreadState]::Wait -or
+            $thread.WaitReason -ne [Diagnostics.ThreadWaitReason]::Suspended) { return $false }
+    }
+    return $true
 }
 
 function Test-CpaTail($State,$Lots,[long]$Total,[long]$Step,[int]$Sign) {
@@ -168,6 +204,17 @@ function Get-CpaEvidence($Profile,$Reply,[string]$Root,[string]$Version,[long]$A
         $s=Read-CpaDormantState $Root $Profile.id ($d.configured -or $d.vault_exists -or $null -ne $d.startup_failure)
         if ($null -eq $s -and !$d.configured -and $d.vault_exists -is [bool] -and !$d.vault_exists -and $null -eq $d.startup_failure) { return [pscustomobject]@{Key='unused';Tail=$false;Loaded=$false} }
     }
+    $proof=Get-CpaLedgerProof $Profile $s $Version ($null -ne $view) $view $At
+    if ($Version -ceq '0.2.0-rc.38' -and $proof.Tail) {
+        Assert-CpaCheck ($d.residual_recovery_version -eq 5 -and
+            $d.recovery_policy.minimum_order_failure -ceq 'wait_for_legal_verified_close' -and
+            $d.recovery_policy.unknown_order_action -ceq 'lookup_only' -and
+            $view.order_lookup_note -ceq '') '旧版修复策略或订单核对状态不明。'
+    }
+    return $proof
+}
+
+function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[long]$At) {
     $cfg=$s.config
     $market=if ($null -eq $cfg.market) { 'openai' } else { $cfg.market }
     $capital=if ($null -eq $cfg.PSObject.Properties['capital_multiplier']) { 1 } else { $cfg.capital_multiplier }
@@ -210,18 +257,97 @@ function Get-CpaEvidence($Profile,$Reply,[string]$Root,[string]$Version,[long]$A
             (Test-CpaInteger $a.observed_ms) -and $a.observed_ms -le $At -and ($At-$a.observed_ms) -le $cfg.account_max_age_ms) '平台持仓核对已过期，请检查网络后重试。'
         $times+=$a.observed_ms
     }
-    if ($null -eq $view) {
+    if (!$Loaded) {
         Assert-CpaCheck ($null -eq $s.pending -and $total -eq 0) '未加载账户账本仍有持仓或未完成操作，需先核对。'
     }
     $tail=$null -ne $s.pending
     if ($tail) {
         $op=Test-CpaTail $s $lots $total $step $sign
+        if ($Version -ceq '0.2.0-rc.38') {
+            Assert-CpaCheck ($s.deferred_rules_recovery -is [bool] -and $s.deferred_rules_recovery) '这笔订单不属于旧版已确认的最低金额拒单接续。'
+        }
     } else {
         Assert-CpaCheck ($s.status -ceq 'stopped' -and $s.positions[0].units -eq $sign*$total -and
             $s.positions[1].units -eq -$sign*$total) '未完全停止或双腿与分组数量不符。'
         $op=''
     }
-    return [pscustomobject]@{Key="$($s.instance_id)|$($s.sequence)|$total|$op|$($s.positions[0].units)|$($s.positions[1].units)";Tail=$tail;Loaded=($null -ne $view);Times=$times}
+    # HTTP sorts object keys; the SQLite serializer preserves Rust field order.
+    # Compare a common projection, excluding chart samples and funding refreshes.
+    $key=@($Profile.market,$capital,$cfg.lighter_account,$cfg.entropy_account,$cfg.lighter_address,
+        $cfg.entropy_address,$cfg.lighter_account_index,$s.instance_id,$s.sequence,$sign,$total,
+        $s.positions[0].units,$s.positions[1].units,$s.emergency_exit.id,$s.emergency_exit.completed_ms,
+        $s.deferred_rules_recovery,$op,$s.pending.close_lot_id,$s.pending.repair_retry_after_ms,
+        $s.pending.recovery_wait_reason,$s.pending.recovery_slippage_bps)
+    foreach ($lot in $s.lots) { $key+=@($lot.id,$lot.level,$lot.units) }
+    if ($tail) {
+        foreach ($request in $s.pending.first,$s.pending.hedge,$s.pending.repair) {
+            $key+=@($request.id,$request.created_ms,$request.expires_ms,$request.signed_expires_ms,$request.limit)
+        }
+    }
+    $key+=@($s.fills.PSObject.Properties.Name | Sort-Object)
+    $digest=[Security.Cryptography.SHA256]::Create()
+    try { $stamp=[BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes(($key | ConvertTo-Json -Compress)))) }
+    finally { $digest.Dispose() }
+    return [pscustomobject]@{Key=$stamp;Tail=$tail;Loaded=$Loaded;Times=$times}
+}
+
+function Assert-CpaSameWorker($Worker) {
+    $end=Get-CpaListener
+    Assert-CpaCheck ($Worker.Pid -eq $end.Pid -and $Worker.Started -eq $end.Started -and
+        $Worker.Path -ceq $end.Path) '旧进程身份已改变。'
+}
+
+function Read-CpaCatalog([string]$Root) {
+    $file=Join-Path $Root 'profiles\accounts.json'
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+    Assert-CpaCheck ((Get-Item -LiteralPath $file).Length -le 131072) '账户目录文件超出限制。'
+    return ([IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
+
+function Confirm-CpaSuspendedHandoff($Worker,$Health,[string]$Root,$Prior) {
+    $script:CpaPhase='挂起复核'
+    $script:CpaBlocker='未能确认旧后台已保持挂起。'
+    Write-Host 'rc38 仍可能自动发送减仓单。请在 90 秒内仅挂起下列旧后台，勿结束进程。'
+    Write-Host "PID $($Worker.Pid)   $($Worker.Path)"
+    Write-Host '资源监视器 → CPU → 右键对应 PID → 挂起进程。保留本窗口，等候复核。'
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $suspended=$false
+    for ($poll=0; $poll -lt 180 -and $watch.ElapsedMilliseconds -lt 90000; $poll++) {
+        if (Test-CpaSuspended $Worker) { $suspended=$true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    Assert-CpaCheck $suspended '未在时限内确认旧后台全部线程已挂起。'
+    Assert-CpaSameWorker $Worker
+    $script:CpaBlocker='挂起前后账户清单发生变化或无法读取。'
+    $catalog=Read-CpaCatalog $Root
+    if ($null -eq $catalog) {
+        # Older installations without a catalog contain only the two built-in profiles.
+        Assert-CpaCheck ($Health.profiles.Count -eq 2) $script:CpaBlocker
+    } else {
+        Assert-CpaCheck ($catalog.schema -eq 1 -and $catalog.profiles -is [array] -and
+            $catalog.profiles.Count -eq $Health.profiles.Count) $script:CpaBlocker
+        for ($i=0; $i -lt $catalog.profiles.Count; $i++) {
+            $saved=$catalog.profiles[$i]; $live=$Health.profiles[$i]
+            $tier=if ($null -eq $saved.PSObject.Properties['capital_multiplier']) { 1 } else { $saved.capital_multiplier }
+            Assert-CpaCheck ($saved.id -ceq $live.id -and $saved.market -ceq $live.market -and
+                $tier -eq $live.capital_multiplier) $script:CpaBlocker
+        }
+    }
+    foreach ($profile in $Health.profiles) {
+        $script:CpaPhase="挂起复核 $($profile.market.ToUpperInvariant())"
+        $old=$Prior[$profile.id]
+        if ($old.Loaded) {
+            $state=Read-CpaSuspendedState $Root $profile.id
+        } else {
+            $state=Read-CpaDormantState $Root $profile.id ($old.Key -cne 'unused')
+            if ($null -eq $state -and $old.Key -ceq 'unused') { continue }
+        }
+        $proof=Get-CpaLedgerProof $profile $state $Health.version $old.Loaded $null 0
+        Assert-CpaCheck ($proof.Key -ceq $old.Key -and $proof.Tail -eq $old.Tail) '挂起时账本与联网检查不一致，请核对是否已有新订单或成交。'
+    }
+    Assert-CpaSameWorker $Worker
+    Assert-CpaCheck (Test-CpaSuspended $Worker) '复核期间旧进程恢复了运行。'
+    $script:CpaPhase=''
 }
 
 function Invoke-CpaUpgradeCheck {
@@ -234,8 +360,12 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 和 rc37 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36、rc37 和 rc38 的正式 Windows 实盘包。'
+        if ($health.version -ceq '0.2.0-rc.38') {
+            Assert-CpaCheck ($health.build.source_commit -ceq '594e693baa4f5dace671c20dbabb49f62b6856e9' -and
+                $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc38 原版 Windows 构建。'
+        }
         $root=Get-CpaRoot $health.data_dir
         $expected=Get-CpaRoot ([IO.Path]::Combine([IO.Path]::GetDirectoryName($worker.Path),'data'))
         Assert-CpaCheck ($root -ieq $expected) '旧程序与 data 目录不一致。'
@@ -271,9 +401,10 @@ function Invoke-CpaUpgradeCheck {
         Assert-CpaCheck ($seen.ContainsKey('openai') -and $seen.ContainsKey('anth') -and $seen.Count -eq $prior.Count) $bad
         Assert-CpaCheck ($loaded -gt 0 -and $tails -le 1) '没有已加载账户或有多个待处理账户，不能确认交接。'
     }
-    $end=Get-CpaListener
-    Assert-CpaCheck ($worker.Pid -eq $end.Pid -and $worker.Started -eq $end.Started -and $worker.Path -ceq $end.Path) $changed
-    return [pscustomobject]@{TailCount=$tails; Loaded=$loaded; Count=$seen.Count; Pid=$worker.Pid; Path=$worker.Path; Version=$health.version}
+    Assert-CpaSameWorker $worker
+    $frozen=$tails -eq 1 -and $health.version -ceq '0.2.0-rc.38'
+    if ($frozen) { Confirm-CpaSuspendedHandoff $worker $health $root $prior }
+    return [pscustomobject]@{TailCount=$tails; Loaded=$loaded; Count=$seen.Count; Pid=$worker.Pid; Path=$worker.Path; Version=$health.version;Suspended=$frozen}
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -282,7 +413,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         $result=Invoke-CpaUpgradeCheck
         Write-Host "旧后台 $($result.Version)   PID $($result.Pid)   共 $($result.Count) 个账户，已加载 $($result.Loaded) 个"
         Write-Host $result.Path
-        if ($result.TailCount -eq 1) {
+        if ($result.Suspended) {
+            Write-Host '挂起复核通过。旧后台仍有一笔单边差额尚未配平，请保持挂起，按升级说明交接。'
+        } elseif ($result.TailCount -eq 1) {
             Write-Host '检查通过。仍有一笔单边差额尚未配平，仅可按升级说明接续原平仓。'
         } else {
             Write-Host '检查通过。没有待接续的订单，请在旧程序中正常退出所有账户。'
@@ -291,6 +424,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit 0
     } catch {
         Write-Host "检查未通过。$script:CpaPhase $script:CpaBlocker"
+        if ($script:CpaPhase -like '挂起复核*') {
+            Write-Host '若已挂起，请在资源监视器对同一旧进程点“恢复进程”，重新核对旧版诊断。'
+        }
         Write-Host '请勿强制结束进程或复制运行中的 data。'
         exit 1
     }

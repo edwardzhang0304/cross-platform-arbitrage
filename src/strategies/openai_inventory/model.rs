@@ -320,8 +320,25 @@ pub struct EntryHedgeRetry {
     pub abandoned: bool,
     pub reason: String,
 }
+/// One Entropy bridge per close. An unresolved intent always means lookup only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MinimumRecovery {
+    pub original_units: i64,
+    pub added_units: i64,
+    pub exited_units: i64,
+    pub add_attempts: u32,
+    pub add_blocked: bool,
+    pub exit_attempts: u32,
+    pub current: Option<OrderRequest>,
+    pub retry_after_ms: u64,
+    pub last_fill_ms: u64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Operation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_recovery: Option<MinimumRecovery>,
     /// Only new entries opt in. Never reinterpret an older in-flight repair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_hedge_retry: Option<EntryHedgeRetry>,
@@ -737,7 +754,10 @@ impl Snapshot {
             .as_ref()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no operation"))?;
-        if !op.first_terminal
+        if op.minimum_recovery.as_ref().is_some_and(|m| m.current.is_some()
+            || m.original_units <= 0 || m.added_units < 0
+            || m.original_units.checked_add(m.added_units) != Some(m.exited_units))
+            || !op.first_terminal
             || (op.hedge.is_some() && !op.hedge_terminal)
             || (op.repair.is_some() && !op.repair_terminal)
             || (op.unwind_hedge.is_some() && !op.unwind_hedge_terminal)

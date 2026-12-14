@@ -44,6 +44,153 @@ fn report(s: &Snapshot) -> NetProfitAccounting {
     AccountingCache::default().report(s, &books(10000), 10000)
 }
 
+fn minimum_fill(s: &mut Snapshot, phase: &str, n: i64, t: u64, price: &str, fee: &str) {
+    let side = s.direction.open_side(Venue::Entropy);
+    let f = Fill { id: format!("receipt-{t}"), order_id: format!("exit-v2-min-{phase}"),
+        venue: Venue::Entropy, side: if phase.starts_with("add-") { side } else { side.opposite() },
+        units: n, price: d(price), fee: d(fee), time_ms: t };
+    assert!(s.record_fill(&f, None).unwrap());
+    assert!(!s.record_fill(&f, None).unwrap());
+}
+
+fn minimum_partial_close() -> Snapshot {
+    let mut s = snapshot();
+    open(&mut s, "chosen", 100, 1000);
+    open(&mut s, "held", 130, 2000);
+    fill(&mut s, "exit", Venue::Lighter, Side::Buy, 70, 3000, "1405");
+    minimum_fill(&mut s, "add-1", 30, 3100, "1401", "0.0004");
+    minimum_fill(&mut s, "add-1", 50, 3101, "1401", "0.0006");
+    minimum_fill(&mut s, "exit-2", 50, 3200, "1400", "0.001");
+    // A later retry reduces only what remains of the combined order.
+    minimum_fill(&mut s, "exit-3", 100, 3300, "1399", "0.002");
+    s.closed_lot_allocations.insert("exit".into(), vec![
+        CloseAllocation { lot_id: "chosen".into(), units: 70 }]);
+    s.lots[0].units -= 70;
+    s
+}
+
+#[test]
+fn minimum_close_replays_exact_cash_fees_and_late_funding_without_charging_held_lots() {
+    let mut s = minimum_partial_close();
+    let mut cache = AccountingCache::default();
+    // 0.007 * (12 - 5) - 0.008 * 1 - 0.010 * 1 - 0.004 fees.
+    assert_eq!(cache.report(&s, &books(10000), 10000).closed_net_profit, Some(d("0.027")));
+    // Entropy at settlement has 50 chosen, 130 held and 80 temporary units.
+    // Lighter has 30 chosen and 130 held. 20 chosen and all 80 temporary
+    // Entropy units still have to be sold, so -0.010 belongs to this close.
+    let payment = funding("late", Venue::Entropy, 3250, "-0.026");
+    record_funding(&mut s, payment.clone()).unwrap();
+    record_funding(&mut s, funding("offset", Venue::Lighter, 3250, "0.016")).unwrap();
+    let r = cache.report(&s, &books(10000), 10000);
+    assert!(r.funding_complete);
+    assert_eq!(r.closed_net_profit, Some(d("0.017")));
+    assert_eq!(r.lots.len(), 2);
+    assert_eq!(r.lots[0].settled_funding, Some(d("-0.002")));
+    assert_eq!(r.lots[1].settled_funding, Some(Decimal::ZERO));
+    assert_eq!(r.unallocated_funding, Decimal::ZERO);
+    assert!(r.lots.iter().all(|l| l.remaining_funding == Some(Decimal::ZERO)));
+    assert_eq!(ProfitFunding::new(&s).slice(&s.lots[0], 30).unwrap(), Decimal::ZERO);
+    let held: Decimal = r.lots.iter().map(|l| l.estimated_exit_net.unwrap()).sum();
+    assert!((r.closed_net_profit.unwrap() + held - s.total_pnl(&books(10000)).unwrap()).abs()
+        < d("0.000000000000000000000001"));
+    let mut restored: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    record_funding(&mut restored, payment).unwrap();
+    assert_eq!(report(&restored).closed_net_profit, r.closed_net_profit);
+    close(&mut restored, "later", &[("held", 130)], 4000);
+    assert_eq!(report(&restored).closed_net_profit, Some(d("0.108")));
+}
+
+#[test]
+fn minimum_zero_fill_add_followed_by_legal_exit_charges_only_the_actual_reduction() {
+    let mut s = snapshot();
+    open(&mut s, "chosen", 100, 1000);
+    fill(&mut s, "exit", Venue::Lighter, Side::Buy, 70, 3000, "1435");
+    minimum_fill(&mut s, "exit-1", 70, 3300, "1430", "0.002");
+    s.closed_lot_allocations.insert("exit".into(), vec![
+        CloseAllocation { lot_id: "chosen".into(), units: 70 }]);
+    s.lots[0].units -= 70;
+    let r = report(&s);
+    assert!(r.funding_complete);
+    assert_eq!(r.closed_net_profit, Some(d("0.047")));
+    assert_eq!(r.lots[0].estimated_exit_net, Some(d("0.021")));
+}
+
+#[test]
+fn minimum_reverse_anth_uses_actual_base_precision_signed_cash_and_rebate() {
+    let mut s = snapshot();
+    s.config.market = MarketPair::Anth;
+    s.direction = Direction::LighterLong;
+    for (id, units) in [("chosen", 700), ("held", 1000)] {
+        fill(&mut s, id, Venue::Lighter, Side::Buy, units, 1000, "1400");
+        fill(&mut s, id, Venue::Entropy, Side::Sell, units, 1001, "1412");
+        s.lots.push(Lot { id: id.into(), level: s.lots.len(), units, opened_ms: 1002,
+            entry_spread: d("12"), entry_net_spread: Some(d("12")) });
+    }
+    fill(&mut s, "exit", Venue::Lighter, Side::Sell, 700, 3000, "1397");
+    minimum_fill(&mut s, "add-2", 800, 3100, "1401", "-0.0005");
+    minimum_fill(&mut s, "exit-1", 1500, 3300, "1402", "0.0015");
+    s.closed_lot_allocations.insert("exit".into(), vec![
+        CloseAllocation { lot_id: "chosen".into(), units: 700 }]);
+    s.lots.remove(0);
+    s.closed_groups = 1;
+    record_funding(&mut s, funding("rebate", Venue::Entropy, 3200, "0.025")).unwrap();
+    let r = report(&s);
+    assert!(r.funding_complete);
+    assert_eq!(r.lots[0].remaining_funding, Some(d("0.01")));
+    // 0.007 * (12 - 5) - 0.008 - 0.001 net fees + 0.015 settled.
+    assert_eq!(r.closed_net_profit, Some(d("0.055")));
+}
+
+#[test]
+fn minimum_missing_or_ambiguous_evidence_never_creates_profit_or_funding() {
+    for case in 0..5 {
+        let mut s = minimum_partial_close();
+        match case {
+            0 => { s.fills.remove("Entropy:receipt-3100"); }
+            1 => { s.fill_opening.remove("Entropy:receipt-3101"); }
+            2 => s.fills.get_mut("Entropy:receipt-3300").unwrap().order_id = "exit-v2-repair-4".into(),
+            3 => { s.fills.remove("Entropy:receipt-3300"); }
+            _ => record_funding(&mut s, funding("boundary", Venue::Entropy, 3100, "-0.1")).unwrap(),
+        }
+        record_funding(&mut s, funding("charge", Venue::Entropy, 3250, "-0.026")).unwrap();
+        let r = report(&s);
+        assert!(!r.funding_complete, "case {case}");
+        assert_eq!(r.closed_net_profit, None);
+        assert!(r.lots.iter().all(|l| l.remaining_funding.is_none()));
+        assert!(ProfitFunding::new(&s).slice(&s.lots[1], 130).is_err());
+    }
+}
+
+#[test]
+fn minimum_emergency_takeover_counts_only_actual_excess_after_original_allocations() {
+    let mut s = snapshot();
+    open(&mut s, "a", 70, 1000);
+    open(&mut s, "b", 130, 2000);
+    fill(&mut s, "exit", Venue::Lighter, Side::Buy, 70, 3000, "1405");
+    minimum_fill(&mut s, "add-1", 80, 3100, "1401", "0.001");
+    minimum_fill(&mut s, "exit-2", 100, 3200, "1400", "0.002");
+    fill(&mut s, "rescue", Venue::Lighter, Side::Buy, 130, 3300, "1405");
+    fill(&mut s, "rescue", Venue::Entropy, Side::Sell, 180, 3400, "1399");
+    let allocation = |id: &str, units| CloseAllocation { lot_id: id.into(), units };
+    s.emergency_fill_allocations.extend([
+        ("Lighter:exit-Lighter-3000".into(), vec![allocation("a", 70)]),
+        ("Entropy:receipt-3100".into(), vec![]),
+        ("Entropy:receipt-3200".into(), vec![allocation("a", 70), allocation("b", 30)]),
+        ("Lighter:rescue-Lighter-3300".into(), vec![allocation("b", 130)]),
+        ("Entropy:rescue-Entropy-3400".into(), vec![allocation("b", 100)]),
+    ]);
+    s.closed_lot_allocations.insert("rescue".into(), vec![allocation("a", 70), allocation("b", 130)]);
+    s.closed_groups = 2;
+    s.lots.clear();
+    record_funding(&mut s, funding("late", Venue::Entropy, 3250, "-0.018")).unwrap();
+    let r = report(&s);
+    assert!(r.funding_complete);
+    assert_eq!(r.unallocated_funding, Decimal::ZERO);
+    assert_eq!(r.closed_net_profit, Some(d("0.093")));
+    assert!((r.closed_net_profit.unwrap() - s.total_pnl(&books(10000)).unwrap()).abs()
+        < d("0.000000000000000000000001"));
+}
+
 #[test]
 fn settlement_uses_historical_size_and_offsets_income_against_expense() {
     let mut s = snapshot();

@@ -26,7 +26,7 @@ pub(crate) fn legal_reduction(
 pub(crate) fn minimum_close_resume_eligible(s: &Snapshot) -> bool {
     let Some(p) = &s.pending else {return false};
     let (Some(first),Some(hedge),Some(repair)) = (&p.first,&p.hedge,&p.repair) else {return false};
-    if s.schema != 1 || !s.config.auto_neutralize || !s.stop_requested || !s.paused
+    if p.minimum_recovery.is_some() || s.schema != 1 || !s.config.auto_neutralize || !s.stop_requested || !s.paused
         || s.status != Status::NeedsAttention || s.reason != RESIDUAL_HALT
         || s.live_orphan.is_some() || s.liquidation_protection.is_some() || s.loss_stop.is_some()
         || emergency_exit::active(s) || s.close_requested || s.stop_after_close

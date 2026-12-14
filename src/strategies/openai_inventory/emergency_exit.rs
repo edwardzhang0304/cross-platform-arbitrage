@@ -48,6 +48,12 @@ pub fn latch(s: &mut Snapshot, now: u64) -> Result<()> {
             (&p.repair,p.repair_terminal),(&p.align_close,p.align_close_terminal),(&p.unwind_hedge,p.unwind_hedge_terminal)] {
             if let Some(r)=r { prior.push(TrackedOrder::new(r.clone(),terminal)); }
         }
+        // A lost acknowledgement can hide either an increase or a reduction.
+        // The emergency worker only looks up this exact intent; its own orders
+        // remain reduce-only. A flat read alone cannot retire the intent.
+        if let Some(r)=p.minimum_recovery.as_ref().and_then(|m|m.current.as_ref()) {
+            prior.push(TrackedOrder::new(r.clone(),false));
+        }
     }
     if let Some(p)=&s.live_orphan {
         for a in &p.attempts { prior.push(TrackedOrder::new(a.request.clone(),a.result.as_ref().is_some_and(|r|r.terminal))); }

@@ -11,7 +11,30 @@
   function state(s){if(!s)return {text:'未加载',tone:'neutral'};if(s.emergency_exit?.flat_confirmed_ms&&!s.emergency_exit.completed_ms)return {text:'已清仓，账本核对中',tone:'warn'};return {text:labels[s.status]||s.status||'未知状态',tone:s.status==='running'?'good':['stopped','paused'].includes(s.status)?'neutral':s.status==='needs_attention'?'bad':'warn'};}
   function automaticPause(s){return s?.status==='paused_entries'&&!s.paused&&!s.stop_requested&&!!s.automatic_entry_pause?.active;}
   function entryPauseDescription(s){if(!automaticPause(s))return '';return (s.automatic_entry_pause.cause==='funding'?'本组加仓资金或保证金不足':'本组盘口深度或滑点条件不足')+'，已自动暂停新增开仓；平仓与止损继续，条件持续恢复后自动解除。';}
+  function minimumRecovery(s){
+    if(!s?.pending?.minimum_recovery||s.loss_stop||s.close_requested||s.emergency_exit&&!s.emergency_exit.completed_ms)return null;
+    return s.pending.minimum_recovery;
+  }
+  function minimumRecoveryProgress(s){
+    const m=minimumRecovery(s);
+    if(!m)return '';
+    const scale=s.config?.market==='anth'?100000:10000;
+    const qty=v=>Number.isSafeInteger(v)&&v>=0?`${v/scale} 份`:'待核对';
+    const progress=`Entropy 原差额 ${qty(m.original_units)}，已临时补入 ${qty(m.added_units)}，已平 ${qty(m.exited_units)}。`;
+    const reason=[s.reason,m.reason].find(t=>typeof t==='string'&&/[\u4e00-\u9fff]/.test(t));
+    if(m.current){
+      const order=m.current.reduce_only?(m.added_units>0?'合并平仓':'平仓单'):'临时补单';
+      return progress+`${order}的成交结果待核对，确认前不会重发。`;
+    }
+    return progress+(reason||(s.status==='needs_attention'?'配平未完成，请先核对。':'正在核对持仓和下单条件。'));
+  }
   function recoveryDescription(s){
+    const m=minimumRecovery(s);
+    if(m){
+      if(m.added_units>0)return '临时补单已有成交，后续只减仓。停止常规交易后仍会继续核对这笔平仓。';
+      if(m.add_blocked||m.exited_units>0||s.status==='needs_attention')return '停止常规交易后仍会继续核对这笔平仓，请勿手动补单。';
+      return '只处理这笔平仓。停止常规交易后，程序仍会按需临时补足 Entropy 最低下单金额，再合并平仓。';
+    }
     if(!s?.deferred_rules_recovery||s.loss_stop||s.close_requested||s.emergency_exit&&!s.emergency_exit.completed_ms)return '';
     if(s.pending)return '仅接续旧平仓，需核对原订单、持仓、盘口深度和 Entropy 最低金额。暂不开仓或加仓。';
     return s.status==='stopped'?'旧平仓已结束。核对持仓后，在账户与密钥中锁定此账户，再解锁并加载原账本完成升级。':'正在核对旧平仓和账户。';
@@ -29,7 +52,7 @@
     async function refresh(){if(busy||Date.now()-last<5000)return;busy=true;last=Date.now();try{const r=await(await fetch('/api/accounts',{cache:'no-store'})).json();if(r.ok&&Array.isArray(r.data?.profiles))render(r.data.profiles);}catch{/* Current account remains independently readable. */}finally{busy=false;}}
     return {render,refresh};
   }
-  const api={number,amount,escape,entryAvailable,accountFresh,accountForDisplay,state,automaticPause,entryPauseDescription,recoveryDescription,paired,createAccountNavigation};
+  const api={number,amount,escape,entryAvailable,accountFresh,accountForDisplay,state,automaticPause,entryPauseDescription,recoveryDescription,minimumRecoveryProgress,paired,createAccountNavigation};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.GlassUI=api;
 })(typeof window==='undefined'?globalThis:window);

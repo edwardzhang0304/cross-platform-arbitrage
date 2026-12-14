@@ -9,6 +9,11 @@ if ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSEdition -ne 'Desktop') {
 
 # Exercise the Windows SQLite reader before substituting the in-memory account.
 if ($env:OS -eq 'Windows_NT') {
+    function Get-SyntheticHash([string]$Path) {
+        $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        try { return (Get-FileHash -InputStream $stream).Hash }
+        finally { $stream.Dispose() }
+    }
     $tmp=Join-Path ([IO.Path]::GetTempPath()) ('cpa-check-'+[guid]::NewGuid().ToString()+'-模拟')
     $dir=Join-Path $tmp 'profiles\anth-live\runtime'
     $file=Join-Path $dir 'inventory.sqlite'
@@ -28,6 +33,43 @@ db.close()
         $row=Read-CpaDormantState $tmp 'anth' $true
         if ($row.schema -ne 1 -or (Get-FileHash -LiteralPath $file).Hash -ne $hash -or
             @(Get-ChildItem -LiteralPath $dir -Force).Count -ne 1) { throw 'Reader modified the offline ledger' }
+        # Keep a synthetic connection open, as the old process would. The
+        # latest row is in WAL, not in the immutable main file.
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+public static class CpaSyntheticWal {
+    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+    static extern int sqlite3_open_v2(byte[] path, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+    static extern int sqlite3_exec(IntPtr db,string sql,IntPtr cb,IntPtr data,IntPtr error);
+    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+    public static extern int sqlite3_close(IntPtr db);
+    public static int Open(string path,out IntPtr db) {
+        return sqlite3_open_v2(System.Text.Encoding.UTF8.GetBytes(path+"\0"),out db,2,IntPtr.Zero);
+    }
+    public static void Execute(IntPtr db,string sql) {
+        if(sqlite3_exec(db,sql,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero)!=0) throw new Exception("Fixture SQL failed");
+    }
+}
+'@
+        $db=[IntPtr]::Zero
+        try {
+            if ([CpaSyntheticWal]::Open($file,[ref]$db) -ne 0) { throw 'Synthetic WAL unavailable' }
+            [CpaSyntheticWal]::Execute($db,'PRAGMA journal_mode=WAL; UPDATE state SET body=''{"schema":2}''')
+            $walHash=Get-SyntheticHash "$file-wal"
+            $current=Read-CpaSuspendedState $tmp 'anth'
+            if ($current.schema -ne 2 -or (Get-SyntheticHash "$file-wal") -ne $walHash -or
+                (Get-SyntheticHash $file) -ne $hash) { throw 'Read missed or altered committed WAL data' }
+            [CpaSyntheticWal]::Execute($db,'BEGIN IMMEDIATE')
+            $busy=$false
+            try { $null=Read-CpaSuspendedState $tmp 'anth' } catch { $busy=$true }
+            if (!$busy) { throw 'Suspension mid-write was accepted' }
+            [CpaSyntheticWal]::Execute($db,'ROLLBACK')
+        } finally {
+            if ($db -ne [IntPtr]::Zero) { $null=[CpaSyntheticWal]::sqlite3_close($db) }
+        }
         [IO.File]::WriteAllBytes("$file-wal",[byte[]]@(1,2))
         $blocked=$false
         try { $null=Read-CpaDormantState $tmp 'anth' $true } catch { $blocked=$true }
@@ -49,8 +91,52 @@ function Get-CpaListener {
     return [pscustomobject]@{Pid=$number; Path=$exe; Started=1}
 }
 function Start-Sleep([int]$Milliseconds) {}
-function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) { return $fixture.dormant }
+function Get-Process([int]$Id) {
+    $script:polled++
+    $threads=@(
+        @{ThreadState=[Diagnostics.ThreadState]::Wait;WaitReason=[Diagnostics.ThreadWaitReason]::Suspended}
+        @{ThreadState=[Diagnostics.ThreadState]::Wait;WaitReason=[Diagnostics.ThreadWaitReason]::Suspended})
+    $ticks=1
+    if ($scenario -eq 'rc38OtherProcess') { $ticks=2 }
+    if ($scenario -eq 'rc38Mixed') { $threads[1].WaitReason=[Diagnostics.ThreadWaitReason]::Executive }
+    if ($scenario -eq 'rc38NoThreads') { $threads=@() }
+    if ($scenario -eq 'rc38Resumed' -and $script:polled -ge 2) { $threads[1].ThreadState=[Diagnostics.ThreadState]::Running }
+    return [pscustomobject]@{Path=$exe;StartTime=@{Ticks=$ticks};Threads=$threads}
+}
+function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
+    if ($scenario -eq 'rc38DormantChanged' -and $script:polled) { $fixture.dormant.stop_requested=$false }
+    return $fixture.dormant
+}
+function Read-CpaCatalog([string]$Root) {
+    if ($scenario -eq 'rc38CatalogMissing') { return $null }
+    $profiles=$fixture.health.profiles | ConvertTo-Json | ConvertFrom-Json
+    if ($scenario -eq 'rc38CatalogChanged') { $profiles[2].id='p-'+('2'*32) }
+    return [pscustomobject]@{schema=1;profiles=$profiles}
+}
+function Read-CpaSuspendedState([string]$Root,[string]$Id) {
+    $script:ledgerReads++
+    if (!$script:polled -or $Root -ne $base) { throw 'Frozen ledger read at wrong time or path' }
+    if ($scenario -eq 'rc38Locked') { throw 'Locked database fixture' }
+    if ($Id -eq 'openai') {
+        $s=$fixture.replies[0].data.view.snapshot
+        if ($scenario -eq 'rc38Restarted') { $s.status='running' }
+        return $s
+    }
+    if ($Id -ne $extra) { throw 'Unexpected frozen ledger' }
+    $s=$fixture.replies[2].data.view.snapshot
+    switch ($scenario) {
+        'rc38AttemptStarted' { $s.pending.repair_terminal=$false }
+        'rc38RepairChanged' { $s.pending.repair.limit='1416.8' }
+        'rc38NewFill' { $s.fills | Add-Member -NotePropertyName another -NotePropertyValue @{order_id='different'} }
+        'rc38NewOwner' { $s.config.lighter_account='different' }
+        'rc38Cleared' { $s.pending=$null; $s.status='stopped'; $s.positions[1].units=14000; $s.lots=@($s.lots[0..13]) }
+        'rc38NewRetry' { $s.pending.repair_attempt++ }
+        'rc38OtherLot' { $s.lots[0].id='replaced' }
+    }
+    return $s
+}
 function Read-CpaLocal([string]$Route) {
+    if ($script:polled) { throw 'Cannot use HTTP on a suspended process' }
     if ($Route -eq '/health') { $script:round++; return $fixture.health }
     $index=switch ($Route) {
         '/api/openai-inventory' { 0 }
@@ -68,6 +154,11 @@ function Read-CpaLocal([string]$Route) {
 
 function New-Fixture {
     $build=@{version='0.2.0-rc.36';runtime='live';dirty=$false}
+    if ($scenario -eq 'tail37') { $build.version='0.2.0-rc.37' }
+    if ($scenario -like 'rc38*') {
+        $build.version='0.2.0-rc.38'; $build.target='x86_64-pc-windows-msvc'
+        $build.source_commit='594e693baa4f5dace671c20dbabb49f62b6856e9'
+    }
     $profiles=@(
         @{id='openai';market='openai';mode='live';capital_multiplier=1}
         @{id='anth';market='anth';mode='live';capital_multiplier=1}
@@ -85,7 +176,8 @@ function New-Fixture {
              emergency_exit=@{completed_ms=222;flat_confirmed_ms=222;remaining_units=@(0,0);accounting_error=''}}
         if ($item.id -eq $extra) {
             $cfg.capital_multiplier=10
-            if ($scenario -ne 'clean') {
+            if ($scenario -notin 'clean','rc38Clean') {
+                if ($scenario -like 'rc38*') { $s.deferred_rules_recovery=$true }
                 $s.status='needs_attention'
                 $s.reason='residual could not be neutralized within protected execution; manual attention required'
                 $s.lots+=@{id='tail';units=70;level=2}
@@ -102,23 +194,42 @@ function New-Fixture {
                 }
                 $s.pending=$p
                 $s.fills['Lighter:abc']=@{order_id=$p.first.id;venue='lighter';side='buy';units=70;price='1452.68'}
+                if ($scenario -like 'rc38*') {
+                    # Synthetic 15-group case from the inherited 0.007 discrepancy.
+                    $s.lots=@(@{id='original';units=1000;level=1})
+                    foreach ($n in 2..14) { $s.lots+=@{id="paired-$n";units=1000;level=$n} }
+                    $s.lots+=@{id='tail';units=70;level=22}; $p.level=22
+                    $s.positions[0].units=-14000; $s.positions[1].units=14070
+                    $s.automatic_entry_pause=@{active=$true;cause='funding'}
+                    $p.recovery_slippage_bps=2
+                }
             }
         }
-        $view=@{snapshot=$s;submission_enabled=$false;accounts=@(
+        $view=@{snapshot=$s;submission_enabled=$false;order_lookup_note='';accounts=@(
             @{venue='lighter';account='L';authenticated=$true;open_orders=0;position_units=$s.positions[0].units;observed_ms=($now-500)}
             @{venue='entropy';account='E';authenticated=$true;open_orders=0;position_units=$s.positions[1].units;observed_ms=($now-500)})}
         if ($item.id -eq 'anth') {
             $s.lots=@(); $cfg.market='anth'; $s.positions=@(@{units=0},@{units=0})
             $dormant=$s; $view=$null
         }
-        $replies+=@{ok=$true;data=@{profile=$item;data_dir=$base;configured=$true;live_build=$true;vault_exists=$true;startup_failure=$null;build=$build;view=$view;csrf='synthetic-private'}}
+        $policy=@{minimum_order_failure='wait_for_legal_verified_close';unknown_order_action='lookup_only'}
+        $replies+=@{ok=$true;data=@{profile=$item;data_dir=$base;configured=$true;live_build=$true;vault_exists=$true;startup_failure=$null;build=$build;view=$view;csrf='synthetic-private';residual_recovery_version=5;recovery_policy=$policy}}
     }
     $replies[1].data.startup_failure=@{operation='launch';issue=@{message='historical dormant account failure'}}
     return (@{health=$health;dormant=$dormant;replies=$replies} | ConvertTo-Json -Depth 18 -Compress | ConvertFrom-Json)
 }
 
 $cases=[ordered]@{
-    clean={}; tail={}; frozen={}; change={}; replacement={}
+    clean={}; tail={}; tail37={}; frozen={}; change={}; replacement={}
+    rc38Clean={}; rc38Tail={}; rc38OtherProcess={}; rc38Mixed={}; rc38Resumed={}; rc38NoThreads={}
+    rc38Locked={}; rc38Restarted={}; rc38DormantChanged={}; rc38AttemptStarted={}; rc38RepairChanged={}
+    rc38CatalogChanged={}; rc38CatalogMissing={}
+    rc38NewFill={}; rc38NewOwner={}; rc38Cleared={}; rc38NewRetry={}; rc38OtherLot={}
+    rc38NoDeferred={ $state.deferred_rules_recovery=$false }
+    rc38FirstActive={ $fixture.replies[0].data.view.snapshot.stop_requested=$false }
+    rc38Unknown={ $view.order_lookup_note='unknown order' }
+    rc38Policy={ $fixture.replies[2].data.recovery_policy.minimum_order_failure='other' }
+    rc38Build={ $fixture.health.build.source_commit='unknown' }
     active={ $fixture.replies[0].data.view.snapshot.stop_requested=$false }
     paused={ $state.paused=$false }
     running={ $state.status='running' }
@@ -150,17 +261,22 @@ $cases=[ordered]@{
     empty={ $fixture.replies[2].data.view=$null; $fixture.dormant=$null }
 }
 foreach ($scenario in $cases.Keys) {
-    $script:round=0; $script:reads=0
+    $script:round=0; $script:reads=0; $script:polled=0; $script:ledgerReads=0
     $fixture=New-Fixture
     $view=$fixture.replies[2].data.view
     $state=$view.snapshot
     & $cases[$scenario]
-    $pass=$scenario -in 'clean','tail'
-    try { $out=Invoke-CpaUpgradeCheck } catch {
+    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail'
+    try { $out=Invoke-CpaUpgradeCheck 6>$null } catch {
         if ($pass) { Write-Host "$scenario $script:CpaPhase $script:CpaBlocker"; throw }
+        if ($scenario -in 'rc38Mixed','rc38NoThreads','rc38OtherProcess','rc38NoDeferred','rc38FirstActive','rc38Unknown','rc38Policy','rc38Build' -and $script:ledgerReads) {
+            throw "Reached suspended ledger read too early in $scenario"
+        }
         continue
     }
-    if (!$pass -or $out.Count -ne 3 -or $out.Loaded -ne 2 -or $out.TailCount -ne [int]($scenario -eq 'tail') -or
+    $suspended=$scenario -eq 'rc38Tail'
+    if (!$pass -or $out.Count -ne 3 -or $out.Loaded -ne 2 -or $out.TailCount -ne [int]($scenario -in 'tail','tail37','rc38Tail') -or
+        $out.Suspended -ne $suspended -or $script:ledgerReads -ne (2*[int]$suspended) -or ($script:polled -gt 0) -ne $suspended -or
         ($out | ConvertTo-Json) -match 'synthetic-private') { throw "Unexpected handoff result in $scenario" }
 }
 Write-Output "$($cases.Count) offline upgrade checks passed."

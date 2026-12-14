@@ -689,6 +689,7 @@ fn evaluate_inner(
         first: None,
         hedge: None,
         repair: None,
+        minimum_recovery: None,
         repair_attempt: 0,
         recovery_slippage_bps: 0,
         recovery_wait_reason: String::new(),
