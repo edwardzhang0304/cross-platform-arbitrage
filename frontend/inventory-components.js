@@ -15,6 +15,16 @@
       className:rounded > 0 ? 'good' : rounded < 0 ? 'badtext' : '',
       title:Number.isFinite(raw) ? `${raw.toFixed(6)} U` : ''};
   }
+  function netProfit(view, quotesFresh) {
+    const {live_orphan, emergency_exit} = view.snapshot;
+    if (!quotesFresh || live_orphan || (emergency_exit && emergency_exit.completed_ms == null)) return profit(null);
+    if (view.net_pnl != null) return profit(view.net_pnl);
+    const risk = view.risk_valuation;
+    if (risk?.depth_complete !== false) return profit(null);
+    const cell = profit(risk.estimated_total_pnl);
+    if (cell.text !== '—') cell.text = '≈ ' + cell.text;
+    return cell;
+  }
 
   function create(profile, get = id => document.getElementById(id)) {
     const paper = profile.mode === 'paper';
@@ -78,7 +88,7 @@
         return `<td data-field="${column.key}" data-label="${escapeHtml(column.label)}"${classes ? ` class="${classes}"` : ''} title="${escapeHtml(cell.title || cell.text)}">${escapeHtml(cell.text)}</td>`;
       }).join('')}</tr>`).join('') : emptyRow(table);
     }
-    function render(view) {
+    function render(view, quotesFresh) {
       const snapshot = view.snapshot;
       const emergency=snapshot.emergency_exit, progress=get('emergency-progress');
       const held=snapshot.lots?.length||snapshot.pending||snapshot.positions?.some(p=>Number(p.units)!==0)
@@ -90,8 +100,7 @@
         (emergency.warnings||[]).filter(Boolean).join('；')+(emergency.accounting_error||'');
       get('groups').textContent = `${(snapshot.lots || []).length} / ${snapshot.closed_groups || 0}`;
       get('groups').title = emergency?.flat_confirmed_ms && !emergency.completed_ms ? '账本组数待核对，实际持仓以上方账户和最近核对时间为准' : '账本持仓组数 / 已平组数';
-      for (const [id, value] of [['pnl', view.net_pnl], ['closed-pnl', view.profit_accounting?.closed_net_profit]]) {
-        const cell = profit(value);
+      for (const [id, cell] of [['pnl', netProfit(view, quotesFresh)], ['closed-pnl', profit(view.profit_accounting?.closed_net_profit)]]) {
         get(id).textContent = cell.text;
         get(id).className = cell.className;
       }

@@ -262,6 +262,7 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
     }
     $tail=$null -ne $s.pending
     if ($tail) {
+        Assert-CpaCheck ($Version -cne '0.2.0-rc.39') 'rc39 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
         $op=Test-CpaTail $s $lots $total $step $sign
         if ($Version -ceq '0.2.0-rc.38') {
             Assert-CpaCheck ($s.deferred_rules_recovery -is [bool] -and $s.deferred_rules_recovery) '这笔订单不属于旧版已确认的最低金额拒单接续。'
@@ -360,8 +361,12 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36、rc37 和 rc38 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc39 的正式 Windows 实盘包。'
+        if ($health.version -ceq '0.2.0-rc.39') {
+            Assert-CpaCheck ($health.build.source_commit -ceq 'a1351b4b104c0c7f58759150f13b1c40f7fc7df9' -and
+                $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc39 原版 Windows 构建。'
+        }
         if ($health.version -ceq '0.2.0-rc.38') {
             Assert-CpaCheck ($health.build.source_commit -ceq '594e693baa4f5dace671c20dbabb49f62b6856e9' -and
                 $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc38 原版 Windows 构建。'

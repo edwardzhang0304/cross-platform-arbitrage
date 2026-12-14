@@ -40,14 +40,15 @@ function render(payload){
   const b=payload.build;$('build-identity').textContent=b?`程序 ${b.version} · 核心 ${b.strategy_core_sha256.slice(0,12)} · 参数 ${(payload.rules_fingerprint||'未加载').slice(0,12)}${b.dirty?' · 开发版本':''}`:'核心版本：旧版未提供';
   $('mode-tag').textContent=profile.mode==='paper'?'模拟账户 · 虚拟资金':'真实账户 · 只读';$('mode-tag').className='badge';$('updated').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
   $('status-line').textContent=`5 秒双次确认 · 逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
-  components.render(v);
-  if(window.MonitorUI)window.MonitorUI.render(payload);
   const market=marketPayload(v),visuals=window.OpenaiMarketVisuals;
+  const quotes=visuals.quoteRows(market,Date.now(),true);
+  components.render(v,quotes.length===2&&quotes.every(q=>q.fresh));
+  if(window.MonitorUI)window.MonitorUI.render(payload);
   visuals.renderCharts(market,$);
   const direction=visuals.displayDirection(market);
   const mean=v.directional_means?.[direction==='shortL'?1:0];
   $('comparison-chart-note').textContent=`开仓 MA5m ${mean==null?'—':money(mean)+' U'}`;
-  visuals.renderQuoteCards(visuals.quoteRows(market,Date.now(),true),direction,$);
+  visuals.renderQuoteCards(quotes,direction,$);
 }
 async function refresh(){try{const r=await fetch(profile.api,{cache:'no-store'});const response=await r.json();render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error})}catch(error){if(window.MonitorUI)window.MonitorUI.disconnected(error.message);$('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn'}}
 refresh();setInterval(refresh,2000);

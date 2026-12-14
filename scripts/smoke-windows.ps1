@@ -56,7 +56,7 @@ try {
   if (!$ExtraMonitor.Contains($ExtraProfile.inventory_api) -or !$ExtraMonitor.Contains('quantityDecimals":4')) { throw 'New account monitor target or quantity scale incorrect' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc39升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc40升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
@@ -123,7 +123,9 @@ try {
   $ChartSource=(Invoke-WebRequest "$Base/assets/openai-market-visuals.js").Content
   if ($ChartSource -notmatch 'CHART_WINDOW_MS=8\*60\*60\*1000') { throw 'Packaged chart window is not eight hours' }
   if ($ChartSource -notmatch 'CANDLE_MS=5\*60\*1000' -or $ChartSource -notmatch 'data-candle' -or $ChartSource -notmatch 'function spreadAxis') { throw 'Packaged candle chart or automatic scale missing' }
-  if ((Invoke-WebRequest "$Base/assets/inventory-components.js").Content -notmatch 'window.InventoryComponents') { throw 'Inventory component asset unavailable' }
+  $InventoryScript=(Invoke-WebRequest "$Base/assets/inventory-components.js").Content
+  if (!$InventoryScript.Contains('window.InventoryComponents')) { throw 'Inventory component asset unavailable' }
+  if (!$InventoryScript.Contains('risk.estimated_total_pnl') -or !$InventoryScript.Contains('depth_complete') -or !$Monitor.Contains('quotes.every(q=>q.fresh)')) { throw 'Net profit estimate or quote freshness guard missing' }
   $ControlPage = (Invoke-WebRequest "$Base/").Content
   if ($ControlPage -notmatch '/api/portable') { throw 'Control page missing' }
   if ($ControlPage -notmatch 'Cross-Platform Arbitrage' -or $ControlPage -notmatch 'OPENAI 账号1 实盘') { throw 'OPENAI product/market title is incorrect' }

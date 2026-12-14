@@ -159,6 +159,10 @@ function New-Fixture {
         $build.version='0.2.0-rc.38'; $build.target='x86_64-pc-windows-msvc'
         $build.source_commit='594e693baa4f5dace671c20dbabb49f62b6856e9'
     }
+    if ($scenario -like 'rc39*') {
+        $build.version='0.2.0-rc.39'; $build.target='x86_64-pc-windows-msvc'
+        $build.source_commit='a1351b4b104c0c7f58759150f13b1c40f7fc7df9'
+    }
     $profiles=@(
         @{id='openai';market='openai';mode='live';capital_multiplier=1}
         @{id='anth';market='anth';mode='live';capital_multiplier=1}
@@ -176,7 +180,7 @@ function New-Fixture {
              emergency_exit=@{completed_ms=222;flat_confirmed_ms=222;remaining_units=@(0,0);accounting_error=''}}
         if ($item.id -eq $extra) {
             $cfg.capital_multiplier=10
-            if ($scenario -notin 'clean','rc38Clean') {
+            if ($scenario -notin 'clean','rc38Clean','rc39Clean','rc39Build','rc39Target') {
                 if ($scenario -like 'rc38*') { $s.deferred_rules_recovery=$true }
                 $s.status='needs_attention'
                 $s.reason='residual could not be neutralized within protected execution; manual attention required'
@@ -221,6 +225,9 @@ function New-Fixture {
 
 $cases=[ordered]@{
     clean={}; tail={}; tail37={}; frozen={}; change={}; replacement={}
+    rc39Clean={}; rc39Tail={}
+    rc39Build={ $fixture.health.build.source_commit='unknown' }
+    rc39Target={ $fixture.health.build.target='aarch64-apple-darwin' }
     rc38Clean={}; rc38Tail={}; rc38OtherProcess={}; rc38Mixed={}; rc38Resumed={}; rc38NoThreads={}
     rc38Locked={}; rc38Restarted={}; rc38DormantChanged={}; rc38AttemptStarted={}; rc38RepairChanged={}
     rc38CatalogChanged={}; rc38CatalogMissing={}
@@ -266,7 +273,7 @@ foreach ($scenario in $cases.Keys) {
     $view=$fixture.replies[2].data.view
     $state=$view.snapshot
     & $cases[$scenario]
-    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail'
+    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean'
     try { $out=Invoke-CpaUpgradeCheck 6>$null } catch {
         if ($pass) { Write-Host "$scenario $script:CpaPhase $script:CpaBlocker"; throw }
         if ($scenario -in 'rc38Mixed','rc38NoThreads','rc38OtherProcess','rc38NoDeferred','rc38FirstActive','rc38Unknown','rc38Policy','rc38Build' -and $script:ledgerReads) {

@@ -3,6 +3,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
+const {quoteRows}=require('../frontend/openai-market-visuals.js');
 
 function fixture(profile){
   const html=fs.readFileSync(path.join(__dirname,'../frontend/openai-live-monitor.html'),'utf8');
@@ -10,7 +11,7 @@ function fixture(profile){
   const elements=new Map();
   const element=id=>{if(!elements.has(id))elements.set(id,{});return elements.get(id)};
   const context=vm.createContext({document:{getElementById:element},
-    window:{InventoryProfile:profile,OpenaiMarketVisuals:{renderCharts(){},displayDirection(){return 'shortL'},renderQuoteCards(){},quoteRows(){return []}}},
+    window:{InventoryProfile:profile,OpenaiMarketVisuals:{renderCharts(){},displayDirection(){return 'shortL'},renderQuoteCards(){},quoteRows}},
     fetch:()=>new Promise(()=>{}),setInterval(){}});
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../frontend/glass-ui.js'),'utf8'),context);
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../frontend/inventory-components.js'),'utf8'),context);
@@ -19,9 +20,66 @@ function fixture(profile){
     snapshot:{config:{mode:'live'},direction:'lighter_short',lots:[
       {id:'a',opened_ms:1000,units:80,entry_spread:'7.61'},
       {id:'b',opened_ms:2000,units:90,entry_spread:'10.2'}],fills:{}},
-    books:[],net_pnl:'-0.28'}};
+    books:[100,95].map(price=>({connected:true,received_ms:Date.now(),bids:[{price,units:170}],asks:[{price:price+1,units:170}]})),
+    net_pnl:'-0.28'}};
   return {render:()=>context.render(payload),payload,element};
 }
+
+test('net profit marks only a shallow-book valuation and returns to normal when depth recovers',()=>{
+  const f=fixture(),v=f.payload.view;
+  v.profit_accounting={closed_net_profit:'4.25'};
+  v.net_pnl=null;
+  v.books[1].bids[0].units=140;
+  v.risk_valuation={depth_complete:false,unseen_exit_units:[0,30]};
+  for(const [value,text,color] of [
+    ['-7.541','≈ -7.54 U','badtext'],['12.3456','≈ 12.35 U','good'],[0,'≈ 0.00 U',''],
+    [null,'—',''],['invalid','—','']
+  ]){
+    v.risk_valuation.estimated_total_pnl=value;
+    f.render();
+    assert.equal(f.element('pnl').textContent,text);
+    assert.equal(f.element('pnl').className,color);
+    assert.equal(f.element('closed-pnl').textContent,'4.25 U');
+  }
+  v.books[1].bids[0].units=170;
+  v.risk_valuation={depth_complete:true,estimated_total_pnl:'12.3456'};
+  f.render();assert.equal(f.element('pnl').textContent,'—');
+  v.net_pnl='12.3456';
+  f.render();assert.equal(f.element('pnl').textContent,'12.35 U');
+});
+
+test('either book going stale, disconnecting or losing a quote clears both kinds of net profit',()=>{
+  for(const net of ['1.23',null])for(const side of [0,1]){
+    const f=fixture(),v=f.payload.view,book=v.books[side];
+    v.snapshot.config.book_max_age_ms=500;
+    v.net_pnl=net;
+    v.risk_valuation={depth_complete:net!=null,estimated_total_pnl:'1.23'};
+    v.profit_accounting={closed_net_profit:'4.25'};
+    for(const change of [{received_ms:Date.now()-1000},{connected:false},{asks:[]}]){
+      const original={...book};
+      f.render();assert.equal(f.element('pnl').textContent,net==null?'≈ 1.23 U':'1.23 U');
+      Object.assign(book,change);f.render();
+      assert.equal(f.element('pnl').textContent,'—');
+      assert.equal(f.element('pnl').className,'');
+      assert.equal(f.element('closed-pnl').textContent,'4.25 U');
+      Object.assign(book,original);
+    }
+  }
+});
+
+test('a risk estimate never overrides withheld net profit during recovery or emergency exit',()=>{
+  const f=fixture(),v=f.payload.view;
+  v.net_pnl=null;
+  f.render();assert.equal(f.element('pnl').textContent,'—');
+  v.risk_valuation={depth_complete:false,estimated_total_pnl:'-1'};
+  v.snapshot.live_orphan={};
+  f.render();assert.equal(f.element('pnl').textContent,'—');
+  v.snapshot.live_orphan=null;
+  v.snapshot.emergency_exit={completed_ms:null};
+  f.render();assert.equal(f.element('pnl').textContent,'—');
+  v.snapshot.emergency_exit.completed_ms=1;
+  f.render();assert.equal(f.element('pnl').textContent,'≈ -1.00 U');
+});
 
 test('a completed emergency from an older round cannot label a held account flat',()=>{
   const f=fixture();
