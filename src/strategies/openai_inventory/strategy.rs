@@ -500,10 +500,7 @@ fn evaluate_inner(
             let previous = std::mem::take(&mut s.previous_group_exit);
             let mut confirmed = Vec::new();
             for lot in &s.lots {
-                let mut qty = s.config.common_units(s.config.close_slice_notional, books[0].mid().unwrap())?.min(lot.units);
-                if s.config.shared_exit_conditions && lot.units-qty>0
-                    && s.config.quantity(lot.units-qty)*books[0].mid().unwrap()<Decimal::from(10) {qty=lot.units;}
-                qty = execution::protected_close_units(s, books, qty, now)?;
+                let qty = profit_slice_units(s, books, lot.units, now)?;
                 if qty == 0 { continue; }
                 let eligible = funding_ready && if s.config.shared_exit_conditions {
                     shared_profit_exit_with_funding(s,Some(lot),books,qty,mean,now,&funding).unwrap_or(false)
@@ -539,21 +536,24 @@ fn evaluate_inner(
         }
         let normal_exit = s.exit_batch_active && eligible;
         if s.close_requested || normal_exit {
-            let mut qty =
-                s.config.common_units(s.config.close_slice_notional, books[0].mid().unwrap())?.min(held);
-            if held - qty > 0 && s.config.quantity(held - qty) * books[0].mid().unwrap() < Decimal::from(10)
-            {
-                qty = held;
-            }
-            if s.close_requested {
+            let qty = if s.close_requested {
                 // Stop-loss/margin exits need only the depth of this slice,
                 // never executable depth for the entire held inventory.
-                qty = execution::protected_close_units(s, books, qty, now)?;
+                let mid = books[0].mid().unwrap();
+                let mut qty = s.config.common_units(s.config.close_slice_notional, mid)?.min(held);
+                if held > qty && s.config.quantity(held - qty) * mid < Decimal::from(10) {
+                    qty = held;
+                }
+                let qty = execution::protected_close_units(s, books, qty, now)?;
                 if qty == 0 {
                     s.reason = "protected close waiting for executable slice depth; close request retained".into();
                     return Ok(None);
                 }
-            }
+                qty
+            } else {
+                let qty = profit_slice_units(s, books, held, now)?;
+                if legal_profit_size(s, books, qty, now)? { qty } else { 0 }
+            };
             if qty > 0 {
                 action = Some((Action::Close, 0, qty));
             }
@@ -743,6 +743,45 @@ fn group_exit_with_funding(s: &Snapshot, lot: &Lot, books: &[Book; 2], qty: i64,
     Ok(lot.entry_spread - exit_spread >= s.config.group_take_profit && net > s.config.exit_profit_reserve)
 }
 
+/// Check both submitted price bounds even for a small lot whose entire
+/// remainder fits the book. Only a venue's actual full position can qualify
+/// for a full-close exception. No depth is assumed for a future remainder.
+fn legal_profit_size(s: &Snapshot, books: &[Book; 2], units: i64, now: u64) -> Result<bool> {
+    if units <= 0 || units % s.config.common_step() != 0 { return Ok(false); }
+    for venue in [Venue::Lighter, Venue::Entropy] {
+        let book = &books[venue.index()];
+        book.validate(now, s.config.book_max_age_ms)?;
+        let side = s.direction.side(venue, Action::Close);
+        let limit = execution::protected_price_bound(s, book, venue, side, s.config.execution_slippage_bps)?;
+        if !execution::legal_reduction(s, venue, side, units, limit)? { return Ok(false); }
+    }
+    Ok(true)
+}
+
+/// Prefer finishing this lot when the configured slice would strand dust.
+/// If the book cannot fill it all, take less so the remainder is tradable.
+/// The slice itself may still need to join other confirmed profitable lots.
+fn profit_slice_units(s: &Snapshot, books: &[Book; 2], held: i64, now: u64) -> Result<i64> {
+    let mut wanted = s.config.common_units(s.config.close_slice_notional, books[0].mid().unwrap())?.min(held);
+    if wanted < held && !legal_profit_size(s, books, held - wanted, now)? {
+        wanted = held;
+    }
+    if wanted == 0 { return Ok(0); }
+    let units = execution::protected_close_units(s, books, wanted, now)?;
+    if units == 0 || units == held || legal_profit_size(s, books, held - units, now)? {
+        return Ok(units);
+    }
+    // Search common quantity steps, keeping the largest slice with a legal tail.
+    let step = s.config.common_step();
+    let (mut lo, mut hi) = (0, units / step);
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if legal_profit_size(s, books, held - mid * step, now)? { lo = mid; }
+        else { hi = mid - 1; }
+    }
+    Ok(lo * step)
+}
+
 /// Select whole candidate slices in lot order against shared depth, not the same
 /// liquidity once per group. Only individually confirmed lots may be candidates.
 pub fn select_close_batch(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAllocation], now: u64)
@@ -757,14 +796,25 @@ pub fn select_close_batch(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAl
         let lot = s.lots.iter().find(|l| l.id == allocation.lot_id)
             .ok_or_else(|| anyhow::anyhow!("selected group missing"))?;
         ensure!(allocation.units <= lot.units, "batch exit exceeds selected group inventory");
+        if lot.units > allocation.units && !legal_profit_size(s, books, lot.units - allocation.units, now)? {
+            continue;
+        }
         if !group_exit_with_funding(s, lot, books, allocation.units, now, &funding).unwrap_or(false) { continue; }
         let combined = total.checked_add(allocation.units).ok_or_else(|| anyhow::anyhow!("batch quantity overflow"))?;
         if [Venue::Lighter, Venue::Entropy].into_iter().all(|v|
             execution::protected_limit(s, books, v, s.direction.side(v, Action::Close), combined, now).is_ok()) {
             selected.push(allocation.clone());
             total = combined;
+        } else if !legal_profit_size(s, books, total, now)?
+            && legal_profit_size(s, books, allocation.units, now)? {
+            // A small earlier lot cannot consume the only available depth
+            // and prevent a later, independently confirmed legal exit.
+            selected.clear();
+            selected.push(allocation.clone());
+            total = allocation.units;
         }
     }
+    if !legal_profit_size(s, books, total, now)? { selected.clear(); }
     Ok(selected)
 }
 
@@ -788,7 +838,7 @@ pub fn normal_exit_eligible(s: &Snapshot, books: &[Book; 2], now: u64) -> Result
             && now - s.funding_synced_ms <= 90_000, "funding reconciliation required before profit exit");
     }
     if let Some(op) = &s.pending {
-        if op.requested_units <= 0 { return Ok(false); }
+        if !legal_profit_size(s, books, op.requested_units, now)? { return Ok(false); }
         if !op.close_allocations.is_empty() {
             ensure!(s.config.exit_policy == ExitPolicy::PerGroup, "group exit policy mismatch");
             ensure!(op.close_allocations.iter().map(|a| a.units).sum::<i64>() == op.requested_units,
@@ -798,7 +848,14 @@ pub fn normal_exit_eligible(s: &Snapshot, books: &[Book; 2], now: u64) -> Result
         if let Some(id) = &op.close_lot_id {
             ensure!(s.config.exit_policy == ExitPolicy::PerGroup, "group exit policy mismatch");
             let lot=s.lots.iter().find(|l| &l.id==id).ok_or_else(|| anyhow::anyhow!("selected group missing"))?;
+            if lot.units > op.requested_units && !legal_profit_size(s, books, lot.units - op.requested_units, now)? {
+                return Ok(false);
+            }
             return group_exit_eligible(s, lot, books, op.requested_units, now);
+        }
+        let held = s.paired_units();
+        if held > op.requested_units && !legal_profit_size(s, books, held - op.requested_units, now)? {
+            return Ok(false);
         }
     }
     let mean=reference_mean_for(s,now,s.direction).ok_or_else(|| anyhow::anyhow!("missing close reference mean"))?;
@@ -844,3 +901,7 @@ fn shared_profit_exit_with_funding(s: &Snapshot, lot: Option<&Lot>, books: &[Boo
     Ok(((lot.is_some() && s.config.accumulation.is_some()) || exit_spread<=mean)
         && net>Decimal::ZERO && target_met)
 }
+
+#[cfg(test)]
+#[path = "normal_close_minimum_tests.rs"]
+mod normal_close_minimum_tests;

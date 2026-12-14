@@ -23,6 +23,14 @@ function fixture(profile){
   return {render:()=>context.render(payload),payload,element};
 }
 
+test('a completed emergency from an older round cannot label a held account flat',()=>{
+  const f=fixture();
+  Object.assign(f.payload.view.snapshot,{status:'stopped',emergency_exit:{completed_ms:1}});
+  f.render();
+  assert.equal(f.element('emergency-progress').hidden,true);
+  assert.equal(f.element('emergency-progress').textContent,'');
+});
+
 test('old/incomplete accounting shows unknown group profit, not zero or a guessed total',()=>{
   const f=fixture();f.render();
   assert.equal((f.element('lots').innerHTML.match(/>—<\/td>/g)||[]).length,6);

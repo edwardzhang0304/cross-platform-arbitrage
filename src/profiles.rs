@@ -103,8 +103,7 @@ pub fn load_paper_config(root: &Path, market: MarketPair) -> Result<InventoryCon
     let config = if file.exists() { serde_json::from_slice(&fs::read(&file)?)? }
         else { let c = paper_config(market)?; crate::portable::atomic_json(&file, &c)?; c };
     id.validate(&config)?;
-    let desired = crate::openai_inventory::rules_upgrade::current_config(&config)?;
-    crate::openai_inventory::rules_upgrade::migrate_ledger(&id.ledger(root), &desired)?;
+    let desired = crate::openai_inventory::rules_upgrade::prepare_for_load(&id.ledger(root), &config)?;
     if desired != config { crate::portable::atomic_json(&file, &desired)?; }
     Ok(desired)
 }

@@ -187,7 +187,9 @@ impl InventoryService {
                     biased;
                     Some(command)=rx.recv()=>{
                         let name=serde_json::to_string(&command.control).unwrap();
-                        let repair_evidence = if matches!(command.control, Control::Reconcile) {
+                        let restricted=state.deferred_rules_recovery && !matches!(command.control,
+                            Control::Pause|Control::Stop|Control::CloseAll|Control::Shutdown);
+                        let repair_evidence = if restricted {Ok(())} else if matches!(command.control, Control::Reconcile) {
                             match venue::fresh_reconciled_accounts(&workers,config.account_max_age_ms).await {
                                 Ok(a)=>{accounts=Some(a);last_accounts=crate::domain::now_ms();Ok(())},
                                 Err(e)=>Err(e),
@@ -197,7 +199,9 @@ impl InventoryService {
                             if result.is_ok() {last_accounts=crate::domain::now_ms();funding_warning.clear();}
                             result
                         } else { Ok(()) };
-                        let outcome=if matches!(command.control, Control::ConfirmRollbackRecovery) {
+                        let outcome=if restricted {
+                            Err(anyhow::anyhow!("旧单接续期间不能启动或修改策略。配平停止后，请锁定此账户，再解锁并加载原账本完成升级。"))
+                        } else if matches!(command.control, Control::ConfirmRollbackRecovery) {
                             super::manual_recovery::confirm(&mut state,&mut store,&workers,&command.id,Some(&books)).await.map(|fresh| {
                                 if let Some(a)=fresh {accounts=Some(a);last_accounts=crate::domain::now_ms();}
                             })
@@ -329,8 +333,8 @@ impl InventoryService {
                             } else if state.pending.is_some() && state.status!=Status::NeedsAttention {
                                 execution::advance(&mut state,&mut store,&workers,&current,now).await?;
                                 last_accounts=0;
-                            } else if execution::automatic_repair_due(&state,now)
-                                && now.saturating_sub(last_repair_check)>=execution::REPAIR_RETRY_DELAY_MS {
+                            } else if now.saturating_sub(last_repair_check)>=execution::REPAIR_RETRY_DELAY_MS
+                                && execution::repair_ready(&state,&current,now) {
                                 last_repair_check=now;
                                 let mut next=state.clone();
                                 if execution::defer_unfillable_recovery(&mut next,&books.read().unwrap().clone(),now)? {
@@ -341,10 +345,18 @@ impl InventoryService {
                                 let verified=venue::fresh_reconciled_accounts(&workers,config.account_max_age_ms).await?;
                                 let checked_at=crate::domain::now_ms();
                                 let mut next=state.clone();
-                                if execution::resume_protected_repair(&mut next,&verified,
-                                    &books.read().unwrap().clone(),checked_at)? {
-                                    store.commit(&next,checked_at,"residual_retry_rest_verified")?;
-                                    state=next;
+                                let verified_books=books.read().unwrap().clone();
+                                if execution::resume_protected_repair(&mut next,&verified,&verified_books,checked_at)? {
+                                    if next.deferred_rules_recovery && next.status==Status::Recovering {
+                                        // Keep the terminal refusal durable until attempt_started.
+                                        // A crash cannot turn stale REST evidence into permission to send.
+                                        state=next;
+                                        execution::advance_with_hedge_evidence(&mut state,&mut store,&workers,
+                                            &verified_books,checked_at,Some(&verified)).await?;
+                                    } else {
+                                        store.commit(&next,checked_at,"residual_retry_rest_verified")?;
+                                        state=next;
+                                    }
                                 }
                                 accounts=Some(verified);last_accounts=checked_at;
                             } else {

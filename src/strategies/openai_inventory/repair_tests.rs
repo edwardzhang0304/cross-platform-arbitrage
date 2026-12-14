@@ -20,6 +20,8 @@ fn entry_four_bps_never_changes_ordinary_close_limits_or_five_bps_hedge_cap() {
             assert_eq!(r.limit,d(2000)*(Decimal::ONE+Decimal::from(side.sign())*Decimal::new(4,4)));
         }
         s.pending.as_mut().unwrap().action=Action::Close;
+        // Each reducing direction must have enough opposite-side inventory.
+        s.positions[venue.index()].units=-side.sign()*(qty+100);
         for suffix in ["first","hedge"] {
             let r=request(&s,&b,venue,side,qty,true,suffix,now).unwrap();
             assert_eq!(r.limit,d(2000)*(Decimal::ONE+Decimal::from(side.sign())*Decimal::new(1,4)));
@@ -407,6 +409,7 @@ async fn rc10_close_990_to_810_slices_180_with_partial_fill_and_real_ledger_reop
     for market in [MarketPair::Openai,MarketPair::Anth] {
         for direction in [Direction::LighterShort,Direction::LighterLong] {
             let mut now=crate::domain::now_ms();
+            // The final two common steps must themselves clear the 10 U minimum.
             let scale=market.common_step()/10;
             let (mut s,mut a,mut b)=close_incident(now,direction);
             s.config.market=market;s.positions=Default::default();s.fills.clear();s.lots.clear();
@@ -414,30 +417,30 @@ async fn rc10_close_990_to_810_slices_180_with_partial_fill_and_real_ledger_reop
                 let id=format!("synthetic-selected-{i}");
                 for venue in [Venue::Lighter,Venue::Entropy] {
                     s.record_fill(&Fill{id:format!("{id}-{venue:?}"),order_id:format!("{id}-entry"),
-                        venue,side:direction.open_side(venue),units:90*scale,price:d(2000),fee:Decimal::ZERO,time_ms:now-20_000},None).unwrap();
+                        venue,side:direction.open_side(venue),units:90*scale,price:d(6000),fee:Decimal::ZERO,time_ms:now-20_000},None).unwrap();
                 }
                 s.lots.push(Lot{id,units:90*scale,level:i,opened_ms:now-20_000,entry_spread:d(20),entry_net_spread:Some(d(20))});
             }
             let untouched=serde_json::to_value(&s.lots[..9]).unwrap();
             let p=s.pending.as_mut().unwrap();
-            p.requested_units=180*scale;p.first_filled=180*scale;p.first_value=d(2000)*d(180*scale);
+            p.requested_units=180*scale;p.first_filled=180*scale;p.first_value=d(6000)*d(180*scale);
             p.first.as_mut().unwrap().units=180*scale;
-            p.first.as_mut().unwrap().limit=d(2000);
+            p.first.as_mut().unwrap().limit=d(6000);
             p.close_allocations=s.lots[9..].iter().map(|l|CloseAllocation{lot_id:l.id.clone(),units:l.units}).collect();
             let first=p.first.clone().unwrap();
             s.record_fill(&Fill{id:"synthetic-first-close".into(),order_id:first.id.clone(),venue:first.venue,
-                side:first.side,units:first.units,price:d(2000),fee:Decimal::ZERO,time_ms:now-8500},None).unwrap();
+                side:first.side,units:first.units,price:d(6000),fee:Decimal::ZERO,time_ms:now-8500},None).unwrap();
             s.close_requested=true;s.stop_after_close=true;
             let pending_before=serde_json::to_value(&s.pending).unwrap();
             cancel_close_all(&mut s).unwrap();
             assert_eq!(serde_json::to_value(&s.pending).unwrap(),pending_before);
             let side=direction.open_side(Venue::Entropy).opposite();
-            b[0].bids=vec![Level{price:d(1999),units:5000*scale}];
-            b[0].asks=vec![Level{price:d(2001),units:5000*scale}];
-            b[1].bids=vec![Level{price:d(1999),units:5000*scale}];
-            b[1].asks=vec![Level{price:d(2001),units:5000*scale}];
-            let thin=vec![Level{price:d(2000),units:65*scale},
-                Level{price:if side==Side::Sell{d(1998)}else{d(2002)},units:5000*scale}];
+            b[0].bids=vec![Level{price:d(5999),units:5000*scale}];
+            b[0].asks=vec![Level{price:d(6001),units:5000*scale}];
+            b[1].bids=vec![Level{price:d(5999),units:5000*scale}];
+            b[1].asks=vec![Level{price:d(6001),units:5000*scale}];
+            let thin=vec![Level{price:d(6000),units:65*scale},
+                Level{price:if side==Side::Sell{d(5996)}else{d(6004)},units:5000*scale}];
             if side==Side::Sell{b[1].bids=thin;}else{b[1].asks=thin;}
             let sent=std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let workers=[Venue::Lighter,Venue::Entropy].map(|v|venue::AccountWorker::spawn(v,Mode::Paper,true,
@@ -471,7 +474,7 @@ async fn rc10_close_990_to_810_slices_180_with_partial_fill_and_real_ledger_reop
             assert_eq!(requests.iter().map(|r|&r.id).collect::<std::collections::BTreeSet<_>>().len(),4);
             assert!(requests.iter().all(|r|r.reduce_only && r.venue==Venue::Entropy && r.side==side));
             for (i,r) in requests.iter().enumerate() {
-                let bound=d(2000)*(Decimal::ONE+Decimal::from(side.sign())*Decimal::from(i+2)/d(10000));
+                let bound=d(6000)*(Decimal::ONE+Decimal::from(side.sign())*Decimal::from(i+2)/d(10000));
                 assert_eq!(r.limit,market.protected_price(Venue::Entropy,bound,side==Side::Buy).unwrap());
             }
             assert!(s.pending.is_none() && s.paused && s.stop_requested);

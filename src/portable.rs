@@ -42,8 +42,7 @@ impl ProfilePaths {
         } else {atomic_json(&self.accounts,s)}
     }
     pub fn upgrade_rules(&self, s: &mut Settings) -> Result<()> {
-        let desired = crate::openai_inventory::rules_upgrade::current_config(&s.strategy)?;
-        crate::openai_inventory::rules_upgrade::migrate_ledger(&self.database, &desired)?;
+        let desired = crate::openai_inventory::rules_upgrade::prepare_for_load(&self.database, &s.strategy)?;
         if desired != s.strategy {
             let mut next = s.clone(); next.strategy = desired;
             // Commit the durable ledger first. If this atomic file replacement

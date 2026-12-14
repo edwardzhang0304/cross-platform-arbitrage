@@ -11,6 +11,11 @@
   function state(s){if(!s)return {text:'未加载',tone:'neutral'};if(s.emergency_exit?.flat_confirmed_ms&&!s.emergency_exit.completed_ms)return {text:'已清仓，账本核对中',tone:'warn'};return {text:labels[s.status]||s.status||'未知状态',tone:s.status==='running'?'good':['stopped','paused'].includes(s.status)?'neutral':s.status==='needs_attention'?'bad':'warn'};}
   function automaticPause(s){return s?.status==='paused_entries'&&!s.paused&&!s.stop_requested&&!!s.automatic_entry_pause?.active;}
   function entryPauseDescription(s){if(!automaticPause(s))return '';return (s.automatic_entry_pause.cause==='funding'?'本组加仓资金或保证金不足':'本组盘口深度或滑点条件不足')+'，已自动暂停新增开仓；平仓与止损继续，条件持续恢复后自动解除。';}
+  function recoveryDescription(s){
+    if(!s?.deferred_rules_recovery||s.loss_stop||s.close_requested||s.emergency_exit&&!s.emergency_exit.completed_ms)return '';
+    if(s.pending)return '仅接续旧平仓，需核对原订单、持仓、盘口深度和 Entropy 最低金额。暂不开仓或加仓。';
+    return s.status==='stopped'?'旧平仓已结束。核对持仓后，在账户与密钥中锁定此账户，再解锁并加载原账本完成升级。':'正在核对旧平仓和账户。';
+  }
   function paired(view,now){const s=view?.snapshot,a=view?.accounts||[];if(!s||a.length!==2)return {text:'加载账户后核对两边持仓',ok:false};const by=v=>a.find(a=>a.venue===v),l=by('lighter'),e=by('entropy');const max=s.config?.account_max_age_ms??3000;const fresh=r=>r&&r.authenticated&&number(r.observed_ms)<=now+1000&&now-number(r.observed_ms)<=max;const ledger=s.positions||[];
     if(!fresh(l)||!fresh(e))return {text:'账户数据待更新，暂不能确认配平',ok:false};
     if(s.pending||s.orphan||s.orphan_exposure||s.emergency_exit&&!s.emergency_exit.completed_ms)return {text:'订单或持仓仍在核对，以实盘监控为准',ok:false};
@@ -24,7 +29,7 @@
     async function refresh(){if(busy||Date.now()-last<5000)return;busy=true;last=Date.now();try{const r=await(await fetch('/api/accounts',{cache:'no-store'})).json();if(r.ok&&Array.isArray(r.data?.profiles))render(r.data.profiles);}catch{/* Current account remains independently readable. */}finally{busy=false;}}
     return {render,refresh};
   }
-  const api={number,amount,escape,entryAvailable,accountFresh,accountForDisplay,state,automaticPause,entryPauseDescription,paired,createAccountNavigation};
+  const api={number,amount,escape,entryAvailable,accountFresh,accountForDisplay,state,automaticPause,entryPauseDescription,recoveryDescription,paired,createAccountNavigation};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.GlassUI=api;
 })(typeof window==='undefined'?globalThis:window);

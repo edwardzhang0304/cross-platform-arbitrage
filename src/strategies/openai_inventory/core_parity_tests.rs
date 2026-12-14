@@ -185,6 +185,20 @@ fn paper_and_live_share_the_same_decision_trace() {
             }
         }
     }}}
+    for (case,price,depth,expected) in [("minimum",1400,100,false),("thin",1430,60,false),
+        ("fresh",1430,100,true),("stale",1430,100,false)] {
+        let now=100_000;
+        let paper=execution::minimum_close_fixture(now);
+        let mut live=paper.clone();
+        live.config.mode=Mode::Live;
+        let books=[1450,price].map(|p|Book{bids:vec![Level{price:d(p),units:depth}],
+            asks:vec![Level{price:d(p+1),units:depth}],received_ms:if case=="stale"{1}else{now},connected:true});
+        for state in [&paper,&live] {
+            assert!(execution::minimum_close_resume_eligible(state));
+            assert_eq!(execution::repair_ready(state,&books,now),expected);
+        }
+        trace.push(serde_json::json!({"minimum_close":case,"ready":execution::repair_ready(&paper,&books,now)}));
+    }
     if let Some(path) = std::env::var_os("STRATEGY_PARITY_REPORT") {
         let mut report = crate::build_info::current();
         report["trace_sha256"] = format!("{:x}", Sha256::digest(serde_json::to_vec(&trace).unwrap())).into();

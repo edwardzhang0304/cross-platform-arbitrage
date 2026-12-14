@@ -403,6 +403,9 @@ pub struct LossStop {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Keep the old rules frozen until an inherited close has been reconciled.
+    #[serde(default)]
+    pub deferred_rules_recovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_exit: Option<super::emergency_exit::EmergencyExit>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -573,6 +576,7 @@ impl Snapshot {
             previous_exit: None,
             exit_batch_active: false,
             stop_requested: false,
+            deferred_rules_recovery: false,
             schema: 1,
             armed: vec![true; config.max_groups],
             config,
@@ -876,6 +880,14 @@ impl Snapshot {
                 Status::Closing
             };
             self.reason = "total loss limit latched; protected close and stop".into();
+        } else if self.deferred_rules_recovery && op.action == Action::Close
+            && self.stop_requested && !self.close_requested && !self.stop_after_close {
+            // Never arm the ordinary cooldown on an inherited operation. Keep
+            // the existing counters and latches, then migrate on the next load.
+            self.paused = true;
+            self.resume_after_recovery = false;
+            self.status = Status::Stopped;
+            self.reason = "旧平仓已配平，保持停止。核对持仓后锁定此账户，再解锁并加载原账本完成升级。".into();
         } else if self.entry_margin_block.is_some() {
             self.paused = true;
             self.recovery_after_ms = None;

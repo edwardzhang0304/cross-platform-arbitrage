@@ -10,9 +10,11 @@ $Package='dist/Cross-Platform-Arbitrage-Windows-x64'
 New-Item -ItemType Directory -Force $Package | Out-Null
 Copy-Item $Exe "$Package/Cross-Platform-Arbitrage.exe"
 Copy-Item README.md "$Package/使用说明.md"
-foreach ($File in @('Read-Diagnostics.ps1','DiagnosticsSqlite.cs','Run-Diagnostics.cmd','Confirm-Rollback-Recovery.ps1')) { Copy-Item "scripts/$File" "$Package/$File" }
+foreach ($File in @('Read-Diagnostics.ps1','DiagnosticsSqlite.cs','Run-Diagnostics.cmd','Check-Upgrade.cmd','Check-Upgrade.ps1','Confirm-Rollback-Recovery.ps1')) { Copy-Item "scripts/$File" "$Package/$File" }
+$CheckPath=(Resolve-Path "$Package/Check-Upgrade.cmd").Path
+[IO.File]::WriteAllText($CheckPath,([IO.File]::ReadAllText($CheckPath) -replace "\r?\n","`r`n"),[Text.Encoding]::ASCII)
 Copy-Item 'docs/故障排查与处理流程.md' "$Package/故障排查与处理流程.md"
-Copy-Item 'docs/rc37加仓节奏与24小时止盈升级步骤.txt' "$Package/rc37升级说明.txt"
+Copy-Item 'docs/rc38小额平仓与旧单接续升级步骤.txt' "$Package/rc38升级说明.txt"
 Copy-Item config "$Package/config-templates" -Recurse
 Copy-Item vendor/lighter-signing/licenses "$Package/licenses" -Recurse
 Copy-Item vendor/lighter-signing/LICENSE* "$Package/licenses/" -ErrorAction Stop

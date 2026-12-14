@@ -225,3 +225,195 @@ fn rule_upgrade_transaction_is_locked_idempotent_and_recovers_between_ledger_and
         drop(raw);std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+fn stopped_legacy_minimum_close(config: InventoryConfig) -> Snapshot {
+    let mut s = execution::minimum_close_fixture(100_000);
+    s.config = config;
+    s.config.grid_spacing = GridSpacing::Fixed;
+    s.config.accumulation.as_mut().unwrap().interval_ms = 3_600_000;
+    s.config.set_initial_capital(10).unwrap();
+    s.paused = true;
+    s.stop_requested = true;
+    s.resume_after_recovery = false;
+    s
+}
+
+#[test]
+fn old_minimum_close_keeps_original_rules_through_unknown_retry_then_upgrades_once() {
+    use crate::{account_profiles::AccountProfile, portable::{ProfilePaths, Settings}, profiles};
+    for mode in [Mode::Live, Mode::Paper] {
+        let root = std::env::temp_dir().join(format!("minimum-load-{}", uuid::Uuid::new_v4()));
+        let market = MarketPair::Openai;
+        let mut profile = AccountProfile::new(market, "synthetic second".into(),
+            &uuid::Uuid::new_v4().to_string()).unwrap();
+        profile.capital_multiplier = 10;
+        let paths = ProfilePaths::for_profile(&root, profile.clone());
+        let paper = profiles::ProfileId::new(market, Mode::Paper);
+        let (ledger, file, s) = if mode == Mode::Live {
+            let mut c = half_hour_rules_snapshot(market, true, mode).config;
+            c.lighter_account = profile.alias("lighter");
+            c.entropy_account = profile.alias("entropy");
+            let s = stopped_legacy_minimum_close(c);
+            paths.save(&Settings { accounts: Default::default(), strategy: s.config.clone() }).unwrap();
+            (paths.database.clone(), paths.strategy.clone(), s)
+        } else {
+            let s = stopped_legacy_minimum_close(profiles::paper_config(market).unwrap());
+            let file = paper.directory(&root).join("config/strategy.json");
+            crate::portable::atomic_json(&file, &s.config).unwrap();
+            (paper.ledger(&root), file, s)
+        };
+        let load = || -> anyhow::Result<InventoryConfig> {
+            if mode == Mode::Live {
+                let mut settings = paths.load()?.unwrap();
+                paths.upgrade_rules(&mut settings)?;
+                Ok(settings.strategy)
+            } else {
+                profiles::load_paper_config(&root, market)
+            }
+        };
+        let old_file = std::fs::read(&file).unwrap();
+        let desired = rules_upgrade::current_config(&s.config).unwrap();
+        let (mut db, _) = store::Store::open(&ledger, &s.config).unwrap();
+        db.commit(&s, 100_000, "synthetic-terminal-failure").unwrap();
+        assert!(load().is_err(), "old owner still holds the ledger lock");
+        drop(db);
+        assert!(rules_upgrade::migrate_ledger(&ledger, &desired).is_err());
+        // Simulate an interrupted write. The deferred flag and recovery event
+        // must either both persist or both roll back; the old file is intact.
+        let raw = rusqlite::Connection::open(&ledger).unwrap();
+        raw.execute_batch("CREATE TRIGGER refuse_deferral BEFORE INSERT ON events
+            WHEN NEW.kind='rules_deferred_minimum_close_v1'
+            BEGIN SELECT RAISE(ABORT, 'synthetic event failure'); END;").unwrap();
+        assert!(load().is_err());
+        let body: String = raw.query_row("SELECT body FROM state WHERE id=1", [], |r|r.get(0)).unwrap();
+        assert_eq!(body, serde_json::to_string(&s).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), old_file);
+        raw.execute_batch("DROP TRIGGER refuse_deferral;").unwrap();
+        drop(raw);
+        assert_eq!(load().unwrap(), s.config);
+        assert_eq!(load().unwrap(), s.config, "restart before the worker opened its journal");
+        let (mut db, mut resumed) = store::Store::open(&ledger, &s.config).unwrap();
+        assert!(resumed.deferred_rules_recovery && resumed.stop_requested && resumed.paused);
+        assert_eq!(serde_json::to_value(&resumed.pending).unwrap(), serde_json::to_value(&s.pending).unwrap());
+        assert_eq!(resumed.fills, s.fills);
+        let p = resumed.pending.as_mut().unwrap();
+        p.repair_attempt += 1;
+        p.repair_terminal = false;
+        p.recovery_wait_reason.clear();
+        let request = p.repair.as_mut().unwrap();
+        request.id = format!("{}-v2-repair-{}", p.id, p.repair_attempt);
+        request.created_ms = 110_000;
+        request.expires_ms = 115_000;
+        request.limit = d(1500);
+        let request = request.clone();
+        db.commit(&resumed, 110_000, "attempt_started").unwrap();
+        drop(db);
+        assert_eq!(load().unwrap(), s.config, "a dispatched retry must stay queryable");
+        assert_eq!(std::fs::read(&file).unwrap(), old_file);
+        let (mut db, mut resumed) = store::Store::open(&ledger, &s.config).unwrap();
+        let p = resumed.pending.as_mut().unwrap();
+        assert!(!p.repair_terminal);
+        assert_eq!(p.repair.as_ref().unwrap().id, request.id);
+        p.repair_terminal = true;
+        p.repair_filled = request.units;
+        let fill = Fill {id:"synthetic-repair-fill".into(), order_id:request.id, venue:request.venue,
+            side:request.side, units:request.units, price:request.limit, fee:Decimal::ZERO, time_ms:111_000};
+        assert!(resumed.record_fill(&fill, None).unwrap());
+        resumed.finish_operation(111_001).unwrap();
+        assert_eq!(resumed.status, Status::Stopped);
+        assert!(resumed.stop_requested && resumed.paused && resumed.pending.is_none());
+        db.commit(&resumed, 111_001, "operation_matched").unwrap();
+        drop(db);
+        assert_eq!(load().unwrap(), desired);
+        assert_eq!(load().unwrap(), desired);
+        let db = rusqlite::Connection::open(&ledger).unwrap();
+        for name in ["rules_deferred_minimum_close_v1", "rules_capped_grid_24h_v1"] {
+            let count: i64 = db.query_row("SELECT count(*) FROM events WHERE kind=?1", [name], |r|r.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
+        let body: String = db.query_row("SELECT body FROM state WHERE id=1", [], |r|r.get(0)).unwrap();
+        let upgraded: Snapshot = serde_json::from_str(&body).unwrap();
+        assert!(!upgraded.deferred_rules_recovery && upgraded.pending.is_none());
+        assert_eq!(upgraded.config, desired);
+        assert_eq!(upgraded.fills, resumed.fills);
+        assert_eq!(upgraded.paired_units(), s.paired_units() - request.units);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn old_minimum_close_never_migrates_or_cancels_a_new_loss_stop_on_restart() {
+    let root=std::env::temp_dir().join(format!("protected-deferred-{}",uuid::Uuid::new_v4()));
+    let ledger=root.join("synthetic.sqlite");
+    let mut s=stopped_legacy_minimum_close(crate::profiles::paper_config(MarketPair::Openai).unwrap());
+    let (mut db,_)=store::Store::open(&ledger,&s.config).unwrap();
+    db.commit(&s,100_000,"synthetic-stop").unwrap();
+    drop(db);
+    assert_eq!(rules_upgrade::prepare_for_load(&ledger,&s.config).unwrap(),s.config);
+    let (mut db,resumed)=store::Store::open(&ledger,&s.config).unwrap();
+    s=resumed;
+    s.loss_stop=Some(LossStop{at_ms:101_000,net_pnl:Decimal::from(-310)});
+    s.stop_requested=false;s.close_requested=true;s.stop_after_close=true;
+    db.commit(&s,101_000,"synthetic-loss-stop").unwrap();
+    drop(db);
+    assert_eq!(rules_upgrade::prepare_for_load(&ledger,&s.config).unwrap(),s.config);
+    let (db,loaded)=store::Store::open(&ledger,&s.config).unwrap();
+    assert!(loaded.deferred_rules_recovery && loaded.loss_stop.is_some() && loaded.close_requested);
+    assert!(loaded.paused && loaded.stop_after_close && loaded.pending.is_some());
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn deferred_rules_admission_rejects_unknown_or_different_operations_without_mutation() {
+    let root = std::env::temp_dir().join(format!("minimum-gates-{}", uuid::Uuid::new_v4()));
+    let ledger = root.join("synthetic.sqlite");
+    let s = stopped_legacy_minimum_close(crate::profiles::paper_config(MarketPair::Openai).unwrap());
+    let desired = rules_upgrade::current_config(&s.config).unwrap();
+    for bad in ["not_stopped","not_paused","unknown","nonminimum","changed_config","wrong_operation",
+                "wrong_lot","wrong_retry","wrong_terminal","wrong_missing","no_event"] {
+        let mut candidate = s.clone();
+        let mut source = s.config.clone();
+        if bad.starts_with("wrong_") {
+            let (mut db, _) = store::Store::open(&ledger, &source).unwrap();
+            db.commit(&s, 100_000, "synthetic-stop").unwrap();
+            drop(db);
+            assert_eq!(rules_upgrade::prepare_for_load(&ledger, &source).unwrap(), source);
+            candidate.deferred_rules_recovery = true;
+        }
+        match bad {
+            "not_stopped" => candidate.stop_requested = false,
+            "not_paused" => candidate.paused = false,
+            "unknown" => candidate.pending.as_mut().unwrap().repair_terminal = false,
+            "nonminimum" => candidate.pending.as_mut().unwrap().recovery_wait_reason = "timeout".into(),
+            "changed_config" => {
+                source.accumulation.as_mut().unwrap().interval_ms = 1_800_000;
+                assert_eq!(rules_upgrade::current_config(&source).unwrap(), desired);
+            }
+            "wrong_operation" => candidate.pending.as_mut().unwrap().id.push_str("-different"),
+            "wrong_terminal" => candidate.pending.as_mut().unwrap().repair.as_mut().unwrap().id.push_str("-different"),
+            "wrong_missing" => {
+                let p=candidate.pending.as_mut().unwrap();
+                p.repair=None;p.repair_terminal=false;
+            }
+            "wrong_lot" => candidate.pending.as_mut().unwrap().close_allocations[0].lot_id.push_str("-different"),
+            "wrong_retry" => {
+                let p = candidate.pending.as_mut().unwrap();
+                p.repair_attempt += 1;
+                p.repair_terminal = false;
+                p.repair.as_mut().unwrap().id = "another-order".into();
+            }
+            _ => candidate.deferred_rules_recovery = true,
+        }
+        let (mut db, _) = store::Store::open(&ledger, &s.config).unwrap();
+        db.commit(&candidate, 100_001, "synthetic-invalid").unwrap();
+        drop(db);
+        assert!(rules_upgrade::prepare_for_load(&ledger, &source).is_err(), "{bad}");
+        let db = rusqlite::Connection::open(&ledger).unwrap();
+        let body: String = db.query_row("SELECT body FROM state WHERE id=1", [], |r|r.get(0)).unwrap();
+        assert_eq!(body, serde_json::to_string(&candidate).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

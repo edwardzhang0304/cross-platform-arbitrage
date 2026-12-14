@@ -5,12 +5,20 @@ use rust_decimal::Decimal;
 
 #[path = "entry_hedge_retry.rs"]
 pub(super) mod entry_hedge_retry;
+#[path = "minimum_close.rs"]
+mod minimum_close;
+pub(crate) use minimum_close::{legal_reduction, minimum_close_resume_eligible, repair_ready};
+#[cfg(test)]
+#[path = "minimum_recovery_tests.rs"]
+mod minimum_recovery_tests;
+#[cfg(test)]
+pub(crate) use minimum_recovery_tests::minimum_close_fixture;
 
 pub(super) const REPAIR_RETRY_DELAY_MS: u64 = 3_000;
 pub const RECOVERY_INITIAL_SLIPPAGE_BPS: u32 = 2;
 pub const RECOVERY_MAX_SLIPPAGE_BPS: u32 = 5;
 /// Read-only capability used to verify that a user-requested reload took effect.
-pub const RESIDUAL_RECOVERY_VERSION: u32 = 4;
+pub const RESIDUAL_RECOVERY_VERSION: u32 = 5;
 pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
     let legacy = InventoryConfig::default();
     let config = config.unwrap_or(&legacy);
@@ -19,7 +27,7 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "step_slippage_bps":1,"max_slippage_bps":RECOVERY_MAX_SLIPPAGE_BPS,
         "unknown_order_action":"lookup_only",
         "close_alignment":"remaining_original_close_budget",
-        "minimum_order_failure":"hold_without_resubmission",
+        "minimum_order_failure":"wait_for_legal_verified_close",
         "entry_hedge_retry":{"retry_interval_ms":3000,"initial_slippage_bps":config.entry_slippage(),
             "slippage_bps":(1..=4).map(|attempt|entry_hedge_retry::slippage(config,attempt)).collect::<Vec<_>>(),
             "after_exhaustion":"reduce_unpaired_exposure","unknown_order_action":"lookup_only"}})
@@ -58,7 +66,7 @@ fn close_alignment_needed(s: &Snapshot, p: &Operation, books: &[Book;2]) -> bool
         side,s.config.execution_slippage_bps).ok());
     p.first_filled<p.requested_units && p.hedge.is_none() && p.repair.is_none()
         && p.first_filled<s.positions[1].units.abs()
-        && limit.is_some_and(|px|s.config.quantity(p.first_filled)*px<Decimal::from(10))
+        && limit.is_some_and(|px|matches!(legal_reduction(s,Venue::Entropy,side,p.first_filled,px),Ok(false)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -167,11 +175,17 @@ fn recovery_target(s:&Snapshot,phase:RecoveryPhase)->Result<(Venue,i64,&'static 
 /// Price-only failures advance the durable ladder without sending an order or
 /// consuming account-query capacity. Stale/invalid books never advance it.
 pub(super) fn defer_unfillable_recovery(s:&mut Snapshot,books:&[Book;2],now:u64)->Result<bool> {
-    if !automatic_repair_due(s,now) {return Ok(false);}
+    if !repair_ready(s,books,now) {return Ok(false);}
     let (venue,qty,suffix)=recovery_target(s,recovery_phase(s).unwrap())?;
     let bps=next_recovery_slippage(s.pending.as_ref().unwrap());
     match request_with_slippage(s,books,venue,s.direction.open_side(venue).opposite(),qty,true,suffix,now,Decimal::from(bps)) {
         Ok(_)=>Ok(false),
+        Err(e) if e.to_string()==minimum_close::WAIT=>{
+            let p=s.pending.as_mut().unwrap();
+            p.recovery_wait_reason=minimum_close::WAIT.into();
+            p.repair_retry_after_ms=Some(now.saturating_add(REPAIR_RETRY_DELAY_MS));
+            Ok(true)
+        },
         Err(e) if e.to_string()==MINIMUM_CLOSE_HALT=>{
             s.reason=MINIMUM_CLOSE_HALT.into();
             let p=s.pending.as_mut().unwrap();
@@ -197,7 +211,10 @@ pub(super) fn defer_unfillable_recovery(s:&mut Snapshot,books:&[Book;2],now:u64)
 pub(super) fn resume_protected_repair(
     s: &mut Snapshot, accounts: &[AccountEvidence; 2], books: &[Book; 2], now: u64,
 ) -> Result<bool> {
-    if !automatic_repair_due(s, now) { return Ok(false); }
+    if !repair_ready(s, books, now) { return Ok(false); }
+    if s.deferred_rules_recovery || s.pending.as_ref().is_some_and(|p|minimum_order_failure(&p.recovery_wait_reason) && p.action==Action::Close && p.repair_terminal) {
+        minimum_close::verified_accounts(s, accounts, now)?;
+    }
     let phase = recovery_phase(s).unwrap();
     if accounts.iter().any(|a| !a.authenticated || a.open_orders != 0
         || a.observed_ms > now || now - a.observed_ms > s.config.account_max_age_ms) {
@@ -381,9 +398,13 @@ fn request_with_slippage(s:&Snapshot,books:&[Book;2],venue:Venue,side:Side,qty:i
     // Both current markets open Entropy first and close Lighter first, so
     // their residual repair reduces Entropy. Preserve Lighter minimum-order
     // handling and the full-depth admission checks for ordinary entry/hedge.
-    let qty=if reduce && suffix=="repair" && venue==Venue::Entropy {
+    let available=if reduce && suffix=="repair" && venue==Venue::Entropy {
         protected_repair_units(s,b,venue,side,qty,slippage)?
     }else{qty};
+    let qty=if reduce && venue==Venue::Entropy && matches!(suffix,"hedge"|"repair")
+        && s.pending.as_ref().is_some_and(|p|p.action==Action::Close) {
+        minimum_close::close_slice(s,side,qty,available,protected_price_bound(s,b,venue,side,slippage)?)?
+    }else{available};
     let (vwap, worst) = b.vwap(side, qty)?;
     if !reduce {
         ensure!(
@@ -844,6 +865,19 @@ pub(super) async fn advance_with_hedge_evidence(
             },
         )
     } else if op.first_filled > op.paired_filled() + op.repair_filled {
+        if s.deferred_rules_recovery && op.repair.is_none() && !op.repair_terminal
+            && close && op.repair_attempt>0 && accounts.is_none() {
+            // A restart between reconciliation and dispatch invalidates the
+            // earlier evidence. There is no submitted request to look up.
+            let p=s.pending.as_mut().unwrap();
+            p.repair_terminal=true;
+            p.recovery_wait_reason=minimum_close::WAIT.into();
+            p.repair_retry_after_ms=Some(now.saturating_add(REPAIR_RETRY_DELAY_MS));
+            s.status=Status::NeedsAttention;
+            s.reason=RESIDUAL_HALT.into();
+            store.commit(s,now,"retry_requires_fresh_accounts")?;
+            return Ok(());
+        }
         if op.repair_terminal {
             s.status = Status::NeedsAttention;
             s.reason = RESIDUAL_HALT.into();
@@ -940,6 +974,9 @@ pub(super) async fn advance_with_hedge_evidence(
         }
     };
     if is_new {
+        if s.deferred_rules_recovery && which==2 && op.repair_attempt>0 {
+            minimum_close::verified_accounts(s,accounts.context("missing verified recovery evidence")?,now)?;
+        }
         if which == 0 && !close { s.entry_funding_wait = None; }
         let p = s.pending.as_mut().unwrap();
         if matches!(which,2|3|4) {

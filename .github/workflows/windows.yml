@@ -17,6 +17,9 @@ jobs:
       - name: Read-only diagnostics regression on Windows PowerShell 5.1
         shell: pwsh
         run: ./scripts/test-diagnostics.ps1
+      - name: Read-only upgrade handoff regression on Windows PowerShell 5.1
+        shell: pwsh
+        run: ./scripts/test-upgrade-check.ps1
   build:
     needs: diagnostics
     strategy:

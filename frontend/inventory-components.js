@@ -81,8 +81,10 @@
     function render(view) {
       const snapshot = view.snapshot;
       const emergency=snapshot.emergency_exit, progress=get('emergency-progress');
-      progress.hidden=!emergency || (emergency.completed_ms && snapshot.status!=='stopped');
-      progress.textContent=!emergency?'':emergency.completed_ms?'紧急全部平仓完成：两平台持仓为零，已停止交易。':
+      const held=snapshot.lots?.length||snapshot.pending||snapshot.positions?.some(p=>Number(p.units)!==0)
+        ||view.accounts?.some(a=>Number(a.position_units)!==0);
+      progress.hidden=!emergency || !!(emergency.completed_ms && (snapshot.status!=='stopped'||held));
+      progress.textContent=progress.hidden?'':emergency.completed_ms?'紧急全部平仓完成：两平台持仓为零，已停止交易。':
         `紧急平仓 · 最大滑点 5% · 剩余 Lighter ${quantity(emergency.remaining_units?.[0])} / Entropy ${quantity(emergency.remaining_units?.[1])}。`+
         (emergency.flat_confirmed_ms?`上次核对持仓已归零（${new Date(emergency.flat_confirmed_ms).toLocaleString()}），仍在核对原订单和成交记录；后台持续复查。`:'正在按各平台实际持仓独立减仓。')+
         (emergency.warnings||[]).filter(Boolean).join('；')+(emergency.accounting_error||'');

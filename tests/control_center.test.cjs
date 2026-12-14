@@ -92,4 +92,11 @@ test('automatic pause keeps manual hold available without a misleading resume bu
  s.paused=true;ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
  assert.equal(get('pause-control').hidden,true);assert.equal(get('start-control').hidden,false);
  assert.doesNotMatch(get('status-description').textContent,/自动解除/);
+ s.status='needs_attention';s.deferred_rules_recovery=true;s.pending={action:'close'};
+ ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
+ assert.match(get('status-description').textContent,/仅接续旧平仓/);
+ s.status='stopped';s.pending=null;
+ ctx.ControlCenter.render(d,{id:'synthetic',label:'测试',market:'openai'},[]);
+ assert.equal(get('start-control').hidden,true);
+ assert.match(get('status-description').textContent,/锁定此账户/);
 });

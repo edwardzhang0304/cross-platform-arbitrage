@@ -97,6 +97,7 @@ test('emergency close has explicit 5 percent confirmation and physical progress,
  const ctx=vm.createContext({document:{getElementById(){return {}}},fetch:()=>new Promise(()=>{}),setInterval(){}});
  vm.runInContext(html.match(/<script>\s*([\s\S]*?)<\/script>/)[1],ctx);
  const e={remaining_units:[-700,0],warnings:[],observed_ms:[1,1]};
+ assert.doesNotMatch(ctx.controlStateText({status:'stopped',lots:[{units:70}],emergency_exit:{...e,completed_ms:1}}),/持仓为零/);
  assert.match(ctx.controlStateText({config:{market:'anth'},emergency_exit:e}),/剩余 Lighter 0\.007 \/ Entropy 0/);
  assert.match(ctx.controlStateText({emergency_exit:{...e,remaining_units:[0,0],flat_confirmed_ms:1}}),/原订单与成交记录仍在核对/);
  assert.equal(ctx.strategyStateText({status:'recovering',emergency_exit:{...e,remaining_units:[0,0],flat_confirmed_ms:1}}),'已清仓，正在核对账本');

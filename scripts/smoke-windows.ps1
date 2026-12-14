@@ -25,9 +25,9 @@ try {
   if (!(Invoke-WebRequest "$Base/assets/glass-ui.js").Content.Contains('accountForDisplay')) { throw 'Fresh balance rendering is missing' }
   $Status = (Invoke-RestMethod "$Base/api/openai-inventory").data
   if ($Status.vault_unlocked -or $Status.configured -or $Status.view) { throw 'Clean package contains account state' }
-  if ($Status.residual_recovery_version -ne 4) { throw 'Residual recovery version is incorrect' }
+  if ($Status.residual_recovery_version -ne 5) { throw 'Residual recovery version is incorrect' }
   $Policy=$Status.recovery_policy
-  if ($Policy.close_alignment -ne 'remaining_original_close_budget' -or $Policy.minimum_order_failure -ne 'hold_without_resubmission') { throw 'Minimum-size recovery policy is incorrect' }
+  if ($Policy.close_alignment -ne 'remaining_original_close_budget' -or $Policy.minimum_order_failure -ne 'wait_for_legal_verified_close') { throw 'Minimum-size recovery policy is incorrect' }
   if ($Policy.retry_interval_ms -ne 3000 -or $Policy.initial_slippage_bps -ne 2 -or $Policy.step_slippage_bps -ne 1 -or $Policy.max_slippage_bps -ne 5 -or $Policy.unknown_order_action -ne 'lookup_only') { throw 'Recovery policy is incorrect' }
   # Add a second OPENAI slot, without credentials or any trading/network bootstrap.
   $List=(Invoke-RestMethod "$Base/api/accounts").data
@@ -56,6 +56,9 @@ try {
   if (!$ExtraMonitor.Contains($ExtraProfile.inventory_api) -or !$ExtraMonitor.Contains('quantityDecimals":4')) { throw 'New account monitor target or quantity scale incorrect' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc38升级说明.txt')) {
+    if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
+  }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Collector -Port $Port -DataDirectory $Root -OutputDirectory $Root -Samples 1 -IntervalSeconds 0 -SkipNetwork
   if ($LASTEXITCODE) { throw 'Packaged diagnostics failed on Windows PowerShell' }
