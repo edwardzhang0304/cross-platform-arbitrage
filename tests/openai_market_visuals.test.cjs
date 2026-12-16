@@ -249,3 +249,131 @@ test('automatic candle ticks depend on spread range, not absolute price or marke
     for(const g of f.candleNodes())for(const k of ['y1','y2'])assert(Number(g.children[0].attrs[k])>62&&Number(g.children[0].attrs[k])<216);
   }
 });
+
+function tradeChart(width=1300){
+  const f=fixture({width}),t=START+48*FIVE;
+  const s=f.payload.snapshot={direction:'lighter_short',lots:[],fills:{},fill_opening:{},closed_lot_allocations:{}};
+  let sequence=0;
+  function fill(order_id,venue,side,units,time_ms){
+    const id=String(++sequence),key=(venue==='lighter'?'Lighter:':'Entropy:')+id;
+    s.fills[key]={id,order_id,venue,side,units,time_ms,price:venue==='lighter'?'108':'100',fee:'0'};
+    s.fill_opening[key]=venue==='lighter'?side==='sell':side==='buy';
+    return key;
+  }
+  function open(id,at,units=100){
+    fill(id+'-v2-first','entropy','buy',units,at-1);
+    fill(id+'-v2-hedge','lighter','sell',units,at);
+    s.lots.push({id,units,opened_ms:at,entry_spread:'8'});
+  }
+  const marks=()=>f.root.children[0].children.filter(n=>n.tag==='g'&&n.attrs['data-trade-marker'])
+    .map(({attrs:a})=>[a['data-trade-marker'],Number(a['data-time']),Number(a['data-count'])]).sort();
+  return {f,s,t,fill,open,marks};
+}
+
+test('paired trades count operations, not fills or lots, on both spread views',()=>{
+  const {f,s,t,fill,open,marks}=tradeChart();
+  open('a',t+100);open('b',t+200);
+  fill('batch-v2-first','lighter','buy',200,t+300);
+  fill('batch-v2-hedge','entropy','sell',120,t+400);
+  fill('batch-v2-repair-1','entropy','sell',80,t+500);
+  s.closed_lot_allocations.batch=s.lots.map(l=>({lot_id:l.id,units:l.units}));s.lots=[];
+  const before=JSON.stringify(s),expected=[['B',t,2],['S',t,1]];
+  f.render();assert.deepEqual(marks(),expected);
+  f.exit.dispatch('click');f.render();assert.deepEqual(marks(),expected);
+  f.entry.dispatch('click');assert.deepEqual(marks(),expected);
+  assert.equal(JSON.stringify(s),before);
+});
+
+test('pending, rejected and fully unwound attempts do not create markers; partial retention counts once',()=>{
+  const {f,s,t,fill,marks}=tradeChart();
+  fill('failed-v2-first','entropy','buy',100,t+1);
+  fill('failed-v2-repair','entropy','sell',100,t+2);
+  s.closed_lot_allocations.rejected=[];
+  fill('part-v2-first','entropy','buy',200,t+3);
+  fill('part-v2-hedge-retry-1','lighter','sell',100,t+4);
+  s.pending={action:'open',id:'part'};
+  f.render();assert.deepEqual(marks(),[]);
+  fill('part-v2-repair','entropy','sell',100,t+5);
+  s.pending=null;s.lots=[{id:'part',units:100,opened_ms:t+6}];
+  f.render();assert.deepEqual(marks(),[['B',t,1]]);
+});
+
+test('temporary minimum-order top-up and split exits produce one close at final fill time',()=>{
+  const {f,s,t,fill,open,marks}=tradeChart();
+  open('a',START-1000);s.lots[0].units=30;
+  f.payload.chart_points.push(point(t+FIVE));
+  fill('close-v2-first','lighter','buy',70,t+1);
+  fill('close-v2-min-add-1','entropy','buy',80,t+2);
+  fill('close-v2-min-exit-1','entropy','sell',70,t+FIVE-1);
+  f.render();assert.deepEqual(marks(),[]);
+  fill('close-v2-min-exit-2','entropy','sell',80,t+FIVE);
+  s.closed_lot_allocations.close=[{lot_id:'a',units:70}];
+  f.render();assert.deepEqual(marks(),[['S',t+FIVE,1]]);
+});
+
+test('emergency takeover matches the earlier leg by allocated lot, ignoring unrelated exposure',()=>{
+  const {f,s,t,fill,open,marks}=tradeChart(),op='account-emergency-123';
+  open('a',START-1);s.lots=[];
+  const allocation=[{lot_id:'a',units:100}];
+  s.closed_lot_allocations[op]=allocation;
+  s.emergency_fill_allocations={
+    [fill('prior-v2-first','lighter','buy',100,t-10)]:allocation,
+    [fill(op+'-v2-1-Entropy','entropy','sell',100,t+10)]:allocation,
+    [fill(op+'-v2-2-Entropy','entropy','sell',20,t+20)]:[]
+  };
+  f.render();assert.deepEqual(marks(),[['S',t,1]]);
+});
+
+test('markers use paired completion within the eight-hour window and never fill quote gaps',()=>{
+  const {f,t,open,marks}=tradeChart();
+  f.payload.chart_points=[point(START),point(t),point(NOW)];
+  open('old',START-1);open('boundary',START);open('gap',START+FIVE);
+  open('latest',NOW);open('future',NOW+1);
+  f.render();assert.equal(f.candleNodes().length,3);
+  assert.deepEqual(marks(),[['B',START,1],['B',END-FIVE,1]]);
+  f.payload.status.observed_ms=END;f.render();
+  assert.deepEqual(marks(),[['B',END-FIVE,2]]);
+});
+
+test('accounts sharing OPENAI quotes never share markers or series selection',()=>{
+  const a=tradeChart(),b=tradeChart(360);
+  b.f.payload.chart_points=a.f.payload.chart_points;
+  a.open('a',a.t);b.open('b',NOW);
+  a.f.render();b.f.render();b.f.exit.dispatch('click');
+  assert.deepEqual(a.marks(),[['B',a.t,1]]);assert.deepEqual(b.marks(),[['B',END-FIVE,1]]);
+  assert.equal(a.f.entry.attrs['aria-pressed'],'true');
+  delete b.f.payload.snapshot;b.f.render();assert.deepEqual(b.marks(),[]);
+  assert.deepEqual(a.marks(),[['B',a.t,1]]);
+});
+
+test('reversed entry remains a green B below its wick and a red S sits above it with hover details',()=>{
+  const {f,s,t,fill}=tradeChart();
+  s.direction='entropy_short';
+  fill('a','lighter','buy',100,t+10);
+  fill('a-v2-first','entropy','sell',100,t+20);
+  fill('close-v2-first','lighter','sell',100,t+30);
+  fill('close-v2-hedge','entropy','buy',100,t+40);
+  s.closed_lot_allocations.close=[{lot_id:'a',units:100}];
+  f.render();f.move(519);
+  assert.match(f.hover.textContent,/B 开仓\/加仓.*S 平仓/);
+  for(const kind of ['B','S']){
+    const g=f.root.children[0].children.find(el=>el.attrs['data-trade-marker']===kind);
+    const center=Number(g.attrs.transform.split(' ')[1].slice(0,-1));
+    const rect=g.children.find(n=>n.tag==='rect'),wick=f.candleNodes()[0].children[0];
+    assert.equal(rect.attrs.fill,kind==='B'?'#079c69':'#ef365c');
+    assert(kind==='B'?center>Number(wick.attrs.y2):center<Number(wick.attrs.y1));
+  }
+});
+
+test('adjacent entry markers near the chart floor stay inside the panel and stagger vertically',()=>{
+  for(const width of [360,1300]){
+    const {f,t,open}=tradeChart(width);
+    f.payload.chart_points=[point(t,5),point(t+FIVE,5),point(NOW,15)];
+    open('a',t);open('b',t+FIVE);f.render();
+    const pins=f.root.children[0].children.filter(g=>g.attrs['data-trade-marker']==='B');
+    const ys=pins.map(g=>Number(g.attrs.transform.split(' ')[1].slice(0,-1)));
+    const size=Number(pins[0].children.find(n=>n.tag==='rect').attrs.height);
+    assert(ys.every(y=>y+size/2<=216));
+    assert(Math.abs(ys[0]-ys[1])>=size);
+  }
+});

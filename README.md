@@ -4,6 +4,8 @@
 
 源码仓库：[edwardzhang0304/cross-platform-arbitrage](https://github.com/edwardzhang0304/cross-platform-arbitrage)。原仓库名为 `openai-paired-trader`。
 
+rc.42 在价差 K 线上标记当前账户的成交。绿色 B 表示开仓或加仓，红色 S 表示平仓。保留每日收益图表，交易规则和风控不变。[从 rc.40 或 rc.41 复制 data 升级](docs/rc42价差K线成交标记升级步骤.txt)，包内文件为「rc42升级说明.txt」。
+
 rc.41 将实盘监控的「最近成交」换成「每日收益」柱状图，显示按北京时间统计的最近 7 个自然日（含今天）的平仓净收益。交易规则和风控不变。[从 rc.40 复制 data 升级](docs/rc41每日收益升级步骤.txt)，包内文件为「rc41升级说明.txt」。
 
 rc.40 在两边报价有效但盘口深度不足时，以「≈」标记估算净收益。任一边报价缺失、断开或过期时显示「—」。平仓净收益、交易规则和风控不变。[从 rc.39 复制 data 升级](docs/rc40净收益显示升级步骤.txt)，包内文件为「rc40升级说明.txt」。

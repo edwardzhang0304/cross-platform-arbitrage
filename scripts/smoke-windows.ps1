@@ -56,7 +56,7 @@ try {
   if (!$ExtraMonitor.Contains($ExtraProfile.inventory_api) -or !$ExtraMonitor.Contains('quantityDecimals":4')) { throw 'New account monitor target or quantity scale incorrect' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc41升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc42升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
@@ -123,6 +123,7 @@ try {
   $ChartSource=(Invoke-WebRequest "$Base/assets/openai-market-visuals.js").Content
   if ($ChartSource -notmatch 'CHART_WINDOW_MS=8\*60\*60\*1000') { throw 'Packaged chart window is not eight hours' }
   if ($ChartSource -notmatch 'CANDLE_MS=5\*60\*1000' -or $ChartSource -notmatch 'data-candle' -or $ChartSource -notmatch 'function spreadAxis') { throw 'Packaged candle chart or automatic scale missing' }
+  if (!$ChartSource.Contains('data-trade-marker')) { throw 'Spread candle trade markers missing' }
   $InventoryScript=(Invoke-WebRequest "$Base/assets/inventory-components.js").Content
   if (!$InventoryScript.Contains('window.InventoryComponents')) { throw 'Inventory component asset unavailable' }
   if (!$InventoryScript.Contains('daily-profit') -or $InventoryScript.Contains('最近成交')) { throw 'Daily profit chart missing or legacy fill table still present' }

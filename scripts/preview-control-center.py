@@ -35,6 +35,19 @@ class Handler(BaseHTTPRequestHandler):
      now=int(time.time()*1000);base=2000 if p['market']=='anth' else 1588;spread=35 if p['market']=='anth' else 49;total=abs(view['snapshot']['positions'][0]['units']);count=len(view['snapshot']['lots'])
      sizes=[total//count]*(count-1)+[total-(total//count)*(count-1)]
      view['snapshot']['lots']=[dict(id='example-'+str(i),opened_ms=now-(count-i)*3600000,units=u,entry_spread=str(round(spread-12+i*.9,2))) for i,u in enumerate(sizes)]
+     snap=view['snapshot']
+     snap.update(fills={},closed_lot_allocations={})
+     def pair(op,when,units,opening):
+      for venue,side,price in [('lighter','sell' if opening else 'buy',base),('entropy','buy' if opening else 'sell',base-spread)]:
+       key=venue.capitalize()+':'+op
+       snap['fills'][key]=dict(id=op,order_id=op+'-v2-'+venue,venue=venue,side=side,units=units,price=str(price),fee='0',time_ms=when-(500 if venue=='lighter' else 0))
+     for lot in snap['lots'][-2:]:
+      pair(lot['id'],lot['opened_ms'],lot['units'],True)
+     for i,(opened,closed) in enumerate([(446,358),(285,190),(525,22)]):
+      lot,op='old-'+str(i),'close-'+str(i)
+      snap['closed_lot_allocations'][op]=[dict(lot_id=lot,units=sizes[0])]
+      pair(lot,now-opened*60000,sizes[0],True)
+      pair(op,now-closed*60000,sizes[0],False)
      daily=dict(today=(now+28800000)//86400000,values=['1.36','-0.85','2.18','0','-1.29','1.92','0.94'],total='4.26')
      view['net_pnl']='12.48';view['profit_accounting']=dict(closed_net_profit='4.26',daily_profit=daily,lots=[dict(lot_id='example-'+str(i),remaining_funding=str(round(.01*i,4)),estimated_exit_net=str(round(-.15+i*.05,4))) for i in range(count)])
      view['books']=[dict(venue=v,connected=True,received_ms=now,bids=[dict(price=str(price),units=50000)],asks=[dict(price=str(price+.2),units=50000)]) for v,price in [('lighter',base),('entropy',base-spread)]]

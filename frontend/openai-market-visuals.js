@@ -58,6 +58,107 @@
     const row=chartModel(payload?.chart_points)?.rows.slice().reverse().find(r=>r.shortL!=null&&r.shortE!=null);
     return !row||row.shortL>=row.shortE?'shortL':'shortE';
   }
+  // Market history is shared. Confirmed operations come only from this account's ledger.
+  function markTrades(snapshot,model) {
+    if(!snapshot?.fills)return;
+    const operations=new Map(),takeovers=new Map();
+    function expect(id,kind,units){
+      if(!id||!Number.isSafeInteger(units)||units<=0)return;
+      if(!operations.has(id))operations.set(id,{kind,expected:0,lighter:0,entropy:0,time:0});
+      operations.get(id).expected+=units;
+    }
+    // Partially and fully closed lots retain their original entry through the allocations.
+    for(const lot of snapshot.lots||[])expect(lot.id,'B',lot.units);
+    for(const [id,parts] of Object.entries(snapshot.closed_lot_allocations||{})){
+      for(const part of parts){
+        expect(part.lot_id,'B',part.units);
+        expect(id,'S',part.units);
+        if(id===snapshot.emergency_exit?.id||id.includes('-emergency-'))takeovers.set(part.lot_id,id);
+      }
+    }
+    function include(op,fill,units){
+      if(!op)return;
+      const {venue,side,time_ms}=fill;
+      if(!['lighter','entropy'].includes(venue)||!['buy','sell'].includes(side)||
+          !Number.isSafeInteger(units)||units<=0||!Number.isSafeInteger(time_ms)||time_ms<=0){
+        op.invalid=true;return;
+      }
+      op[venue]+=side==='buy'?units:-units;
+      op.time=Math.max(op.time,time_ms);
+    }
+    // Count net paired units across all attempts, including fills before the window.
+    // A minimum-size top-up and its exit belong to the same close.
+    for(const [key,fill] of Object.entries(snapshot.fills)){
+      const forced=snapshot.emergency_fill_allocations?.[key];
+      if(forced){
+        for(const part of forced)include(operations.get(takeovers.get(part.lot_id)),fill,part.units);
+      }else{
+        const id=fill.order_id?.split('-v2-',1)[0];
+        include(operations.get(id),fill,fill.units);
+      }
+    }
+    for(const op of operations.values()){
+      if(op.invalid||op.time<model.start||op.time>model.now||
+         op.lighter!==-op.entropy||Math.abs(op.lighter)!==op.expected)continue;
+      const candle=model.candles[Math.floor((op.time-model.start)/CANDLE_MS)];
+      (candle.trades??={B:[],S:[]})[op.kind].push(op.time);
+    }
+  }
+  function tradeLabel(kind,times){
+    const name=kind==='B'?'B 开仓/加仓':'S 平仓';
+    return times.length>1?`${name} ×${times.length}`:`${name} ${new Date(times[0]).toLocaleTimeString('zh-CN',{hour12:false})}`;
+  }
+
+  // Leave room only where a marker would reach an edge. Tick values and OHLC stay unchanged.
+  function markerLayout(candles,key,range,height,step,scale) {
+    const size=Math.min(24,17/scale),radius=size/2,gap=radius+6;
+    const nearby=Math.floor(radius/step+.35),pins=[];
+    let above=0,below=0;
+    for(const [i,c] of candles.entries()){
+      if(!c[key]||!c.trades)continue;
+      const neighbors=candles.slice(Math.max(0,i-nearby),i+nearby+1).map(d=>d[key]).filter(Boolean);
+      for(const kind of ['B','S']){
+        const times=c.trades[kind];if(!times.length)continue;
+        const buy=kind==='B',dir=buy?1:-1;
+        const edge=buy?Math.min(...neighbors.map(b=>b.low)):Math.max(...neighbors.map(b=>b.high));
+        const fraction=(range.max-edge)/(range.max-range.min);
+        const adjacent=pins.filter(p=>p.kind===kind&&(i-p.i)*step<size+1);
+        pins.push({i,kind,times,dir,fraction,adjacent});
+        const margin=Math.min(height*.4,gap+radius+1+adjacent.length*(size+1)),span=height-2*margin;
+        if(buy)below=Math.max(below,margin-(1-fraction)*span);
+        else above=Math.max(above,margin-fraction*span);
+      }
+    }
+    const y=v=>above+(range.max-v)/(range.max-range.min)*(height-above-below);
+    for(const pin of pins){
+      const {dir,fraction,adjacent}=pin;
+      pin.cy=above+fraction*(height-above-below)+dir*gap;
+      // Stagger neighboring labels without moving their time anchors.
+      while(adjacent.some(p=>Math.abs(p.cy-pin.cy)<size+1)){
+        const next=pin.cy+dir*(size+1);
+        if(next<radius||next>height-radius)break;
+        pin.cy=next;
+      }
+    }
+    return {pins,size,y};
+  }
+
+  function drawMarkers(svg,node,layout,candles,key,left,step,top,y) {
+    const r=layout.size/2;
+    for(const {i,kind,times,dir,cy} of layout.pins){
+      const c=candles[i],bar=c[key],cx=left+(i+.5)*step;
+      const color=kind==='B'?'#079c69':'#ef365c',label=tradeLabel(kind,times);
+      const group=node('g',{'data-trade-marker':kind,'data-time':c.time_ms,'data-count':times.length,
+        transform:`translate(${cx} ${top+cy})`,role:'img','aria-label':label});
+      const tip=-dir*r,anchor=y(dir===1?bar.low:bar.high)-top-cy;
+      group.append(node('title',{},label),
+        node('line',{x1:0,y1:tip,x2:0,y2:anchor-dir*2,stroke:color,'stroke-width':1}),
+        node('rect',{x:-r,y:-r,width:2*r,height:2*r,rx:r*.5,fill:color,stroke:'#fff','stroke-width':1}),
+        node('path',{d:`M -3.5 ${tip+dir} L 0 ${tip-dir*3.5} L 3.5 ${tip+dir} Z`,fill:color}),
+        node('text',{x:0,y:r*.47,'font-size':r*1.35,'font-weight':700,fill:'#fff','text-anchor':'middle'},kind));
+      svg.append(group);
+    }
+  }
   function spreadAxis(candles,keys) {
     // Fit the current eight-hour range with 5/10/20/50/... ticks, up to six
     // intervals. Keep label rounding separate from the small visual padding.
@@ -130,11 +231,14 @@
     const closing=selected==='shortL'?'closeL':'closeE';
     const key=pointer.series==='entry'?selected:closing;
     const range=spreadAxis(model.candles,[selected,closing]);
+    markTrades(payload.snapshot,model);
+    const step=width/model.candles.length;
+    const layout=markerLayout(model.candles,key,range,height,step,scale);
     const latest=model.rows.at(-1),value=v=>v==null?'—':v.toFixed(4);
     svg.append(node('text',{x:left,y:25,fill:'#526277','font-size':captionFont},selected==='shortL'?'空 Lighter / 多 Entropy':'空 Entropy / 多 Lighter'));
     const panels=[{top:62,range}];
     for(const panel of panels){
-      const {top,range}=panel,y=v=>top+height-(v-range.min)/(range.max-range.min)*height;
+      const {top,range}=panel,y=v=>top+layout.y(v);
       svg.append(node('text',{x:left,y:top-15,fill:'#526277','font-size':captionFont},`${label}  ${value(latest[key])}`));
       for(let i=0;i<=Math.round((range.tickMax-range.tickMin)/range.step);i++){
         const p=range.tickMin+range.step*i,yy=y(p);
@@ -158,6 +262,7 @@
         group.append(node('title',{},`${stamp(candle.time_ms)} · ${label} · 开 ${value(bar.open)} 高 ${value(bar.high)} 低 ${value(bar.low)} 收 ${value(bar.close)}${candle.forming?' · 形成中':''}${bar.incomplete?' · 含行情缺口':''}`));
         svg.append(group);
       }
+      drawMarkers(svg,node,layout,model.candles,key,left,step,top,y);
     }
     const cursors=panels.map(p=>node('line',{x1:left,x2:left,y1:p.top,y2:p.top+height,stroke:'#94a3b8','stroke-dasharray':'3 3',visibility:'hidden','pointer-events':'none'}));
     svg.append(...cursors);
@@ -177,6 +282,9 @@
         const candle=model.candles[Math.min(model.candles.length-1,Math.floor((time-model.start)/CANDLE_MS))],bar=candle[key];
         for(const cursor of cursors){cursor.setAttribute('x1',xx);cursor.setAttribute('x2',xx);cursor.setAttribute('visibility','visible');}
         if(hover)hover.textContent=`${stamp(candle.time_ms)} · ${label} · ${bar?`开 ${value(bar.open)}  高 ${value(bar.high)}  低 ${value(bar.low)}  收 ${value(bar.close)}${candle.forming?' · 形成中':''}${bar.incomplete?' · 含行情缺口':''}`:'无有效报价'}`;
+        if(hover&&bar&&candle.trades)for(const [kind,times] of Object.entries(candle.trades)){
+          if(times.length)hover.textContent+=' · '+tradeLabel(kind,times);
+        }
     };
     root.append(svg);
     pointer.draw();
