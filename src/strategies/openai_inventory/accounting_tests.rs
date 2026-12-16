@@ -105,6 +105,26 @@ fn daily_profit_dates_each_lot_in_a_batch_by_its_completed_quantity() {
 }
 
 #[test]
+fn daily_profit_includes_settlement_on_rolled_back_opening_excess_once() {
+    let mut s = snapshot();
+    let t = JAN_1_BEIJING;
+    open(&mut s, "a", 200, t - 5000);
+    fill(&mut s, "a", Venue::Entropy, Side::Buy, 200, t - 4000, "100");
+    record_funding(&mut s, funding("temporary", Venue::Entropy, t - 3000, "-0.04")).unwrap();
+    fill(&mut s, "a", Venue::Entropy, Side::Sell, 200, t - 2000, "100");
+    let mut cache = AccountingCache::default();
+    assert_daily(&cache.report(&s, &books(t), t), 20454, ["0"; 7]);
+    close(&mut s, "first", &[("a", 100)], t - 1000);
+    let partial = cache.report(&s, &books(t), t);
+    assert_eq!(partial.closed_net_profit, Some(d("0.04")));
+    assert_daily(&partial, 20454, ["0", "0", "0", "0", "0", "0.04", "0"]);
+    close(&mut s, "second", &[("a", 100)], t + 1000);
+    let full = cache.report(&s, &books(t + 2000), t + 2000);
+    assert_eq!(full.closed_net_profit, Some(d("0.10")));
+    assert_daily(&full, 20454, ["0", "0", "0", "0", "0", "0.04", "0.06"]);
+}
+
+#[test]
 fn daily_profit_allocates_partial_fees_and_backfills_funding_to_each_close_day() {
     let mut s = snapshot();
     let t = JAN_1_BEIJING;
@@ -181,6 +201,17 @@ fn daily_profit_keeps_the_last_minimum_exit_with_its_close_across_midnight() {
     let r = AccountingCache::default().report(&s, &books(t), t);
     assert_eq!(r.closed_net_profit, Some(d("0.029")));
     assert_daily(&r, 20454, ["0", "0", "0", "0", "0", "0", "0.029"]);
+    // A takeover records allocations by fill ID, including an excess-only final fill.
+    let allocation = s.closed_lot_allocations.remove("exit").unwrap();
+    s.closed_lot_allocations.insert("emergency".into(), allocation.clone());
+    s.emergency_fill_allocations.extend([
+        (format!("Lighter:exit-Lighter-{}", t - 3000), allocation.clone()),
+        (format!("Entropy:receipt-{}", t - 2000), vec![]),
+        (format!("Entropy:receipt-{}", t - 1000), allocation),
+        (format!("Entropy:receipt-{t}"), vec![]),
+    ]);
+    let emergency = AccountingCache::default().report(&s, &books(t), t);
+    assert_daily(&emergency, 20454, ["0", "0", "0", "0", "0", "0", "0.029"]);
 }
 
 #[test]

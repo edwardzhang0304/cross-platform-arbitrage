@@ -121,6 +121,8 @@ struct ClosedPortion {
 #[derive(Default)]
 struct CloseHistory {
     portions: BTreeMap<String, BTreeMap<String, ClosedPortion>>,
+    repair_funding: BTreeMap<String, Decimal>,
+    minimum_lot: Option<String>,
     minimum_total: Decimal,
     days: BTreeMap<u64, Decimal>,
 }
@@ -329,7 +331,13 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
         let b = &mut result.groups.get_mut(id).unwrap()[i];
         b.opening_units += f.units * f.side.sign();
         b.opening_cash += cash;
+        let funding_before = b.remaining;
         b.fill(f.units * f.side.sign());
+        if funding_before != b.remaining && let Some(history) = &mut result.history {
+            // A partial opening can roll back excess units after a settlement.
+            // Cumulative closed PnL first includes this released funding at the lot's first close.
+            *history.repair_funding.entry(id.clone()).or_default() += funding_before - b.remaining;
+        }
         return;
     }
     let unique=format!("emergency-fill:{:?}:{}",f.venue,f.id);
@@ -360,9 +368,13 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 let funding_before = b.remaining;
                 b.fill(take * f.side.sign());
                 if let Some(history) = &mut result.history {
+                    if f.venue == Venue::Entropy && result.minimum.units != 0 {
+                        history.minimum_lot = Some(a.lot_id.clone());
+                    }
+                    let repair = history.repair_funding.remove(&a.lot_id).unwrap_or_default();
                     let p = history.portion(&a.lot_id, if forced.is_some() { "" } else { op });
                     p.units[i] += take;
-                    p.cash += part + (funding_before - b.remaining);
+                    p.cash += part + (funding_before - b.remaining) + repair;
                     p.completed_ms = p.completed_ms.max(f.time_ms);
                 }
                 left -= take;
@@ -390,9 +402,8 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                         history.minimum_total = total;
                         // A final top-up retry can cross midnight after the original units
                         // sold. Keep the last allocation and its recovery in the same day.
-                        if !extra.emergency && let Some(last) = s.closed_lot_allocations
-                            .get(&extra.operation).and_then(|allocations| allocations.last()) {
-                            let p = history.portion(&last.lot_id, &extra.operation);
+                        if let Some(lot) = history.minimum_lot.take() {
+                            let p = history.portion(&lot, if extra.emergency { "" } else { &extra.operation });
                             p.cash += delta;
                             p.completed_ms = p.completed_ms.max(f.time_ms);
                         } else {
