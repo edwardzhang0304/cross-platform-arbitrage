@@ -15,3 +15,26 @@
 @media(max-width:760px){.quote-table,.quote-table tbody{height:auto}.quote-table tbody{grid-template-rows:auto}}
 #inventory-tables .section-heading .badge:empty{display:none}
 .chart-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:15px}.chart-switch{display:inline-flex;padding:3px;border-radius:12px;background:#b6cae22e;border:1px solid #ffffffa6;gap:3px}.chart-switch button{border:0;background:transparent;color:var(--muted);padding:7px 13px;border-radius:9px;font:inherit;font-size:12px;cursor:pointer;box-shadow:none;white-space:nowrap}.chart-switch button[aria-pressed="true"]{color:var(--blue);background:#ffffffd9;box-shadow:0 2px 8px #31507512}.chart-switch button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}.chart-legend{display:flex;gap:12px;font-size:11px;white-space:nowrap}.candle-up{color:#139b55}.candle-down{color:#e24444}.chart-legend span::before{content:'';display:inline-block;width:5px;height:10px;border-radius:1px;background:currentColor;margin-right:5px;vertical-align:-1px}
+
+/* Settled paired closes, oldest day on the left. */
+.daily-summary{display:flex;align-items:baseline;gap:10px;color:var(--muted);font-size:13px;margin:-6px 0 0}
+.daily-summary strong{font-size:19px;font-weight:650}
+.daily-scroll{overflow-x:auto;direction:rtl}
+.daily-bars{direction:ltr;position:relative;display:grid;grid-template-columns:repeat(7,1fr);height:176px;min-width:calc(7 * var(--day-width));padding:0;list-style:none;margin:40px 0 64px;font-size:14px}
+.daily-bars::before{content:"";position:absolute;left:0;right:0;top:var(--zero);height:1px;background:#52739e42}
+.daily-bars li{position:relative;display:flex;justify-content:center;min-width:0;color:var(--muted)}
+.daily-bars li::before{content:"";position:absolute;inset:-28px 8% -28px;border-radius:12px}
+.daily-bars li:hover::before{background:#fff7}
+.daily-bars time{position:absolute;top:calc(100% + 38px);line-height:24px;font-size:13px;color:var(--muted)}
+.daily-bars li:last-child time{color:var(--blue);font-weight:600;background:#ffffffbd;border-radius:12px;padding:0 11px;white-space:nowrap}
+.daily-bar{position:absolute;width:clamp(16px,2.5vw,36px);height:max(2px,var(--height));bottom:calc(100% - var(--zero));border-radius:4px 4px 0 0}
+.daily-bar b{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);font-weight:600;white-space:nowrap;line-height:18px}
+.gain .daily-bar{color:var(--success);background:linear-gradient(#0daf80,#26c19a)}
+.loss .daily-bar{color:var(--danger);background:linear-gradient(#ff6277,#f43c59);top:var(--zero);bottom:auto;border-radius:0 0 4px 4px}
+.loss .daily-bar b{top:calc(100% + 6px);bottom:auto}
+.flat .daily-bar{background:#95a7bd;bottom:calc(100% - var(--zero) - 1px);border-radius:2px}
+@media(max-width:600px){
+  .daily-bars{font-size:11px;height:145px}
+  .daily-bars time{font-size:11px}
+  .daily-bars li:last-child time{padding:0 6px}
+}

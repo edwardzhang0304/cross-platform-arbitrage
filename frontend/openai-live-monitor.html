@@ -50,7 +50,7 @@ function render(payload){
   $('comparison-chart-note').textContent=`开仓 MA5m ${mean==null?'—':money(mean)+' U'}`;
   visuals.renderQuoteCards(quotes,direction,$);
 }
-async function refresh(){try{const r=await fetch(profile.api,{cache:'no-store'});const response=await r.json();render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error})}catch(error){if(window.MonitorUI)window.MonitorUI.disconnected(error.message);$('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn'}}
+async function refresh(){try{const r=await fetch(profile.api,{cache:'no-store'});const response=await r.json();render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error})}catch(error){components.clearDaily();if(window.MonitorUI)window.MonitorUI.disconnected(error.message);$('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn'}}
 refresh();setInterval(refresh,2000);
 </script>
 

@@ -142,7 +142,50 @@ test('ANTH paper page checks market/mode and keeps five decimal quantities',()=>
   f.payload.view.snapshot.config.market='anth';f.payload.view.snapshot.config.mode='live';assert.throws(()=>f.render(),/不匹配/);
 });
 
-test('shared account and fill components preserve each market precision and escape display values',()=>{
+test('daily profit replaces recent fills and uses the server Beijing calendar across year-end',()=>{
+  const f=fixture(),view=f.payload.view;
+  const shell=f.element('inventory-tables').innerHTML;
+  assert.match(shell,/data-module="daily-profit"/);
+  assert.doesNotMatch(shell,/最近成交|data-module="fills"/);
+  const today=Date.UTC(2026,0,1)/86400000;
+  view.profit_accounting={closed_net_profit:'12.34',daily_profit:{
+    today, values:['1.2','-0.33','0','0','0','0','2.5'],total:'3.37'}};
+  view.books=[]; // Realized profit is independent of order book freshness.
+  f.render();
+  const chart=f.element('daily-profit').innerHTML;
+  assert.equal(f.element('closed-pnl').textContent,'12.34 U');
+  assert.match(chart,/3\.37 U/);
+  assert.equal((chart.match(/<time /g)||[]).length,7);
+  assert.match(chart,/datetime="2025-12-26">12\/26</);
+  assert.match(chart,/datetime="2026-01-01">今天</);
+  assert.match(chart,/class="gain".*1\.200000 U/);
+  assert.match(chart,/class="loss".*-0\.330000 U/);
+  assert.match(chart,/class="flat"/);
+  view.profit_accounting.daily_profit.today++;
+  f.render();
+  assert.match(f.element('daily-profit').innerHTML,/datetime="2026-01-02">今天</);
+  assert.doesNotMatch(f.element('daily-profit').innerHTML,/2025-12-26/);
+});
+
+test('daily chart handles one-sided and flat periods and clears unverified data',()=>{
+  const f=fixture(),view=f.payload.view;
+  for(const [value,zero] of [[0,50],[1,100],[-1,0]]){
+    view.profit_accounting={daily_profit:{today:20454,values:Array(7).fill(value),total:value*7}};
+    f.render();
+    const chart=f.element('daily-profit').innerHTML;
+    assert(chart.includes('--zero:'+zero+'%'));
+    assert.doesNotMatch(chart,/NaN|Infinity/);
+  }
+  for (const bad of [null,{today:20454,values:[],total:0},
+    {today:20454,values:[1,2,3,4,5,6,null],total:21}]){
+    view.profit_accounting.daily_profit=bad;
+    f.render();
+    assert.doesNotMatch(f.element('daily-profit').innerHTML,/daily-bar/);
+    assert.match(f.element('daily-profit').innerHTML,/—/);
+  }
+});
+
+test('shared account and lot components preserve each market precision and escape display values',()=>{
   for(const market of ['openai','anth'])for(const mode of ['live','paper']){
     const decimals=market==='anth'?5:4;
     const f=fixture({market,mode,quantityDecimals:decimals});
@@ -152,15 +195,15 @@ test('shared account and fill components preserve each market precision and esca
       {venue:'entropy',equity:null,free_margin:'10.25',position_units:637,isolated:true,leverage:'<img src=x onerror=alert(1)>',open_orders:0},
       {venue:'lighter',equity:'100.01',free_margin:'90.2',position_units:-637,isolated:true,leverage:3,open_orders:0}
     ];
-    f.payload.view.snapshot.fills={a:{venue:'entropy',side:'buy',units:637,time_ms:1000,price:'2100',fee:'0.01'}};
+    f.payload.view.snapshot.lots[0].units=637;
     f.render();
-    const accounts=f.element('accounts').innerHTML,fills=f.element('fills').innerHTML;
+    const accounts=f.element('accounts').innerHTML,lots=f.element('lots').innerHTML;
     assert(!accounts.includes('data-field="open_orders"'));
     assert(!f.element('inventory-tables').innerHTML.includes('挂单'));
     for(const label of ['权益','可用于加仓','持仓数量','保证金模式'])assert(accounts.includes(`data-label="${label}"`));
     const quantity=(637/(10**decimals)).toFixed(decimals);
     assert.match(accounts,new RegExp(`>${quantity.replace('.','\\.')}<`));
-    assert.match(fills,new RegExp(`>${quantity.replace('.','\\.')}<`));
+    assert(lots.includes('>'+quantity+'<'));
     assert(accounts.indexOf('Lighter RH')<accounts.indexOf('Entropy'));
     assert.match(accounts,/data-field="equity"[^>]*>—<\/td>/);
     assert(!accounts.includes('<img'));

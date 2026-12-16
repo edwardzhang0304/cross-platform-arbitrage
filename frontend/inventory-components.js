@@ -5,7 +5,6 @@
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,
     c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const number = value => value == null || value === '' ? NaN : Number(value);
-  const money = value => Number.isFinite(number(value)) ? number(value).toFixed(2) : '—';
   const amount = common.amount;
   const time = value => value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '—';
   const venueName = venue => ({lighter:'Lighter RH', entropy:'Entropy'}[venue] || '—');
@@ -24,6 +23,32 @@
     const cell = profit(risk.estimated_total_pnl);
     if (cell.text !== '—') cell.text = '≈ ' + cell.text;
     return cell;
+  }
+
+  function dailyChart(data) {
+    if (!Number.isSafeInteger(data?.today) || data.today < 0 || data.today > 100000000 ||
+        !Array.isArray(data.values) || data.values.length !== 7 || !Number.isFinite(number(data.total))) return '';
+    const values = data.values.map(number);
+    if (!values.every(Number.isFinite)) return '';
+    const high = Math.max(0, ...values), low = Math.min(0, ...values);
+    const range = high - low;
+    const zero = range ? high / range * 100 : 50;
+    const width = Math.max(5, high.toFixed(2).length, low.toFixed(2).length) + 1;
+    const days = values.map((value, i) => {
+      // The server already sent Beijing day numbers. Never apply the browser's time zone again.
+      const date = new Date((data.today - 6 + i) * 86400000).toISOString().slice(0, 10);
+      const label = i === 6 ? '今天' : date.slice(5).replace('-', '/');
+      const height = range ? Math.abs(value) / range * 100 : 0;
+      const sign = value > 0 ? 'gain' : value < 0 ? 'loss' : 'flat';
+      const text = value && Math.abs(value) < 0.005 ? (value > 0 ? '<0.01' : '>−0.01') : value.toFixed(2);
+      const title = `${date}  ${value.toFixed(6)} U`;
+      return `<li class="${sign}" style="--height:${height}%" title="${title}" aria-label="${title}">
+        <span class="daily-bar"><b>${escapeHtml(text)}</b></span>
+        <time datetime="${date}">${label}</time></li>`;
+    });
+    const total = profit(data.total);
+    return `<p class="daily-summary">近 7 日平仓净收益 <strong class="${total.className}" title="${total.title}">${total.text}</strong></p>
+      <div class="daily-scroll"><ol class="daily-bars" style="--zero:${zero}%;--day-width:${width}ch" aria-label="每日平仓净收益，单位 U">${days.join('')}</ol></div>`;
   }
 
   function create(profile, get = id => document.getElementById(id)) {
@@ -58,15 +83,6 @@
             title:'分摊给剩余持仓的已结算资金费：收入为正，支出为负'},
           {key:'estimated_exit_net', label:'预计净利润', width:14, numeric:true, value:r => profit(r.profit?.estimated_exit_net),
             title:'剩余持仓按当前盘口平仓，扣除开平仓成本并计入已结算资金费的估算'}
-        ]},
-      {id:'fills', title:'最近成交', empty:'暂无成交', minWidth:840,
-        columns:[
-          {key:'time_ms', label:'时间', width:26, value:r => time(r.time_ms)},
-          {key:'venue', label:'平台', width:18, value:r => venueName(r.venue)},
-          {key:'side', label:'买 / 卖', width:12, value:r => r.side === 'buy' ? '买入' : '卖出'},
-          {key:'units', label:'数量', width:16, numeric:true, value:r => quantity(r.units)},
-          {key:'price', label:'成交价', width:16, numeric:true, value:r => money(r.price)},
-          {key:'fee', label:'手续费', width:12, numeric:true, value:r => amount(r.fee)}
         ]}
     ];
     const metrics = [{id:'groups', label:'持仓/平仓组数'}, {id:'pnl', label:'净收益'}, {id:'closed-pnl', label:'平仓净收益'}];
@@ -75,13 +91,23 @@
       get('status-metrics').innerHTML = metrics.map(m =>
         `<div class="metric glass" data-metric="${m.id}"><small>${m.label}</small><strong id="${m.id}">—</strong></div>`).join('')+'<p id="emergency-progress" role="status" hidden style="grid-column:1 / -1;margin:8px 0 0"></p>';
       get('inventory-tables').innerHTML = tables.map(t => `<section class="card glass" data-module="${t.id}" aria-labelledby="${t.id}-heading">
-        <div class="section-heading"><h2 id="${t.id}-heading"><i class="ph ph-${({accounts:'wallet',lots:'stack',fills:'clock-counter-clockwise'})[t.id]}" aria-hidden="true"></i>${t.title}</h2><span id="${t.id}-count" class="badge"></span></div><div class="scroll"><table class="inventory-table" style="--table-min-width:${t.minWidth}px" aria-labelledby="${t.id}-heading">
+        <div class="section-heading"><h2 id="${t.id}-heading"><i class="ph ph-${t.id==='accounts'?'wallet':'stack'}" aria-hidden="true"></i>${t.title}</h2><span id="${t.id}-count" class="badge"></span></div><div class="scroll"><table class="inventory-table" style="--table-min-width:${t.minWidth}px" aria-labelledby="${t.id}-heading">
         <colgroup>${t.columns.map(c => `<col style="width:${c.width}%">`).join('')}</colgroup>
         <thead><tr>${t.columns.map(c => `<th scope="col" data-field="${c.key}" class="${c.numeric ? 'numeric' : c.align || ''}"${c.title ? ` title="${escapeHtml(c.title)}"` : ''}>${c.label}</th>`).join('')}</tr></thead>
-        <tbody id="${t.id}">${emptyRow(t,true)}</tbody></table></div></section>`).join('');
+        <tbody id="${t.id}">${emptyRow(t,true)}</tbody></table></div></section>`).join('') +
+        `<section class="card glass" data-module="daily-profit" aria-labelledby="daily-profit-heading">
+          <div class="section-heading"><h2 id="daily-profit-heading"><i class="ph ph-chart-bar" aria-hidden="true"></i>每日收益</h2><span class="badge">北京时间 · U</span></div>
+          <div id="daily-profit"></div></section>`;
+      renderDaily();
+    }
+    let previousChart;
+    function renderDaily(data) {
+      const chart = dailyChart(data) || '<p class="daily-summary">近 7 日平仓净收益 <strong>—</strong></p>';
+      if (chart !== previousChart) get('daily-profit').innerHTML = chart;
+      previousChart = chart;
     }
     function renderTable(table, rows) {
-      get(table.id+'-count').textContent=rows.length+' '+(table.id==='accounts'?'个平台':table.id==='lots'?'组':'笔');
+      get(table.id+'-count').textContent=rows.length+' '+(table.id==='accounts'?'个平台':'组');
       get(table.id).innerHTML = rows.length ? rows.map(row => `<tr>${table.columns.map(column => {
         const raw = column.value(row), cell = raw != null && typeof raw === 'object' ? raw : {text:raw ?? '—'};
         const classes = [column.numeric ? 'numeric' : column.align, column.className, cell.className].filter(Boolean).join(' ');
@@ -111,10 +137,10 @@
         .map(a=>common.accountForDisplay(a,now,snapshot.config?.account_max_age_ms??3000));
       const profits = new Map((view.profit_accounting?.lots || []).map(p => [p.lot_id, p]));
       const lots = (snapshot.lots || []).map(lot => ({...lot, direction:snapshot.direction, profit:profits.get(lot.id)}));
-      const fills = Object.values(snapshot.fills || {}).sort((a, b) => number(b.time_ms) - number(a.time_ms)).slice(0, 20);
-      [accounts, lots, fills].forEach((rows, i) => renderTable(tables[i], rows));
+      [accounts, lots].forEach((rows, i) => renderTable(tables[i], rows));
+      renderDaily(view.profit_accounting?.daily_profit);
     }
-    return {mount, render};
+    return {mount, render, clearDaily:() => renderDaily()};
   }
   const components = {create};
   if (typeof module !== 'undefined' && module.exports) module.exports = components;

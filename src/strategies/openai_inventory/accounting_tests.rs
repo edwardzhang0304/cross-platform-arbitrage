@@ -44,6 +44,103 @@ fn report(s: &Snapshot) -> NetProfitAccounting {
     AccountingCache::default().report(s, &books(10000), 10000)
 }
 
+fn assert_daily(r: &NetProfitAccounting, today: u64, values: [&str; 7]) {
+    let daily = r.daily_profit.as_ref().expect("verified paired-close history");
+    let expected = values.map(d);
+    assert_eq!(daily.today, today);
+    assert_eq!(daily.values, expected);
+    assert_eq!(daily.total, expected.into_iter().sum::<Decimal>());
+}
+
+const JAN_1_BEIJING: u64 = 1_767_196_800_000; // 2026-01-01 00:00 UTC+8
+const DAY_MS: u64 = 86_400_000;
+
+#[test]
+fn daily_profit_uses_last_leg_at_beijing_midnight_and_rolls_without_new_fills() {
+    let mut s = snapshot();
+    let t = JAN_1_BEIJING;
+    open(&mut s, "a", 100, t - 6000);
+    open(&mut s, "b", 200, t - 5000);
+    open(&mut s, "c", 400, t - 4000);
+    close(&mut s, "early", &[("a", 100)], t - 2); // both legs on Dec 31
+    close(&mut s, "boundary", &[("b", 200)], t - 1); // Entropy completes on Jan 1
+    // The other venue can also be the last one to fill.
+    fill(&mut s, "reversed", Venue::Entropy, Side::Sell, 400, t + DAY_MS - 1, "100");
+    fill(&mut s, "reversed", Venue::Lighter, Side::Buy, 400, t + DAY_MS, "105");
+    s.closed_lot_allocations.insert("reversed".into(),
+        vec![CloseAllocation { lot_id: "c".into(), units: 400 }]);
+    s.lots.clear();
+    s.closed_groups = 3;
+
+    let mut cache = AccountingCache::default();
+    let missing = [Book::default(), Book::default()];
+    let before = cache.report(&s, &missing, t + 6 * DAY_MS - 1);
+    assert_daily(&before, 20459, ["0.07", "0.14", "0.28", "0", "0", "0", "0"]);
+    let after = cache.report(&s, &missing, t + 6 * DAY_MS);
+    assert_daily(&after, 20460, ["0.14", "0.28", "0", "0", "0", "0", "0"]);
+    assert_eq!(after.closed_net_profit, Some(d("0.49")));
+    let expired = cache.report(&s, &missing, t + 8 * DAY_MS);
+    assert_daily(&expired, 20462, ["0"; 7]);
+    assert_eq!(expired.closed_net_profit, after.closed_net_profit);
+}
+
+#[test]
+fn daily_profit_dates_each_lot_in_a_batch_by_its_completed_quantity() {
+    let mut s = snapshot();
+    let t = JAN_1_BEIJING;
+    open(&mut s, "a", 100, t - 5000);
+    open(&mut s, "b", 200, t - 4000);
+    fill(&mut s, "batch", Venue::Lighter, Side::Buy, 300, t - 2000, "105");
+    fill(&mut s, "batch", Venue::Entropy, Side::Sell, 100, t - 1, "100");
+    fill(&mut s, "batch", Venue::Entropy, Side::Sell, 200, t, "102");
+    s.closed_lot_allocations.insert("batch".into(), vec![
+        CloseAllocation { lot_id: "a".into(), units: 100 },
+        CloseAllocation { lot_id: "b".into(), units: 200 },
+    ]);
+    s.lots.clear();
+    s.closed_groups = 2;
+    let r = AccountingCache::default().report(&s, &books(t), t);
+    assert_daily(&r, 20454, ["0", "0", "0", "0", "0", "0.07", "0.18"]);
+    assert_eq!(r.closed_net_profit, Some(d("0.25")));
+}
+
+#[test]
+fn daily_profit_allocates_partial_fees_and_backfills_funding_to_each_close_day() {
+    let mut s = snapshot();
+    let t = JAN_1_BEIJING;
+    open(&mut s, "lot", 400, t - 4000);
+    close(&mut s, "first", &[("lot", 100)], t - 2000);
+    close(&mut s, "second", &[("lot", 200)], t + 2000);
+    for f in s.fills.values_mut() {
+        f.fee = match f.order_id.as_str() {
+            "lot-v2-fill" if f.venue == Venue::Lighter => d("0.004"),
+            "lot-v2-fill" => d("0.008"),
+            "first-v2-fill" => d("0.001"),
+            "second-v2-fill" => d("0.003"),
+            _ => unreachable!(),
+        };
+        s.positions[f.venue.index()].fees += f.fee;
+    }
+    let now = t + DAY_MS;
+    let mut cache = AccountingCache::default();
+    // Gross 0.07 / 0.14, entry fee shares 0.003 / 0.006, exit fees 0.002 / 0.006.
+    let before = cache.report(&s, &books(now), now);
+    assert_daily(&before, 20455, ["0", "0", "0", "0", "0.065", "0.128", "0"]);
+    // First close pays 0.01. Second pays 0.02 plus 2/3 of the later 0.18 charge.
+    let late = funding("late", Venue::Entropy, t - 3000, "-0.04");
+    record_funding(&mut s, funding("between", Venue::Lighter, t + 1000, "-0.18")).unwrap();
+    record_funding(&mut s, funding("held", Venue::Entropy, t + 3000, "0.03")).unwrap();
+    record_funding(&mut s, late.clone()).unwrap();
+    let expected = ["0", "0", "0", "0", "0.055", "-0.012", "0"];
+    let after = cache.report(&s, &books(now), now);
+    assert_daily(&after, 20455, expected);
+    assert_eq!(after.closed_net_profit, Some(d("0.043")));
+    assert_eq!(after.lots[0].remaining_funding, Some(d("-0.04")));
+    let mut restored: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    record_funding(&mut restored, late).unwrap();
+    assert_daily(&AccountingCache::default().report(&restored, &books(now), now), 20455, expected);
+}
+
 fn minimum_fill(s: &mut Snapshot, phase: &str, n: i64, t: u64, price: &str, fee: &str) {
     let side = s.direction.open_side(Venue::Entropy);
     let f = Fill { id: format!("receipt-{t}"), order_id: format!("exit-v2-min-{phase}"),
@@ -70,6 +167,23 @@ fn minimum_partial_close() -> Snapshot {
 }
 
 #[test]
+fn daily_profit_keeps_the_last_minimum_exit_with_its_close_across_midnight() {
+    let mut s = snapshot();
+    let t = JAN_1_BEIJING;
+    open(&mut s, "a", 70, t - 4000);
+    fill(&mut s, "exit", Venue::Lighter, Side::Buy, 70, t - 3000, "1405");
+    minimum_fill(&mut s, "add-1", 80, t - 2000, "1401", "0.001");
+    minimum_fill(&mut s, "exit-1", 70, t - 1000, "1400", "0.001");
+    minimum_fill(&mut s, "exit-2", 80, t, "1399", "0.002");
+    s.closed_lot_allocations.insert("exit".into(), vec![CloseAllocation { lot_id: "a".into(), units: 70 }]);
+    s.lots.clear();
+    s.closed_groups = 1;
+    let r = AccountingCache::default().report(&s, &books(t), t);
+    assert_eq!(r.closed_net_profit, Some(d("0.029")));
+    assert_daily(&r, 20454, ["0", "0", "0", "0", "0", "0", "0.029"]);
+}
+
+#[test]
 fn minimum_close_replays_exact_cash_fees_and_late_funding_without_charging_held_lots() {
     let mut s = minimum_partial_close();
     let mut cache = AccountingCache::default();
@@ -84,6 +198,7 @@ fn minimum_close_replays_exact_cash_fees_and_late_funding_without_charging_held_
     let r = cache.report(&s, &books(10000), 10000);
     assert!(r.funding_complete);
     assert_eq!(r.closed_net_profit, Some(d("0.017")));
+    assert_daily(&r, 0, ["0", "0", "0", "0", "0", "0", "0.017"]);
     assert_eq!(r.lots.len(), 2);
     assert_eq!(r.lots[0].settled_funding, Some(d("-0.002")));
     assert_eq!(r.lots[1].settled_funding, Some(Decimal::ZERO));
@@ -98,6 +213,7 @@ fn minimum_close_replays_exact_cash_fees_and_late_funding_without_charging_held_
     assert_eq!(report(&restored).closed_net_profit, r.closed_net_profit);
     close(&mut restored, "later", &[("held", 130)], 4000);
     assert_eq!(report(&restored).closed_net_profit, Some(d("0.108")));
+    assert_daily(&report(&restored), 0, ["0", "0", "0", "0", "0", "0", "0.108"]);
 }
 
 #[test]
@@ -112,6 +228,7 @@ fn minimum_zero_fill_add_followed_by_legal_exit_charges_only_the_actual_reductio
     let r = report(&s);
     assert!(r.funding_complete);
     assert_eq!(r.closed_net_profit, Some(d("0.047")));
+    assert_daily(&r, 0, ["0", "0", "0", "0", "0", "0", "0.047"]);
     assert_eq!(r.lots[0].estimated_exit_net, Some(d("0.021")));
 }
 
@@ -139,6 +256,7 @@ fn minimum_reverse_anth_uses_actual_base_precision_signed_cash_and_rebate() {
     assert_eq!(r.lots[0].remaining_funding, Some(d("0.01")));
     // 0.007 * (12 - 5) - 0.008 - 0.001 net fees + 0.015 settled.
     assert_eq!(r.closed_net_profit, Some(d("0.055")));
+    assert_daily(&r, 0, ["0", "0", "0", "0", "0", "0", "0.055"]);
 }
 
 #[test]
@@ -156,6 +274,7 @@ fn minimum_missing_or_ambiguous_evidence_never_creates_profit_or_funding() {
         let r = report(&s);
         assert!(!r.funding_complete, "case {case}");
         assert_eq!(r.closed_net_profit, None);
+        assert!(r.daily_profit.is_none(), "case {case}");
         assert!(r.lots.iter().all(|l| l.remaining_funding.is_none()));
         assert!(ProfitFunding::new(&s).slice(&s.lots[1], 130).is_err());
     }
@@ -187,6 +306,7 @@ fn minimum_emergency_takeover_counts_only_actual_excess_after_original_allocatio
     assert!(r.funding_complete);
     assert_eq!(r.unallocated_funding, Decimal::ZERO);
     assert_eq!(r.closed_net_profit, Some(d("0.093")));
+    assert_daily(&r, 0, ["0", "0", "0", "0", "0", "0", "0.093"]);
     assert!((r.closed_net_profit.unwrap() - s.total_pnl(&books(10000)).unwrap()).abs()
         < d("0.000000000000000000000001"));
 }
@@ -249,6 +369,7 @@ fn legacy_backfill_restart_and_duplicates_never_double_book_funding() {
     let mut s: Snapshot = serde_json::from_value(old).unwrap();
     let before = s.total_pnl(&books(10000)).unwrap();
     assert!(!report(&s).funding_complete);
+    assert!(report(&s).daily_profit.is_none());
     assert_eq!(report(&s).lots[0].estimated_exit_net, None);
     let f = funding("old", Venue::Entropy, 1500, "-0.03");
     record_funding(&mut s, f.clone()).unwrap();
@@ -335,6 +456,7 @@ fn closed_profit_uses_selected_group_actual_cash_and_fees_not_global_position_av
     let r = cache.report(&s, &books(10000), 10000);
     // 0.01 * (12 - 5) - 0.004 actual fees + 0.01 - 0.02 funding = 0.056.
     assert_eq!(r.closed_net_profit, Some(d("0.056")));
+    assert_daily(&r, 0, ["0", "0", "0", "0", "0", "0", "0.056"]);
     assert_ne!(s.positions.iter().map(|p| p.realized).sum::<Decimal>(), d("0.07"));
     // Closed cash is independent of quotes, including stale/missing books.
     assert_eq!(cache.report(&s, &[Book::default(), Book::default()], 999999).closed_net_profit,
@@ -349,9 +471,14 @@ fn closed_profit_is_zero_before_closing_and_unknown_without_legacy_close_evidenc
     assert_eq!(report(&s).closed_net_profit, Some(Decimal::ZERO));
     open(&mut s, "a", 100, 1000);
     record_funding(&mut s, funding("held", Venue::Entropy, 1500, "-0.03")).unwrap();
-    assert_eq!(report(&s).closed_net_profit, Some(Decimal::ZERO));
+    let mut cache = AccountingCache::default();
+    let held = cache.report(&s, &books(10000), 10000);
+    assert_eq!(held.closed_net_profit, Some(Decimal::ZERO));
+    assert_daily(&held, 0, ["0"; 7]);
     s.closed_groups = 1;
-    assert_eq!(report(&s).closed_net_profit, None);
+    let incomplete = cache.report(&s, &books(10000), 10000);
+    assert_eq!(incomplete.closed_net_profit, None);
+    assert!(incomplete.daily_profit.is_none());
 }
 
 #[test]

@@ -35,8 +35,8 @@ class Handler(BaseHTTPRequestHandler):
      now=int(time.time()*1000);base=2000 if p['market']=='anth' else 1588;spread=35 if p['market']=='anth' else 49;total=abs(view['snapshot']['positions'][0]['units']);count=len(view['snapshot']['lots'])
      sizes=[total//count]*(count-1)+[total-(total//count)*(count-1)]
      view['snapshot']['lots']=[dict(id='example-'+str(i),opened_ms=now-(count-i)*3600000,units=u,entry_spread=str(round(spread-12+i*.9,2))) for i,u in enumerate(sizes)]
-     view['snapshot']['fills']={str(i):dict(time_ms=now-i*180000,venue='lighter' if i%2==0 else 'entropy',side='sell' if i%2==0 else 'buy',units=sizes[-1],price=str(base if i%2==0 else base-spread),fee='0.002') for i in range(6)}
-     view['net_pnl']='12.48';view['profit_accounting']=dict(closed_net_profit='4.26',lots=[dict(lot_id='example-'+str(i),remaining_funding=str(round(.01*i,4)),estimated_exit_net=str(round(-.15+i*.05,4))) for i in range(count)])
+     daily=dict(today=(now+28800000)//86400000,values=['1.36','-0.85','2.18','0','-1.29','1.92','0.94'],total='4.26')
+     view['net_pnl']='12.48';view['profit_accounting']=dict(closed_net_profit='4.26',daily_profit=daily,lots=[dict(lot_id='example-'+str(i),remaining_funding=str(round(.01*i,4)),estimated_exit_net=str(round(-.15+i*.05,4))) for i in range(count)])
      view['books']=[dict(venue=v,connected=True,received_ms=now,bids=[dict(price=str(price),units=50000)],asks=[dict(price=str(price+.2),units=50000)]) for v,price in [('lighter',base),('entropy',base-spread)]]
      view['directional_means']=[str(-spread-.2),str(spread-.2)]
      view['chart_points']=[dict(time_ms=now-(28800-i)*1000,lighter_bid=str(base+math.sin(i/80)*2),lighter_ask=str(base+math.sin(i/80)*2+.2),entropy_bid=str(base-spread+math.cos(i/100)),entropy_ask=str(base-spread+math.cos(i/100)+.2)) for i in range(28801)]

@@ -51,11 +51,31 @@ pub struct NetProfitAccounting {
     /// Completed paired-close portions, using actual fills/fees and their settled funding.
     /// None when the ledger cannot establish the full attribution; excludes open exposure.
     pub closed_net_profit: Option<Decimal>,
+    pub daily_profit: Option<DailyProfit>,
     pub settled_funding: Decimal,
     pub funding_complete: bool,
     /// Failed operations/unassignable history; stays in total PnL, never charged to later lots.
     pub unallocated_funding: Decimal,
     pub lots: Vec<LotNetProfit>,
+}
+
+/// Beijing calendar day numbers since 1970-01-01. Values run oldest to today.
+#[derive(Debug, Clone, Serialize)]
+pub struct DailyProfit {
+    pub today: u64,
+    pub values: [Decimal; 7],
+    pub total: Decimal,
+}
+
+fn beijing_day(ms: u64) -> u64 { ms.saturating_add(8 * 3_600_000) / 86_400_000 }
+
+impl DailyProfit {
+    fn window(days: &BTreeMap<u64, Decimal>, now: u64) -> Self {
+        let today = beijing_day(now);
+        let values = std::array::from_fn(|i| today.checked_sub(6 - i as u64)
+            .and_then(|day| days.get(&day).copied()).unwrap_or_default());
+        Self { today, values, total: values.iter().copied().sum() }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -86,6 +106,51 @@ struct Attribution {
     groups: BTreeMap<String, [Bucket; 2]>,
     minimum: MinimumExposure,
     unallocated: Decimal,
+    history: Option<CloseHistory>,
+}
+
+#[derive(Default)]
+struct ClosedPortion {
+    units: [i64; 2],
+    cash: Decimal,
+    completed_ms: u64,
+}
+
+/// Reporting only. An emergency retires the rest of each lot in one operation,
+/// even if each venue's individual fill has a different order ID.
+#[derive(Default)]
+struct CloseHistory {
+    portions: BTreeMap<String, BTreeMap<String, ClosedPortion>>,
+    minimum_total: Decimal,
+    days: BTreeMap<u64, Decimal>,
+}
+
+impl CloseHistory {
+    fn portion(&mut self, lot: &str, operation: &str) -> &mut ClosedPortion {
+        self.portions.entry(lot.to_owned()).or_default().entry(operation.to_owned()).or_default()
+    }
+
+    fn by_day(mut self, groups: &BTreeMap<String, [Bucket; 2]>) -> Option<BTreeMap<u64, Decimal>> {
+        for (id, operations) in self.portions {
+            let buckets = groups.get(&id)?;
+            let original = Decimal::from(buckets[0].opening_units.abs());
+            if original.is_zero() { return None; }
+            let opening = buckets[0].opening_cash + buckets[1].opening_cash;
+            let mut portions: Vec<_> = operations.into_values().collect();
+            portions.sort_by_key(|p| p.completed_ms);
+            let mut closed = 0;
+            let mut allocated = Decimal::ZERO;
+            for p in portions {
+                if p.units[0] <= 0 || p.units[0] != p.units[1] || p.completed_ms == 0 { return None; }
+                closed += p.units[0];
+                // Use cumulative shares so rounding never charges entry costs twice.
+                let share = opening * Decimal::from(closed) / original;
+                *self.days.entry(beijing_day(p.completed_ms)).or_default() += p.cash + (share - allocated);
+                allocated = share;
+            }
+        }
+        Some(self.days)
+    }
 }
 
 /// A minimum-size top-up is temporary Entropy exposure inside a single close,
@@ -115,7 +180,8 @@ fn attribute_with_reservation(s: &Snapshot, allow_unsent_close: bool) -> Attribu
     ids.extend(s.closed_lot_allocations.values().flatten().map(|a| a.lot_id.clone()));
     let mut result = Attribution { complete: funding_history_complete(s)
         && (s.pending.is_none() || allow_unsent_close && unsent_close(s))
-        && s.live_orphan.is_none() && !super::emergency_exit::active(s), ..Default::default() };
+        && s.live_orphan.is_none() && !super::emergency_exit::active(s),
+        history: (!allow_unsent_close).then(CloseHistory::default), ..Default::default() };
     for id in &ids { result.groups.insert(id.clone(), Default::default()); }
     let mut other: [Bucket; 2] = Default::default();
     let mut closed_used: BTreeMap<(String, usize), i64> = BTreeMap::new();
@@ -291,7 +357,14 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 b.closing_units += take * f.side.sign();
                 b.closing_cash += part;
                 cash_left -= part;
+                let funding_before = b.remaining;
                 b.fill(take * f.side.sign());
+                if let Some(history) = &mut result.history {
+                    let p = history.portion(&a.lot_id, if forced.is_some() { "" } else { op });
+                    p.units[i] += take;
+                    p.cash += part + (funding_before - b.remaining);
+                    p.completed_ms = p.completed_ms.max(f.time_ms);
+                }
                 left -= take;
             }
         }
@@ -309,6 +382,24 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 }
                 extra.units += left * f.side.sign();
                 extra.cash += cash_left;
+                if extra.units == 0 {
+                    if let Some(history) = &mut result.history {
+                        // The minimum bucket is cumulative across recoveries.
+                        let total = extra.cash + extra.funding;
+                        let delta = total - history.minimum_total;
+                        history.minimum_total = total;
+                        // A final top-up retry can cross midnight after the original units
+                        // sold. Keep the last allocation and its recovery in the same day.
+                        if !extra.emergency && let Some(last) = s.closed_lot_allocations
+                            .get(&extra.operation).and_then(|allocations| allocations.last()) {
+                            let p = history.portion(&last.lot_id, &extra.operation);
+                            p.cash += delta;
+                            p.completed_ms = p.completed_ms.max(f.time_ms);
+                        } else {
+                            *history.days.entry(beijing_day(f.time_ms)).or_default() += delta;
+                        }
+                    }
+                }
             } else {
                 if forced.is_none() || minimum.is_some() { result.complete = false; }
                 other[i].fill(left * f.side.sign());
@@ -361,6 +452,7 @@ struct CacheKey {
     fill_sides: usize,
     emergency_allocations: usize,
     closes: usize,
+    closed_groups: u64,
     lots: Vec<(String, i64)>,
     units: [i64; 2],
     funding: [Decimal; 2],
@@ -371,11 +463,13 @@ struct CacheKey {
 pub struct AccountingCache {
     key: Option<CacheKey>,
     attribution: Attribution,
+    closed: Option<Decimal>,
+    days: Option<BTreeMap<u64, Decimal>>,
 }
 impl AccountingCache {
     pub fn report(&mut self, s: &Snapshot, books: &[Book; 2], now: u64) -> NetProfitAccounting {
         let key = CacheKey { records: s.funding_records.len(), ids: s.funding_ids.len(),
-            fills: s.fills.len(), closes: s.closed_lot_allocations.len(),
+            fills: s.fills.len(), closes: s.closed_lot_allocations.len(), closed_groups: s.closed_groups,
             fill_sides: s.fill_opening.len(), emergency_allocations: s.emergency_fill_allocations.len(),
             lots: s.lots.iter().map(|l| (l.id.clone(), l.units)).collect(),
             units: s.positions.each_ref().map(|p| p.units),
@@ -383,11 +477,15 @@ impl AccountingCache {
             unresolved: s.pending.is_some() || s.live_orphan.is_some() || super::emergency_exit::active(s) };
         if self.key.as_ref() != Some(&key) {
             self.attribution = attribute(s);
+            self.closed = closed_net_profit(s, &self.attribution);
+            let history = self.attribution.history.take();
+            self.days = self.closed.and_then(|_| history?.by_day(&self.attribution.groups));
             self.key = Some(key);
         }
         let a = &self.attribution;
         NetProfitAccounting {
-            closed_net_profit: closed_net_profit(s, a),
+            closed_net_profit: self.closed,
+            daily_profit: self.days.as_ref().map(|days| DailyProfit::window(days, now)),
             settled_funding: s.positions.iter().map(|p| p.funding).sum(),
             funding_complete: a.complete,
             unallocated_funding: a.unallocated,
