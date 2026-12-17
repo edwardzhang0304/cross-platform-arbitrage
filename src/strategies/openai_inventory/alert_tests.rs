@@ -11,26 +11,27 @@ fn market_record(db: &mut Connection, s: &Snapshot, at: u64, healthy: bool) {
 }
 
 #[test]
-fn market_outage_waits_for_observed_minute_and_recovers_without_spam() {
+fn market_outage_waits_for_five_continuous_minutes_and_recovers_without_spam() {
     for market in [MarketPair::Openai, MarketPair::Anth] {
         let mut db = db(); let mut c = InventoryConfig::default(); c.market = market;
         let mut s = Snapshot::new(c).unwrap(); s.status = Status::Running;
         s.reason = "secret-token-do-not-send".into();
-        for at in (10_000..70_000).step_by(1000) {
+        for at in (10_000..310_000).step_by(1000).chain([309_999]) {
             market_record(&mut db, &s, at, false); assert!(rows(&db).is_empty());
         }
-        market_record(&mut db, &s, 70_000, false);
+        market_record(&mut db, &s, 310_000, false);
+        assert_eq!(rows(&db).len(), 1);
         let (id, body) = rows(&db).pop().unwrap();
-        assert!(body.contains("60 秒盘口不可用")); assert!(body.contains(&market.id().to_uppercase()));
+        assert!(body.contains("Entropy：连续 5 分钟未收到有效盘口报价")); assert!(body.contains(&market.id().to_uppercase()));
         assert!(!body.contains("secret-token")); assert!(!body.contains("异常已持续至少"));
         { let tx = db.transaction().unwrap();
           tx.execute("DELETE FROM notification_outbox WHERE id=?1", [&id]).unwrap();
-          delivered(&tx, &id, 70_000).unwrap(); tx.commit().unwrap(); }
-        for at in (71_000..370_000).step_by(1000) {
+          delivered(&tx, &id, 310_000).unwrap(); tx.commit().unwrap(); }
+        for at in (311_000..610_000).step_by(1000).chain([609_999]) {
             market_record(&mut db, &s, at, false); assert!(rows(&db).is_empty());
         }
-        market_record(&mut db, &s, 370_000, false); assert_eq!(rows(&db).len(), 1);
-        market_record(&mut db, &s, 371_000, true); assert!(rows(&db).is_empty());
+        market_record(&mut db, &s, 610_000, false); assert_eq!(rows(&db).len(), 1);
+        market_record(&mut db, &s, 611_000, true); assert!(rows(&db).is_empty());
         { let tx = db.transaction().unwrap(); tick(&tx, 999_000).unwrap(); tx.commit().unwrap(); }
         assert!(rows(&db).is_empty());
     }
@@ -52,11 +53,13 @@ fn market_brief_jitter_and_slow_healthy_observations_never_accumulate_into_outag
 }
 
 #[test]
-fn market_rest_blips_do_not_hide_mostly_unavailable_feed_and_venues_do_not_combine() {
+fn market_fresh_quotes_restart_the_streak_and_venues_do_not_combine() {
     let mut s = Snapshot::new(InventoryConfig::default()).unwrap(); s.status = Status::Running;
     let mut db = db();
-    for n in 0..=60 { market_record(&mut db, &s, 10_000+n*1000, n % 15 == 1); }
-    assert_eq!(rows(&db).len(), 1); assert!(rows(&db)[0].1.contains("56 秒盘口不可用"));
+    for n in 0..=600 {
+        market_record(&mut db, &s, 10_000+n*1000, n % 15 == 1);
+        assert!(rows(&db).is_empty());
+    }
     let mut db = self::db();
     for n in 0..=300 {
         let at = 10_000+n*1000;
@@ -68,22 +71,39 @@ fn market_rest_blips_do_not_hide_mostly_unavailable_feed_and_venues_do_not_combi
 }
 
 #[test]
-fn market_48_second_threshold_current_recovery_and_observation_gaps() {
+fn market_only_the_continuously_unavailable_venue_alerts_despite_other_venue_churn() {
+    let mut db=db(); let mut s=Snapshot::new(InventoryConfig::default()).unwrap(); s.status=Status::Running;
+    for n in 0..=300 {
+        let at=10_000+n*1000;
+        let other=Book { bids:vec![Level{price:2000.into(),units:1000}], asks:vec![Level{price:2001.into(),units:1000}],
+            connected:n%2==1, received_ms:at };
+        let tx=db.transaction().unwrap();
+        observe_market(&tx,&s,&[Book::default(),other],at).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(rows(&db).len(),usize::from(n==300));
+    }
+    let body=&rows(&db)[0].1;
+    assert!(body.contains("Lighter RH：连续 5 分钟"));
+    assert!(!body.contains("Entropy：连续"));
+}
+
+#[test]
+fn market_recovery_at_boundary_and_observation_gaps_restart_the_full_wait() {
     let mut s = Snapshot::new(InventoryConfig::default()).unwrap(); s.status=Status::Running;
-    for healthy_seconds in [12,13] {
-        let mut db=db();
-        for n in 0..=60 { market_record(&mut db,&s,10_000+n*1000,n<healthy_seconds); }
-        assert_eq!(rows(&db).len(),usize::from(healthy_seconds==12));
-        market_record(&mut db,&s,71_000,true); assert!(rows(&db).is_empty());
-        // Losing observation continuity must never mature a notification.
-        market_record(&mut db,&s,100_000,false);
-        {let tx=db.transaction().unwrap();tick(&tx,160_000).unwrap();tx.commit().unwrap();}
+    let mut db=db();
+    for n in 0..=300 { market_record(&mut db,&s,10_000+n*1000,n==300); }
+    assert!(rows(&db).is_empty()); // fresh at the boundary cancels immediately
+    for at in (311_000..611_000).step_by(1000) {
+        market_record(&mut db,&s,at,false);
         assert!(rows(&db).is_empty());
     }
-    let mut db=db();
-    for n in 0..=60 { market_record(&mut db,&s,10_000+n*1000,n==60); }
-    assert!(rows(&db).is_empty()); // fresh at the boundary cancels immediately
+    market_record(&mut db,&s,611_000,false); assert_eq!(rows(&db).len(),1);
     market_record(&mut db,&s,9000,false); // backward clock resets evidence
+    assert!(rows(&db).is_empty());
+    for at in (10_000..309_000).step_by(1000) { market_record(&mut db,&s,at,false); }
+    market_record(&mut db,&s,311_001,false); // more than 3 seconds without a sample
+    assert!(rows(&db).is_empty());
+    {let tx=db.transaction().unwrap();tick(&tx,611_001).unwrap();tx.commit().unwrap();}
     assert!(rows(&db).is_empty());
 }
 
@@ -91,14 +111,14 @@ fn market_48_second_threshold_current_recovery_and_observation_gaps() {
 fn market_alerts_monitor_held_stopped_positions_without_canceling_execution_alerts() {
     let mut db=db(); let mut s=Snapshot::new(InventoryConfig::default()).unwrap();
     s.status=Status::Stopped; s.paused=true; s.stop_requested=true;
-    for at in (10_000..=70_000).step_by(1000) {market_record(&mut db,&s,at,false);}
+    for at in (10_000..=310_000).step_by(1000) {market_record(&mut db,&s,at,false);}
     assert!(rows(&db).is_empty());
     s.positions[0].units=-700; s.positions[1].units=700;
-    for at in (80_000..=140_000).step_by(1000) {market_record(&mut db,&s,at,false);}
+    for at in (320_000..=620_000).step_by(1000) {market_record(&mut db,&s,at,false);}
     assert_eq!(rows(&db).len(),1);
     pending(&mut s); s.pending.as_mut().unwrap().failed=true;
-    record(&mut db,&s,140_000); record(&mut db,&s,200_000); assert_eq!(rows(&db).len(),2);
-    market_record(&mut db,&s,201_000,true);
+    record(&mut db,&s,620_000); record(&mut db,&s,680_000); assert_eq!(rows(&db).len(),2);
+    market_record(&mut db,&s,681_000,true);
     assert_eq!(rows(&db).len(),1); assert!(rows(&db)[0].1.contains("持续交易异常"));
 }
 
@@ -114,15 +134,15 @@ fn market_migration_restart_and_delivered_rate_limit_do_not_replay_stale_notices
      reset_market(&tx,10_000).unwrap(); tx.commit().unwrap();
      assert_eq!(rows(&db).len(),1); assert!(rows(&db)[0].1.contains("keep"));
      db.execute("DELETE FROM notification_outbox",[]).unwrap();
-     for at in (10_000..=70_000).step_by(1000) {market_record(&mut db,&s,at,false);}
+     for at in (10_000..=310_000).step_by(3000) {market_record(&mut db,&s,at,false);}
      assert_eq!(rows(&db).len(),1);}
     {let mut db=Connection::open(&path).unwrap();
      let id=rows(&db)[0].0.clone(); let tx=db.transaction().unwrap();
-     tx.execute("DELETE FROM notification_outbox",[]).unwrap(); delivered(&tx,&id,70_000).unwrap();
-     reset_market(&tx,71_000).unwrap(); tx.commit().unwrap();
-     for at in (71_000..370_000).step_by(1000) {market_record(&mut db,&s,at,false); assert!(rows(&db).is_empty());}
-     market_record(&mut db,&s,370_000,false); assert_eq!(rows(&db).len(),1);
-     let tx=db.transaction().unwrap(); reset_market(&tx,370_001).unwrap(); tx.commit().unwrap();
+     tx.execute("DELETE FROM notification_outbox",[]).unwrap(); delivered(&tx,&id,310_000).unwrap();
+     reset_market(&tx,311_000).unwrap(); tx.commit().unwrap();
+     for at in (311_000..611_000).step_by(3000).chain([610_000]) {market_record(&mut db,&s,at,false); assert!(rows(&db).is_empty());}
+     market_record(&mut db,&s,611_000,false); assert_eq!(rows(&db).len(),1);
+     let tx=db.transaction().unwrap(); reset_market(&tx,611_001).unwrap(); tx.commit().unwrap();
      assert!(rows(&db).is_empty());}
     std::fs::remove_file(path).unwrap();
 }
@@ -131,8 +151,9 @@ fn market_migration_restart_and_delivered_rate_limit_do_not_replay_stale_notices
 fn market_evidence_history_is_bounded_and_contains_no_private_context() {
     let mut db=db(); let mut s=Snapshot::new(InventoryConfig::default()).unwrap(); s.status=Status::Running;
     s.reason="secret-not-for-history".into();
-    for n in 0..600 {
-        market_record(&mut db,&s,10_000+n*1000,n>60 && n%10==0);
+    // Repeated full outages and recovery should retain at most 64 events.
+    for n in 0..(24*102) {
+        market_record(&mut db,&s,10_000+n*3000,n%102==101);
     }
     let count:i64=db.query_row("SELECT COUNT(*) FROM market_notification_history",[],|r|r.get(0)).unwrap();
     assert_eq!(count,64);
@@ -140,7 +161,8 @@ fn market_evidence_history_is_bounded_and_contains_no_private_context() {
     assert!(body.contains("unavailable_ms")); assert!(!body.contains("secret-not-for-history"));
     let state:String=db.query_row("SELECT body FROM market_notification_state",[],|r|r.get(0)).unwrap();
     let value:serde_json::Value=serde_json::from_str(&state).unwrap();
-    assert!(value["samples"].as_array().unwrap().len()<=62);
+    assert_eq!(value["evidence"]["window_ms"],300_000);
+    assert!(value["samples"].as_array().unwrap().len()<=4);
 }
 
 fn db()->Connection {let db=Connection::open_in_memory().unwrap();db.execute_batch(SCHEMA).unwrap();db}
@@ -325,13 +347,14 @@ fn emergency_exit_alert_waits_for_grace_and_cancels_when_flat_and_reconciled() {
 #[test]
 fn market_recovery_during_http_post_still_rate_limits_confirmed_delivery() {
     let mut db=db();let mut s=Snapshot::new(InventoryConfig::default()).unwrap();s.status=Status::Running;
-    for at in (10_000..=70_000).step_by(1000) {market_record(&mut db,&s,at,false);}
+    for at in (10_000..=310_000).step_by(1000) {market_record(&mut db,&s,at,false);}
     assert_eq!(rows(&db).len(),1);
-    market_record(&mut db,&s,70_001,true);assert!(rows(&db).is_empty());
+    market_record(&mut db,&s,310_001,true);assert!(rows(&db).is_empty());
     // The platform accepted the message before the cancellation was observed.
-    {let tx=db.transaction().unwrap();market_send_confirmed(&tx,70_002).unwrap();tx.commit().unwrap();}
-    for at in (71_000..370_000).step_by(1000) {market_record(&mut db,&s,at,false);assert!(rows(&db).is_empty());}
-    market_record(&mut db,&s,370_002,false);assert_eq!(rows(&db).len(),1);
+    market_record(&mut db,&s,311_000,false);
+    {let tx=db.transaction().unwrap();market_send_confirmed(&tx,311_002).unwrap();tx.commit().unwrap();}
+    for at in (312_000..=611_000).step_by(1000) {market_record(&mut db,&s,at,false);assert!(rows(&db).is_empty());}
+    market_record(&mut db,&s,611_002,false);assert_eq!(rows(&db).len(),1);
 }
 
 #[test]

@@ -39,6 +39,11 @@ mod market_notice_tests {
         for at in (10_000..=70_000).step_by(1000) {
             store.observe_market(&state, &[Book::default(), Book::default()], at).unwrap();
         }
+        let early: i64 = store.db.query_row("SELECT COUNT(*) FROM notification_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(early, 0);
+        for at in (71_000..=310_000).step_by(1000) {
+            store.observe_market(&state, &[Book::default(), Book::default()], at).unwrap();
+        }
         let after: String = store.db.query_row("SELECT body FROM state", [], |r| r.get(0)).unwrap();
         let after_events: i64 = store.db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
         let notices: i64 = store.db.query_row("SELECT COUNT(*) FROM notification_outbox", [], |r| r.get(0)).unwrap();

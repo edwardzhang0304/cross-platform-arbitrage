@@ -2,10 +2,11 @@
 use super::*;
 use std::collections::VecDeque;
 
-const WINDOW_MS: u64 = 60_000;
-const BAD_MS: u64 = 48_000;
+const WINDOW_MS: u64 = 5 * 60_000;
 const MAX_GAP_MS: u64 = 3_000;
-const MAX_SAMPLES: usize = 256;
+// Allow a full window of 1 Hz observations plus pre-send checks, even when
+// the other venue changes status every second.
+const MAX_SAMPLES: usize = 512;
 const HISTORY_LIMIT: i64 = 64;
 
 #[derive(Clone)]
@@ -126,6 +127,12 @@ pub fn observe_market_context(tx: &Transaction<'_>, c: &MarketContext, books: &[
         s.samples.clear();
     }
     if s.samples.back().is_some_and(|v| v.at_ms == at) { s.samples.pop_back(); }
+    // Keep both ends of each unchanged run. The first timestamps its start,
+    // the latest detects sampling gaps without rewriting 301 rows of JSON.
+    let len = s.samples.len();
+    if len >= 2 && s.samples[len - 1].bad == bad && s.samples[len - 2].bad == bad {
+        s.samples.pop_back();
+    }
     s.samples.push_back(Sample { at_ms: at, bad });
     let cutoff = at.saturating_sub(WINDOW_MS);
     while s.samples.len() > 1 && s.samples[1].at_ms <= cutoff { s.samples.pop_front(); }
@@ -140,7 +147,8 @@ pub fn observe_market_context(tx: &Transaction<'_>, c: &MarketContext, books: &[
         observed_ms += dt;
         for i in 0..2 { if previous.bad[i] { unavailable_ms[i] += dt; } }
     }
-    let eligible = [0, 1].map(|i| bad[i] && observed_ms == WINDOW_MS && unavailable_ms[i] >= BAD_MS);
+    // A single healthy observation breaks the streak on that venue only.
+    let eligible = [0, 1].map(|i| bad[i] && unavailable_ms[i] == WINDOW_MS);
     let old_eligible = s.evidence.as_ref().map(|e| e.eligible).unwrap_or([false; 2]);
     let evidence = Evidence {
         at_ms: at, window_ms: WINDOW_MS, observed_ms, unavailable_ms, current_bad: bad, eligible,
@@ -164,9 +172,9 @@ pub fn observe_market_context(tx: &Transaction<'_>, c: &MarketContext, books: &[
         };
         if !queued {
             let detail = ["Lighter RH", "Entropy"].iter().enumerate().filter(|(i, _)| eligible[*i])
-                .map(|(i, name)| format!("{name}：最近 60 秒约有 {} 秒盘口不可用，当前仍异常。", unavailable_ms[i] / 1000)).collect::<Vec<_>>().join("\n");
+                .map(|(_, name)| format!("{name}：连续 {} 分钟未收到有效盘口报价，当前仍异常。", WINDOW_MS / 60_000)).collect::<Vec<_>>().join("\n");
             let time = chrono::DateTime::from_timestamp_millis(at as i64).map(|t| t.to_rfc3339()).unwrap_or_default();
-            let body = format!("【多平台套利 · 行情持续异常】\n标的 {} · 模式 {:?}\n{detail}\n正在自动恢复；常规交易仍需要有效报价，已有订单继续按原机制核对。\n账本数量：Lighter {} / Entropy {}\n这是采样统计，不表示期间完全没有更新。\n检测时间 {time}\n请运行程序目录中的一键诊断，发送生成的诊断包。",
+            let body = format!("【多平台套利 · 行情持续异常】\n标的 {} · 模式 {:?}\n{detail}\n正在自动恢复；常规交易仍需要有效报价，已有订单继续按原机制核对。\n账本数量：Lighter {} / Entropy {}\n检测时间 {time}\n请运行程序目录中的一键诊断，发送生成的诊断包。",
                 c.market.id().to_uppercase(), c.mode, c.market.quantity(c.positions[0]), c.market.quantity(c.positions[1]));
             s.outbox_id = Some(enqueue(tx, at, &body)?);
             history(tx, "queued", at, &s.evidence)?;

@@ -56,7 +56,7 @@ try {
   if (!$ExtraMonitor.Contains($ExtraProfile.inventory_api) -or !$ExtraMonitor.Contains('quantityDecimals":4')) { throw 'New account monitor target or quantity scale incorrect' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc42升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc43升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'

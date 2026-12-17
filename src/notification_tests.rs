@@ -177,11 +177,11 @@ async fn rc15_live_quote_recheck_after_token_load_cancels_only_recovered_market_
         let dir=directory();std::fs::create_dir_all(&dir).unwrap();let path=dir.join("ledger.sqlite");
         let mut db=rusqlite::Connection::open(&path).unwrap();db.execute_batch(alerts::SCHEMA).unwrap();
         let mut s=Snapshot::new(InventoryConfig::default()).unwrap();s.status=Status::Running;
-        // Seed a synthetic minute in one transaction. Sixty-one synchronous
+        // Seed five synthetic minutes in one transaction. Repeated synchronous
         // NTFS commits can consume the real three-second observation lease
         // before delivery even starts, correctly expiring the fixture.
         {let tx=db.transaction().unwrap();let now=crate::domain::now_ms();
-         for at in (now-60_000..=now).step_by(1000) {
+         for at in (now-300_000..=now).step_by(1000) {
              alerts::observe_market(&tx,&s,&[Book::default(),Book::default()],at).unwrap();
          }
          tx.commit().unwrap();}
