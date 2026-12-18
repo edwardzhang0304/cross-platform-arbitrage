@@ -34,6 +34,13 @@ impl FeedPool {
     }
 }
 fn pool()->&'static FeedPool {static POOL:OnceLock<FeedPool>=OnceLock::new();POOL.get_or_init(FeedPool::default)}
+/// Never establish a connection on behalf of the recorder. Only borrow an
+/// existing feed for the duration of the in-memory copy.
+#[cfg(feature="openai-inventory-live")]
+pub(crate) fn existing_openai() -> Option<Arc<PublicMarketFeed>> {
+    let slot = pool().feeds.try_read().ok()?.get(&MarketPair::Openai)?.clone();
+    slot.feed.try_read().ok()?.upgrade()
+}
 pub async fn acquire(pair:MarketPair,prior_transport:[crate::crossvenue_a::MarketStreamHealth;2])->Result<Arc<PublicMarketFeed>> {
     let history=prior_transport.clone();
     let feed=pool().get_or_create(pair,||connect(pair,prior_transport)).await?;
@@ -192,6 +199,19 @@ mod tests {
     fn fake(pair:MarketPair)->PublicMarketFeed {PublicMarketFeed{market:pair,
         books:Arc::new(RwLock::new(Default::default())),marks:Arc::new(RwLock::new(Default::default())),transport:Arc::new(RwLock::new(Default::default())),
         maintenance_rates:[Decimal::ZERO;2],max_leverage:3,tasks:vec![]}}
+    #[cfg(feature="openai-inventory-live")]
+    #[test]
+    fn recorder_skips_anth_and_never_waits_for_a_busy_feed() {
+        use crate::research::Sample;
+        assert!(Sample::from_feed(&fake(MarketPair::Anth)).is_none());
+        let feed = fake(MarketPair::Openai);
+        let busy = feed.books.write().unwrap();
+        assert!(Sample::from_feed(&feed).is_none());
+        drop(busy);
+        let snapshot = Sample::from_feed(&feed);
+        assert!(snapshot.is_some());
+        assert!(feed.books.try_write().is_ok());
+    }
     #[test]
     fn later_subscriber_preserves_its_incidents_without_replacing_live_health() {
         let feed=fake(MarketPair::Openai);

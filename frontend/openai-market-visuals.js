@@ -1,12 +1,51 @@
 /* Read-only live chart and quotes. No strategy controls or polling. */
 (function () {
   'use strict';
-  const CHART_WINDOW_MS=8*60*60*1000;
-  const CANDLE_MS=5*60*1000;
+  const HOUR=3600000,BEIJING=8*HOUR;
+  const PERIODS={
+    '5m':{ms:300000,slots:96,label:'5 分钟',span:'8 小时'},
+    '1h':{ms:HOUR,slots:96,label:'1 小时',span:'4 天'},
+    '4h':{ms:4*HOUR,slots:96,label:'4 小时',span:'16 天'},
+    '1d':{ms:24*HOUR,slots:90,label:'1 天',span:'90 天'}
+  };
   const SPREAD_KEYS=['shortL','shortE','closeL','closeE'];
-  const stamp = t => t ? new Date(t).toLocaleString('zh-CN', {hour12:false}) : '—';
+  const stamp = t => t ? new Date(t).toLocaleString('zh-CN', {hour12:false,timeZone:'Asia/Shanghai'}) : '—';
   const quotePrice = n => n == null || !Number.isFinite(Number(n)) || Number(n)<=0 ? '—' : Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:4});
-  function chartModel(raw,observedMs) {
+  function validBar(b,start,end,now) {
+    return b&&[b.open,b.high,b.low,b.close].every(Number.isFinite)&&
+      b.low<=Math.min(b.open,b.close)&&b.high>=Math.max(b.open,b.close)&&
+      Number.isSafeInteger(b.samples)&&b.samples>0&&Number.isSafeInteger(b.first_ms)&&Number.isSafeInteger(b.last_ms)&&
+      b.first_ms>=start&&b.first_ms<=b.last_ms&&b.last_ms<end&&b.last_ms<=now;
+  }
+  // The archive and the live feed can sample different milliseconds of one
+  // second. Keep the recorded OHLC intact and extend its edges only.
+  function combineBar(points,key,saved,start,until) {
+    let bar=null,incomplete=false,index=0;
+    function append(open,high,low,close,first,last,samples){
+      if(!bar)bar={open,high,low,close,first_ms:first,last_ms:last,samples};
+      else {
+        incomplete ||= first-bar.last_ms>2500;
+        bar.high=Math.max(bar.high,high);bar.low=Math.min(bar.low,low);bar.close=close;
+        bar.last_ms=last;bar.samples+=samples;
+      }
+    }
+    function addPoint(row){
+      const v=row[key];
+      if(v==null){incomplete=true;return;}
+      append(v,v,v,v,row.time_ms,row.time_ms,1);
+    }
+    if(saved){
+      const from=Math.floor(saved.first_ms/1000),through=Math.floor(saved.last_ms/1000);
+      while(index<points.length&&Math.floor(points[index].time_ms/1000)<from)addPoint(points[index++]);
+      append(saved.open,saved.high,saved.low,saved.close,saved.first_ms,saved.last_ms,saved.samples);
+      incomplete ||= saved.incomplete===true;
+      while(index<points.length&&Math.floor(points[index].time_ms/1000)<=through)index++;
+    }
+    while(index<points.length)addPoint(points[index++]);
+    if(bar)bar.incomplete=incomplete||bar.first_ms-start>2500||until-bar.last_ms>2500;
+    return bar;
+  }
+  function chartModel(raw,observedMs,period='5m',history) {
     const price=v=>v==null||!Number.isFinite(Number(v))||Number(v)<=0?null:Number(v);
     let rows=(Array.isArray(raw)?raw:[]).map(p=>{
       let lb=price(p.lighter_bid),la=price(p.lighter_ask),eb=price(p.entropy_bid),ea=price(p.entropy_ask);
@@ -17,46 +56,38 @@
         shortL:lb!=null&&ea!=null?lb-ea:null,shortE:eb!=null&&la!=null?eb-la:null,
         closeL:la!=null&&eb!=null?la-eb:null,closeE:ea!=null&&lb!=null?ea-lb:null};
     }).filter(p=>Number.isSafeInteger(p.time_ms)&&p.time_ms>0).sort((a,b)=>a.time_ms-b.time_ms);
-    if(!rows.length)return null;
-    const now=Number.isSafeInteger(observedMs)&&observedMs>0?observedMs:rows.at(-1).time_ms;
-    // Exactly 96 wall-clock five-minute slots, including the forming candle.
-    const end=Math.floor(now/CANDLE_MS)*CANDLE_MS+CANDLE_MS,start=end-CHART_WINDOW_MS;
+    const now=Number.isSafeInteger(observedMs)&&observedMs>0?observedMs:rows.at(-1)?.time_ms;
+    if(!now)return null;
+    const {ms:candleMs,slots}=PERIODS[period];
+    // Align all periods to Beijing midnight, including the forming slot.
+    const end=(Math.floor((now+BEIJING)/candleMs)+1)*candleMs-BEIJING,start=end-slots*candleMs;
     rows=rows.filter(p=>p.time_ms>=start&&p.time_ms<=now);
-    if(!rows.length)return null;
-    const candles=Array.from({length:CHART_WINDOW_MS/CANDLE_MS},(_,i)=>({
-      time_ms:start+i*CANDLE_MS,forming:start+(i+1)*CANDLE_MS>now,
-      ...Object.fromEntries(SPREAD_KEYS.map(k=>[k,null]))
-    }));
-    for(const row of rows){
-      const candle=candles[Math.floor((row.time_ms-start)/CANDLE_MS)];
+    const buckets=Array.from({length:slots},()=>[]);
+    for(const row of rows)buckets[Math.floor((row.time_ms-start)/candleMs)].push(row);
+    const archive=new Map();
+    if(Array.isArray(history?.[period]))for(const c of history[period]){
+      if(c?.time_ms>=start&&c.time_ms<=now)archive.set(c.time_ms,c);
+    }
+    const candles=buckets.map((points,i)=>{
+      const time_ms=start+i*candleMs,limit=time_ms+candleMs,saved=archive.get(time_ms);
+      const candle={time_ms,forming:limit>now};
       for(const key of SPREAD_KEYS){
-        const v=row[key];if(v==null)continue;
-        let bar=candle[key];
-        if(!bar)bar=candle[key]={open:v,high:v,low:v,close:v,first_ms:row.time_ms,last_ms:row.time_ms,samples:0,incomplete:false};
-        bar.incomplete ||= row.time_ms-bar.last_ms>2500;
-        bar.high=Math.max(bar.high,v);bar.low=Math.min(bar.low,v);bar.close=v;
-        bar.last_ms=row.time_ms;bar.samples++;
+        const b=saved?.[key];
+        candle[key]=combineBar(points,key,validBar(b,time_ms,limit,now)?b:null,time_ms,Math.min(limit,now));
       }
-    }
-    // Null observations are gaps, never zeroes or forward-filled prices. A
-    // partially observed candle remains useful but is explicitly marked.
-    for(const row of rows)for(const key of SPREAD_KEYS){
-      const bar=candles[Math.floor((row.time_ms-start)/CANDLE_MS)][key];
-      if(bar&&row[key]==null)bar.incomplete=true;
-    }
-    for(const candle of candles)for(const key of SPREAD_KEYS){
-      const bar=candle[key];if(!bar)continue;
-      bar.incomplete ||= bar.first_ms-candle.time_ms>2500||Math.min(candle.time_ms+CANDLE_MS,now)-bar.last_ms>2500;
-    }
-    return {rows,candles,start,end,now};
+      return candle;
+    });
+    if(!rows.length&&!candles.some(c=>SPREAD_KEYS.some(k=>c[k])))return null;
+    return {rows,candles,start,end,now,candleMs};
   }
-  function displayDirection(payload) {
+  function displayDirection(payload,model) {
     const b=payload?.status?.books||[],n=x=>Number(x);
     const values=[b[0]?.bid?.price,b[0]?.ask?.price,b[1]?.bid?.price,b[1]?.ask?.price];
     if(values.every(x=>x!=null&&Number.isFinite(n(x))&&n(x)>0)&&n(values[0])<=n(values[1])&&n(values[2])<=n(values[3]))
       return n(values[0])-n(values[3])>=n(values[2])-n(values[1])?'shortL':'shortE';
-    const row=chartModel(payload?.chart_points)?.rows.slice().reverse().find(r=>r.shortL!=null&&r.shortE!=null);
-    return !row||row.shortL>=row.shortE?'shortL':'shortE';
+    model??=chartModel(payload?.chart_points,payload?.status?.observed_ms,'5m',payload?.research_candles);
+    const latest=model?.candles.findLast(c=>c.shortL&&c.shortE);
+    return !latest||latest.shortL.close>=latest.shortE.close?'shortL':'shortE';
   }
   // Market history is shared. Confirmed operations come only from this account's ledger.
   function markTrades(snapshot,model) {
@@ -100,13 +131,13 @@
     for(const op of operations.values()){
       if(op.invalid||op.time<model.start||op.time>model.now||
          op.lighter!==-op.entropy||Math.abs(op.lighter)!==op.expected)continue;
-      const candle=model.candles[Math.floor((op.time-model.start)/CANDLE_MS)];
+      const candle=model.candles[Math.floor((op.time-model.start)/model.candleMs)];
       (candle.trades??={B:[],S:[]})[op.kind].push(op.time);
     }
   }
   function tradeLabel(kind,times){
     const name=kind==='B'?'B 开仓/加仓':'S 平仓';
-    return times.length>1?`${name} ×${times.length}`:`${name} ${new Date(times[0]).toLocaleTimeString('zh-CN',{hour12:false})}`;
+    return times.length>1?`${name} ×${times.length}`:`${name} ${new Date(times[0]).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'})}`;
   }
 
   // Leave room only where a marker would reach an edge. Tick values and OHLC stay unchanged.
@@ -160,7 +191,7 @@
     }
   }
   function spreadAxis(candles,keys) {
-    // Fit the current eight-hour range with 5/10/20/50/... ticks, up to six
+    // Fit the selected range with 5/10/20/50/... ticks, up to six
     // intervals. Keep label rounding separate from the small visual padding.
     let lo=Infinity,hi=-Infinity;
     for(const candle of candles)for(const key of keys)if(candle[key]){
@@ -188,7 +219,7 @@
   function pointerState(root) {
     let state=chartPointers.get(root);
     if(!state){
-      state={point:null,draw:null,series:'entry',buttons:new WeakSet()};
+      state={point:null,draw:null,series:'entry',period:'5m',buttons:new WeakSet()};
       chartPointers.set(root,state);
       // Keep listeners on the container: quote refreshes replace the SVG below it.
       root.addEventListener('pointermove',e=>{
@@ -200,21 +231,31 @@
     }
     return state;
   }
+  function axisTime(time,period,compact){
+    const iso=new Date(time+BEIJING).toISOString();
+    const day=iso.slice(5,10).replace('-','/'),hour=iso.slice(11,16);
+    if(period==='5m')return hour;
+    return compact||period==='1d'?day:`${day} ${hour}`;
+  }
   function renderCharts(payload,get) {
     const root=get('comparison-candles'),status=get('comparison-chart-status'),hover=get('comparison-chart-hover');
     if(!root||!status||!document.createElementNS)return;
     const pointer=pointerState(root);pointer.draw=null;
     pointer.render=()=>renderCharts(payload,get);
-    for(const series of ['entry','exit']){
-      const button=get(`comparison-chart-${series}`);if(!button)continue;
-      button.setAttribute('aria-pressed',String(pointer.series===series));
+    function toggle(id,field,option){
+      const button=get(id);if(!button)return;
+      button.setAttribute('aria-pressed',String(pointer[field]===option));
       if(!pointer.buttons.has(button)){
         pointer.buttons.add(button);
-        button.addEventListener('click',()=>{pointer.series=series;pointer.render();});
+        button.addEventListener('click',()=>{pointer[field]=option;pointer.render();});
       }
     }
+    for(const series of ['entry','exit'])toggle(`comparison-chart-${series}`,'series',series);
+    for(const period of Object.keys(PERIODS))toggle(`comparison-period-${period}`,'period',period);
+    const period=PERIODS[pointer.period],caption=get('comparison-chart-caption');
+    if(caption)caption.textContent=`最近 ${period.span} · ${period.label} / 根 · 盘口第一档 · U / 份`;
     root.replaceChildren();status.textContent='';if(hover)hover.textContent='';
-    const model=chartModel(payload?.chart_points,payload?.status?.observed_ms);
+    const model=chartModel(payload?.chart_points,payload?.status?.observed_ms,pointer.period,payload?.research_candles);
     if(!model){status.textContent='等待有效行情';return;}
     const node=(tag,attrs={},text)=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);
       for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));if(text!=null)n.textContent=text;return n;};
@@ -224,10 +265,10 @@
     const scale=Math.min((root.clientWidth||1000)/(compact?480:1000),(root.clientHeight||255)/255);
     const axisFont=14/scale,captionFont=13/scale;
     const label=pointer.series==='entry'?'开仓价差 · Bid−Ask':'平仓价差 · Ask−Bid';
-    const svg=node('svg',{viewBox:`0 0 ${compact?480:1000} 255`,role:'img','aria-label':`${label} · 5 分钟蜡烛图 · 最近 8 小时`,style:'user-select:none;-webkit-user-select:none'});
-    svg.append(node('title',{},`${label}；绿涨红跌；每根为五分钟内实际价差的开高低收`));
+    const svg=node('svg',{viewBox:`0 0 ${compact?480:1000} 255`,role:'img','aria-label':`${label} · ${period.label}蜡烛图 · 最近 ${period.span}`,style:'user-select:none;-webkit-user-select:none'});
+    svg.append(node('title',{},`${label} · ${period.label} / 根 · 绿涨红跌`));
     const left=compact?62:74,width=compact?390:890,height=154,x=t=>left+(t-model.start)/(model.end-model.start)*width;
-    const selected=displayDirection(payload);
+    const selected=displayDirection(payload,model);
     const closing=selected==='shortL'?'closeL':'closeE';
     const key=pointer.series==='entry'?selected:closing;
     const range=spreadAxis(model.candles,[selected,closing]);
@@ -239,22 +280,25 @@
     const panels=[{top:62,range}];
     for(const panel of panels){
       const {top,range}=panel,y=v=>top+layout.y(v);
-      svg.append(node('text',{x:left,y:top-15,fill:'#526277','font-size':captionFont},`${label}  ${value(latest[key])}`));
+      svg.append(node('text',{x:left,y:top-15,fill:'#526277','font-size':captionFont},`${label}  ${value(latest?.[key])}`));
       for(let i=0;i<=Math.round((range.tickMax-range.tickMin)/range.step);i++){
         const p=range.tickMin+range.step*i,yy=y(p);
         svg.append(node('line',{x1:left,x2:left+width,y1:yy,y2:yy,stroke:'#e2e8f0'}),
           node('text',{x:left-8,y:yy+axisFont*.32,'text-anchor':'end',fill:'#526277','font-size':axisFont,'font-weight':500,'data-axis':'y'},p.toFixed(0)));
       }
       if(range.min<0&&range.max>0)svg.append(node('line',{x1:left,x2:left+width,y1:y(0),y2:y(0),stroke:'#64748b','stroke-dasharray':'4 4'}));
-      for(let i=0;i<=4;i++){
-        const t=model.start+(model.end-model.start)*i/4,xx=x(t);
+      const ticks=root.clientWidth>0&&root.clientWidth<390?2:4;
+      for(let i=0;i<=ticks;i++){
+        // A daily label names its candle, so the final date must be today in Beijing.
+        const daily=pointer.period==='1d', intervals=model.candles.length-(daily?1:0);
+        const t=model.start+Math.round(intervals*i/ticks)*model.candleMs,xx=x(t+(daily?model.candleMs/2:0));
         svg.append(node('line',{x1:xx,x2:xx,y1:top,y2:top+height,stroke:'#f1f5f9'}),
-          node('text',{x:xx,y:top+height+22,'text-anchor':i===0?'start':i===4?'end':'middle',fill:'#526277','font-size':axisFont,'data-axis':'x'},new Date(t).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})));
+          node('text',{x:xx,y:top+height+22,'text-anchor':i===0?'start':i===ticks?'end':'middle',fill:'#526277','font-size':axisFont,'data-axis':'x'},axisTime(t,pointer.period,compact)));
       }
       const bodyWidth=width/model.candles.length*.65;
       for(const candle of model.candles){
         const bar=candle[key];if(!bar)continue;
-        const cx=x(candle.time_ms+CANDLE_MS/2),color=bar.close>=bar.open?'#139b55':'#e24444';
+        const cx=x(candle.time_ms+model.candleMs/2),color=bar.close>=bar.open?'#139b55':'#e24444';
         const group=node('g',{'data-series':key,'data-candle':candle.time_ms,'data-forming':candle.forming,'data-incomplete':bar.incomplete});
         group.append(node('line',{x1:cx,x2:cx,y1:y(bar.high),y2:y(bar.low),stroke:color,'stroke-width':1}),
           node('rect',{x:cx-bodyWidth/2,y:Math.min(y(bar.open),y(bar.close))-.5,width:bodyWidth,
@@ -279,7 +323,7 @@
         const xx=local.x,yy=local.y;
         if(!Number.isFinite(xx)||!Number.isFinite(yy)||xx<left||xx>left+width||!panels.some(p=>yy>=p.top&&yy<=p.top+height)){hide();return;}
         const time=model.start+(xx-left)/width*(model.end-model.start);
-        const candle=model.candles[Math.min(model.candles.length-1,Math.floor((time-model.start)/CANDLE_MS))],bar=candle[key];
+        const candle=model.candles[Math.min(model.candles.length-1,Math.floor((time-model.start)/model.candleMs))],bar=candle[key];
         for(const cursor of cursors){cursor.setAttribute('x1',xx);cursor.setAttribute('x2',xx);cursor.setAttribute('visibility','visible');}
         if(hover)hover.textContent=`${stamp(candle.time_ms)} · ${label} · ${bar?`开 ${value(bar.open)}  高 ${value(bar.high)}  低 ${value(bar.low)}  收 ${value(bar.close)}${candle.forming?' · 形成中':''}${bar.incomplete?' · 含行情缺口':''}`:'无有效报价'}`;
         if(hover&&bar&&candle.trades)for(const [kind,times] of Object.entries(candle.trades)){

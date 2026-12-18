@@ -1,0 +1,124 @@
+//! Archive chart data only. Store the two executable directions separately;
+//! closing either direction is the negative of opening the other one.
+use super::{PricePair, SCALE};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(super) const FIVE: u64 = 300_000;
+const HOUR: u64 = 3_600_000;
+pub(super) const DAY: u64 = 24 * HOUR;
+const OFFSET: u64 = 8 * HOUR;
+const PERIODS: [(&str, u64, u64); 4] = [
+    ("5m", FIVE, 96),
+    ("1h", HOUR, 96),
+    ("4h", 4 * HOUR, 96),
+    ("1d", DAY, 90),
+];
+
+pub(super) fn bucket(at: u64, duration: u64) -> u64 {
+    at.saturating_sub((at % duration + OFFSET % duration) % duration)
+}
+pub(super) fn oldest(at: u64) -> u64 {
+    bucket(at, DAY).saturating_sub(89 * DAY)
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+pub(super) struct Bar {
+    first: u64,
+    last: u64,
+    n: u64,
+    gap: bool,
+    open: PricePair,
+    high: PricePair,
+    low: PricePair,
+    close: PricePair,
+}
+impl Bar {
+    pub(super) fn new(at: u64, price: PricePair) -> Self {
+        Self {
+            first: at,
+            last: at,
+            n: 1,
+            gap: false,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+        }
+    }
+
+    fn append(&mut self, next: Self) {
+        self.gap |= next.gap || next.first / 1000 > self.last / 1000 + 1;
+        self.last = next.last;
+        self.n += next.n;
+        for i in 0..2 {
+            self.high[i] = self.high[i].max(next.high[i]);
+            self.low[i] = self.low[i].min(next.low[i]);
+        }
+        self.close = next.close;
+    }
+
+    fn as_json(&self, start: u64, end: u64) -> Value {
+        let bar = |idx: usize, invert: bool| {
+            let price =
+                |x: PricePair| x[idx] as f64 * if invert { -1.0 } else { 1.0 } / SCALE as f64;
+            json!({"open":price(self.open),"close":price(self.close),
+                "high":price(if invert {self.low} else {self.high}),
+                "low":price(if invert {self.high} else {self.low}),
+                "first_ms":self.first,"last_ms":self.last,"samples":self.n,
+                "incomplete":self.gap || self.first.saturating_sub(start)>2500 || end.saturating_sub(self.last)>2500})
+        };
+        json!({"time_ms":start,"shortL":bar(0,false),"shortE":bar(1,false),
+            "closeL":bar(1,true),"closeE":bar(0,true)})
+    }
+    pub(super) fn valid(&self, start: u64) -> bool {
+        self.n > 0
+            && self.n <= 300
+            && self.first <= self.last
+            && bucket(self.first, FIVE) == start
+            && bucket(self.last, FIVE) == start
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Series {
+    sets: [BTreeMap<u64, Bar>; 4],
+}
+impl Series {
+    // Ordered backfill uses committed 5-minute aggregates. Live updates add
+    // one observed spread, never the entire growing candle a second time.
+    pub(super) fn record(&mut self, bar: Bar) {
+        for (set, (_, width, _)) in self.sets.iter_mut().zip(PERIODS) {
+            set.entry(bucket(bar.first, width))
+                .and_modify(|b| b.append(bar))
+                .or_insert(bar);
+        }
+    }
+    pub(super) fn five(&self, at: u64) -> Option<&Bar> {
+        self.sets[0].get(&bucket(at, FIVE))
+    }
+    pub(super) fn trim(&mut self, now: u64) {
+        for (set, (_, width, count)) in self.sets.iter_mut().zip(PERIODS) {
+            let start = bucket(now, width).saturating_sub((count - 1) * width);
+            while set.first_key_value().is_some_and(|(t, _)| *t < start) {
+                set.pop_first();
+            }
+        }
+    }
+    pub(super) fn json(&self, now: u64) -> Value {
+        Value::Object(
+            self.sets
+                .iter()
+                .zip(PERIODS)
+                .map(|(set, (name, width, _))| {
+                    let bars = set
+                        .iter()
+                        .map(|(&t, b)| b.as_json(t, now.min(t + width)))
+                        .collect();
+                    (name.into(), Value::Array(bars))
+                })
+                .collect(),
+        )
+    }
+}

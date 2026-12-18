@@ -2,6 +2,8 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {chartModel,renderCharts,renderQuoteCards,quoteRows,displayDirection}=require('../frontend/openai-market-visuals.js');
 const FIVE=300000,HOUR=3600000,END=Date.UTC(2026,10,6,8,5),NOW=END-180000,START=END-8*HOUR;
+const periods={'5m':FIVE,'1h':HOUR,'4h':4*HOUR,'1d':24*HOUR};
+const midnight=Date.UTC(2026,11,17,16); // December 18, 00:00 Beijing
 const point=(time_ms,spread=7)=>({time_ms,lighter_bid:100+spread,lighter_ask:101+spread,entropy_bid:99,entropy_ask:100});
 
 // Offline SVG harness includes letterboxing, page scaling and the compact view.
@@ -26,9 +28,10 @@ function fixture({width=1300,height=245,zoom=1,left=40,top=20}={}) {
   }
   global.document={createElementNS:(_,tag)=>new Element(tag)};
   const root=new Element('div'),status=new Element('p'),hover=new Element('p'),entry=new Element('button'),exit=new Element('button');
+  const caption=new Element('p'),buttons=Object.fromEntries(Object.keys(periods).map(k=>[k,new Element('button')]));
   Object.defineProperty(root,'clientWidth',{get:()=>viewport.width});
   Object.defineProperty(root,'clientHeight',{get:()=>viewport.height});
-  const get=id=>({'comparison-candles':root,'comparison-chart-status':status,'comparison-chart-hover':hover,
+  const get=id=>id.startsWith('comparison-period-')?buttons[id.split('-').pop()]:({'comparison-candles':root,'comparison-chart-status':status,'comparison-chart-hover':hover,'comparison-chart-caption':caption,
     'comparison-chart-entry':entry,'comparison-chart-exit':exit})[id];
   const start=START+48*FIVE;
   const payload={status:{started_ms:START,observed_ms:NOW},chart_points:[point(start+1000,7),point(start+150000,9),point(start+299000,8),point(NOW,10)]};
@@ -36,7 +39,7 @@ function fixture({width=1300,height=245,zoom=1,left=40,top=20}={}) {
   const cursor=()=>root.children[0].children.find(n=>n.attrs['pointer-events']==='none');
   const move=(x,y=120)=>{const {s,tx,ty}=matrix();root.dispatch('pointermove',{clientX:x*s+tx,clientY:y*s+ty});};
   const candleNodes=()=>root.children[0].children.filter(n=>n.attrs['data-candle']);
-  return {root,status,hover,entry,exit,payload,render,cursor,move,viewport,candleNodes};
+  return {root,status,hover,entry,exit,payload,render,cursor,move,viewport,candleNodes,buttons,caption};
 }
 const near=(actual,expected)=>assert.ok(Math.abs(Number(actual)-expected)<1e-8,`${actual} != ${expected}`);
 
@@ -86,6 +89,90 @@ test('forming bar updates within its slot and rolls once at the exact five-minut
   assert.equal(after.start,before.start+FIVE);assert.equal(after.candles.length,96);
   assert.equal(after.candles.at(-2).forming,false);assert.equal(after.candles.at(-2).shortL.close,11);
   assert.equal(after.candles.at(-1).forming,true);assert.equal(after.candles.at(-1).shortL.open,12);
+});
+
+test('all periods use Beijing clock boundaries, fixed rolling windows and simultaneous spread OHLC',()=>{
+  for(const [period,ms] of Object.entries(periods)){
+    const slots=period==='1d'?90:96;
+    const rows=[point(midnight-ms,12),point(midnight-1000,13),point(midnight,4),point(midnight+1000,2),point(midnight+2000,9),point(midnight+3000,5)];
+    const before=chartModel(rows,midnight-1,period),model=chartModel(rows,midnight+3000,period);
+    assert.equal(model.candles.length,slots);
+    assert.equal(model.candleMs,ms);
+    assert.equal(model.start,midnight-(slots-1)*ms);
+    assert.equal(model.start,before.start+ms);
+    assert.equal(model.end,midnight+ms);
+    assert.equal(model.candles.at(-2).shortL.close,13);
+    assert.equal(model.candles.at(-2).forming,false);
+    const last=model.candles.at(-1);
+    assert.equal(last.forming,true);
+    assert.equal(last.time_ms,midnight);
+    assert.deepEqual([last.shortL.open,last.shortL.high,last.shortL.low,last.shortL.close],[4,9,2,5]);
+    assert.deepEqual([last.closeL.open,last.closeL.high,last.closeL.low,last.closeL.close],[6,11,4,7]);
+    assert.deepEqual([last.shortE.open,last.shortE.high,last.shortE.low,last.shortE.close],[-6,-4,-11,-7]);
+    assert.deepEqual([last.closeE.open,last.closeE.high,last.closeE.low,last.closeE.close],[-4,-2,-9,-5]);
+  }
+});
+
+const storedBar=(t,v=31)=>({open:v,high:v+4,low:v-4,close:v+1,first_ms:t,last_ms:t+1000,samples:2,incomplete:false});
+
+test('archive wins within overlapping seconds while older and newer live points extend the edges only once',()=>{
+  for(const period of Object.keys(periods)){
+    const history={[period]:[{time_ms:midnight,shortL:storedBar(midnight+1250)}]};
+    const original=JSON.stringify(history);
+    const raw=[point(midnight,10),point(midnight+1100,999),point(midnight+2700,-999),point(midnight+3000,16)];
+    const bar=chartModel(raw,midnight+3300,period,history).candles.at(-1).shortL;
+    assert.deepEqual(bar,{open:10,high:35,low:10,close:16,first_ms:midnight,last_ms:midnight+3000,samples:4,incomplete:false});
+    const restored=chartModel([point(midnight+2000,99)],midnight+3300,period,history);
+    assert.equal(restored.candles.at(-1).shortL.high,35);
+    assert.equal(restored.candles.at(-1).shortL.close,32);
+    assert.equal(restored.candles.at(-1).shortL.samples,2);
+    assert.equal(JSON.stringify(history),original);
+  }
+});
+
+test('history without recent samples survives refresh and bad or misaligned archive bars fall back safely',()=>{
+  const f=fixture(),day=24*HOUR,t=midnight-42*day;
+  f.payload.status.observed_ms=midnight+3000;
+  f.payload.chart_points=[];
+  f.payload.research_candles={'1d':[
+    {time_ms:t,shortL:storedBar(t),closeL:storedBar(t,35)},
+    {time_ms:t+1,shortL:storedBar(t+1,99)},
+    {time_ms:t-60*day,shortL:storedBar(t-60*day,99)},
+    {time_ms:midnight,shortL:storedBar(midnight+4000,100)}
+  ]};
+  f.render();assert.equal(f.root.children.length,0);
+  f.buttons['1d'].dispatch('click');f.render();
+  assert.deepEqual(f.candleNodes().map(c=>Number(c.attrs['data-candle'])),[t]);
+  assert.equal(f.candleNodes()[0].attrs['data-incomplete'],'true');
+  f.exit.dispatch('click');assert.equal(f.candleNodes()[0].attrs['data-series'],'closeL');
+  f.payload.chart_points=[point(midnight+2000,12)];
+  for(const invalid of [undefined,{}, {'1d':'oops'}, {'1d':[{time_ms:midnight,shortL:{...storedBar(midnight),low:100}}]},f.payload.research_candles]){
+    const model=chartModel(f.payload.chart_points,f.payload.status.observed_ms,'1d',invalid);
+    assert.equal(model.candles.at(-1).shortL.open,12);
+  }
+});
+
+test('period controls retain the selected series, restore historical candles, and use Beijing dates in tooltips and axes',()=>{
+  const f=fixture(),spans=['8 小时','4 天','16 天','90 天'];
+  f.payload.status.observed_ms=midnight+3000;
+  f.payload.chart_points=[];
+  f.payload.research_candles=Object.fromEntries(Object.entries(periods).map(([period,ms],i)=>[
+    period,[{time_ms:midnight,shortL:storedBar(midnight,10+i),closeL:storedBar(midnight,20+i)}]
+  ]));
+  f.render();f.exit.dispatch('click');
+  for(const [i,period] of Object.keys(periods).entries()){
+    f.buttons[period].dispatch('click');f.render();f.move(961);
+    assert.equal(f.exit.attrs['aria-pressed'],'true');
+    assert.equal(f.buttons[period].attrs['aria-pressed'],'true');
+    assert.equal(Object.values(f.buttons).filter(b=>b.attrs['aria-pressed']==='true').length,1);
+    assert.ok(f.caption.textContent.includes(spans[i]));
+    assert.equal(f.buttons[period].events.click.length,1);
+    assert.equal(f.candleNodes()[0].attrs['data-series'],'closeL');
+    assert.ok(f.hover.textContent.includes('开 '+(20+i)+'.0000'));
+    assert.match(f.hover.textContent,/2026\/12\/18 00:00:00/);
+    const ticks=f.root.children[0].children.filter(n=>n.attrs['data-axis']==='x').map(n=>n.textContent);
+    assert.equal(ticks.at(-1),['00:05','12/18 01:00','12/18 04:00','12/18'][i]);
+  }
 });
 
 test('stale Entropy remains visible while fresh Lighter is labeled independently',()=>{
@@ -269,6 +356,45 @@ function tradeChart(width=1300){
     .map(({attrs:a})=>[a['data-trade-marker'],Number(a['data-time']),Number(a['data-count'])]).sort();
   return {f,s,t,fill,open,marks};
 }
+
+test('B and S coexist and count multiple completed operations across Beijing midnight in all four periods',()=>{
+  const {f,s,fill,open,marks}=tradeChart();
+  f.payload.status.observed_ms=midnight+4000;
+  f.payload.chart_points=[point(midnight-1000),point(midnight+1000)];
+  open('overnight',midnight-2);
+  open('new1',midnight);open('new2',midnight+1);
+  for(const [i,lot_id] of ['overnight','new1'].entries()){
+    const id='close'+i;
+    fill(id+'-v2-first','lighter','buy',100,midnight-1+i*1000);
+    fill(id+'-v2-hedge','entropy','sell',100,midnight+i*1000);
+    s.closed_lot_allocations[id]=[{lot_id,units:100}];
+  }
+  s.lots=s.lots.filter(l=>l.id==='new2');
+  f.render();
+  for(const [period,ms] of Object.entries(periods)){
+    f.buttons[period].dispatch('click');
+    for(const button of [f.entry,f.exit]){
+      button.dispatch('click');f.render();f.move(961);
+      assert.deepEqual(marks(),[['B',midnight-ms,1],['B',midnight,2],['S',midnight,2]]);
+      assert.match(f.hover.textContent,/B 开仓\/加仓 ×2.*S 平仓 ×2/);
+    }
+  }
+});
+
+test('older trades attach to restored hourly and daily bars, never to missing slots',()=>{
+  for(const period of ['1h','4h','1d']){
+    const {f,s,fill,open,marks}=tradeChart(),ms=periods[period],t=midnight-80*ms;
+    f.payload.status.observed_ms=midnight+3000;
+    f.payload.chart_points=[];
+    f.payload.research_candles={[period]:[{time_ms:t,shortL:storedBar(t),closeL:storedBar(t,33)}]};
+    open('entry',t+500);open('gap',t+ms);
+    fill('close-v2-first','lighter','buy',100,t+600);
+    fill('close-v2-hedge','entropy','sell',100,t+1000);
+    s.closed_lot_allocations.close=[{lot_id:'entry',units:100}];s.lots.shift();
+    f.render();f.buttons[period].dispatch('click');
+    assert.deepEqual(marks(),[['B',t,1],['S',t,1]]);
+  }
+});
 
 test('paired trades count operations, not fills or lots, on both spread views',()=>{
   const {f,s,t,fill,open,marks}=tradeChart();

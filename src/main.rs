@@ -59,6 +59,8 @@ async fn run() -> Result<()> {
     let _awake = openai_paired_trader::power::Awake::acquire()?;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, cli.port)).await?;
     let app = server::router(root, cli.port)?;
+    // Best effort only. No archive I/O or exchange calls on the trading runtime.
+    openai_paired_trader::research::start();
     // A missing default browser must not tear down the background service.
     // The same local address remains available for manual navigation.
     if !cli.no_browser { let _ = open_browser(&format!("{url}/accounts")); }

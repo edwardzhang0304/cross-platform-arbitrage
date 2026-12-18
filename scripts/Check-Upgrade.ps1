@@ -7,6 +7,7 @@ function Assert-CpaCheck([bool]$Valid,[string]$Message) {
     if (!$Valid) { $script:CpaBlocker=$Message; throw 'Upgrade check failed' }
 }
 function Test-CpaInteger($Value) { return ($Value -is [int] -or $Value -is [long]) }
+function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43') }
 function Read-CpaLocal([string]$Route) {
     $req=[Net.HttpWebRequest]::Create("http://127.0.0.1:$Port$Route")
     $req.Method='GET'; $req.Proxy=$null; $req.AllowAutoRedirect=$false
@@ -197,6 +198,12 @@ function Get-CpaEvidence($Profile,$Reply,[string]$Root,[string]$Version,[long]$A
         $d.profile.capital_multiplier -eq $Profile.capital_multiplier -and $d.build.version -ceq $Version -and
         $d.build.runtime -ceq 'live' -and (Get-CpaRoot $d.data_dir) -ieq $Root -and
         $d.configured -is [bool] -and $null -ne $d.PSObject.Properties['view']) '账户和旧后台身份或数据目录不匹配。'
+    if (Test-CpaSingleUpgrade $Version) {
+        Assert-CpaCheck $d.configured '旧账户配置不完整，请核对原 data 目录。'
+        if ($Profile.id -cnotin @('openai','anth')) {
+            Assert-CpaCheck ($null -ne $view -and $d.vault_exists -is [bool] -and $d.vault_exists) '请在旧程序中加载原 OPENAI 账号2 和原账本，停止交易后再检查。'
+        }
+    }
     if ($null -ne $view) {
         Assert-CpaCheck ($d.configured -and $null -eq $d.startup_failure -and $view.submission_enabled -is [bool] -and !$view.submission_enabled) '请先对每个运行中的账户点击“停止交易”。'
         $s=$view.snapshot
@@ -260,8 +267,20 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
     if (!$Loaded) {
         Assert-CpaCheck ($null -eq $s.pending -and $total -eq 0) '未加载账户账本仍有持仓或未完成操作，需先核对。'
     }
+    if ((Test-CpaSingleUpgrade $Version) -and $Profile.id -cin @('openai','anth')) {
+        # A matched hedge is still a real position. Do not archive its controls.
+        Assert-CpaCheck ($total -eq 0 -and $s.positions[0].units -eq 0 -and $s.positions[1].units -eq 0 -and
+            $null -eq $s.pending -and !$s.deferred_rules_recovery) '准备下线的旧账号1仍有持仓或未完成操作。请保留旧后台，核对处理后再检查。'
+        if ($null -ne $em) {
+            Assert-CpaCheck ($em.prior -is [array] -and $em.orders -is [array]) '旧账号1紧急平仓记录不完整。'
+            foreach ($order in ($em.prior + $em.orders)) {
+                Assert-CpaCheck ($order.terminal -is [bool] -and $order.terminal) '旧账号1仍有未完成的紧急平仓单。'
+            }
+        }
+    }
     $tail=$null -ne $s.pending
     if ($tail) {
+        Assert-CpaCheck ($Version -cne '0.2.0-rc.43') 'rc43 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
         Assert-CpaCheck ($Version -cne '0.2.0-rc.42') 'rc42 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
         Assert-CpaCheck ($Version -cne '0.2.0-rc.41') 'rc41 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
         Assert-CpaCheck ($Version -cne '0.2.0-rc.40') 'rc40 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
@@ -306,6 +325,25 @@ function Read-CpaCatalog([string]$Root) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
     Assert-CpaCheck ((Get-Item -LiteralPath $file).Length -le 131072) '账户目录文件超出限制。'
     return ([IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
+
+function Assert-CpaSingleSource([string]$Root,$Health) {
+    # The copied on-disk catalog must select exactly the same non-legacy ID as
+    # the running server. Labels, positions, or catalog order alone never select it.
+    $bad='无法确认原 OPENAI 账号2。请检查旧目录里是否有原始三账户清单及唯一的 50U OPENAI 追加账户。'
+    $saved=Read-CpaCatalog $Root
+    Assert-CpaCheck ($Health.profiles.Count -eq 3 -and $saved.schema -eq 1 -and
+        $saved.profiles -is [array] -and $saved.profiles.Count -eq 3) $bad
+    $target=@($Health.profiles | Where-Object {
+        $_.id -cmatch '^p-[a-f0-9]{32}\z' -and $_.market -ceq 'openai' -and $_.capital_multiplier -eq 10
+    })
+    Assert-CpaCheck ($target.Count -eq 1) $bad
+    foreach ($p in $Health.profiles) {
+        $m=@($saved.profiles | Where-Object { $_.id -ceq $p.id })
+        Assert-CpaCheck ($m.Count -eq 1 -and $m[0].market -ceq $p.market) $bad
+        $tier=if ($null -eq $m[0].PSObject.Properties['capital_multiplier']) { 1 } else { $m[0].capital_multiplier }
+        Assert-CpaCheck ((Test-CpaInteger $tier) -and $tier -eq $p.capital_multiplier) $bad
+    }
 }
 
 function Confirm-CpaSuspendedHandoff($Worker,$Health,[string]$Root,$Prior) {
@@ -364,8 +402,12 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc42 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc43 的正式 Windows 实盘包。'
+        if ($health.version -ceq '0.2.0-rc.43') {
+            Assert-CpaCheck ($health.build.source_commit -ceq '0885f1640b2c031ea8d91c6e1f68c2eefa9f4381' -and
+                $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc43 原版 Windows 构建。'
+        }
         if ($health.version -ceq '0.2.0-rc.42') {
             Assert-CpaCheck ($health.build.source_commit -ceq '89bccf9c856269311f8992738548bf29d4328e91' -and
                 $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc42 原版 Windows 构建。'
@@ -393,6 +435,7 @@ function Invoke-CpaUpgradeCheck {
         if ($scan -eq 1) { $original=$identity } else { Assert-CpaCheck ($original -ceq $identity) $changed }
         $bad='无法确认全部账户清单。'
         Assert-CpaCheck ($health.profiles -is [array] -and $health.profiles.Count -ge 2 -and $health.profiles.Count -le 32) $bad
+        if (Test-CpaSingleUpgrade $health.version) { Assert-CpaSingleSource $root $health }
         $seen=@{}; $loaded=0; $tails=0
         foreach ($item in $health.profiles) {
             $id=$item.id
@@ -438,7 +481,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         } elseif ($result.TailCount -eq 1) {
             Write-Host '检查通过。仍有一笔单边差额尚未配平，仅可按升级说明接续原平仓。'
         } else {
-            Write-Host '检查通过。没有待接续的订单，请在旧程序中正常退出所有账户。'
+            if ((Test-CpaSingleUpgrade $result.Version) -and $result.Loaded -lt $result.Count) {
+                Write-Host '未加载的旧账户仅核对了本地账本。请先到两平台确认这些账户均已空仓且无挂单，不一致时不要退出或升级。'
+            }
+            Write-Host '检查通过。没有待接续的订单，确认上述条件后请在旧程序中正常退出所有账户。'
         }
         Write-Host '检查未关闭后台，未下单，未改账。状态改变后请重新检查。'
         exit 0

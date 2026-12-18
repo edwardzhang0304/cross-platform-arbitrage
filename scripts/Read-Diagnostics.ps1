@@ -237,7 +237,7 @@ function Public-Clock([string]$Url) {
   finally { if ($null -ne $res) { $res.Dispose() } }
 }
 
-function Checked-Profiles($Items) {
+function Checked-Profiles($Items,[switch]$FromApi) {
   $seen=@{}; $result=@()
   foreach ($p in $Items) {
     $id=[string]$p.id; $market=[string]$p.market
@@ -247,7 +247,11 @@ function Checked-Profiles($Items) {
     if ($scale -notin @(1,10)) { throw 'Unknown account capital tier' }
     $seen[$id]=$true; $result+=[ordered]@{id=$id; market=$market; label=(SafeText $p.label); capital_multiplier=$scale}
   }
-  if ($result.Count -gt 32 -or !$seen.ContainsKey('openai') -or !$seen.ContainsKey('anth')) { throw 'Incomplete public account catalog' }
+  # The host can expose only the retained OPENAI account. The on-disk
+  # catalog still contains both retired identities and must remain complete.
+  $single=$FromApi -and $result.Count -eq 1 -and $result[0].id -cmatch '^p-[0-9a-f]{32}\z' -and
+      $result[0].market -ceq 'openai' -and $result[0].capital_multiplier -eq 10
+  if (!$single -and ($result.Count -gt 32 -or !$seen.ContainsKey('openai') -or !$seen.ContainsKey('anth'))) { throw 'Incomplete public account catalog' }
   return $result
 }
 $profiles=@([ordered]@{id='openai';market='openai';label='OPENAI 账号1'},[ordered]@{id='anth';market='anth';label='ANTH 账号1'})
@@ -259,7 +263,9 @@ try {
   if ($h.application -ne 'openai-paired-trader') { throw 'Unexpected application' }
   $health=[ordered]@{version=$h.version; build=($h.build | Select-Object source_commit,strategy_core_sha256,version,runtime,target,dirty); data_dir=$h.data_dir; sleep_prevention=$h.sleep_prevention; entropy_info=($h.entropy_info | Select-Object available,limit,routine_limit,used_weight,routine_weight,local_deferrals,market_recovery_limit,market_recovery_weight,market_recovery_deferrals,server_cooldown_remaining_ms)}
   $root=[string]$h.data_dir
-  if ($null -ne $h.profiles) { $profiles=@(Checked-Profiles $h.profiles); $catalogFromApi=$true }
+  if ($null -ne $h.profiles) { $profiles=@(Checked-Profiles $h.profiles -FromApi); $catalogFromApi=$true }
+  $health.single_openai=($h.single_openai -eq $true)
+  $health.migration_warning=SafeText $h.migration_warning
   $health.profiles=$profiles
   $health.shared_market_feeds=@($h.shared_market_feeds | Select-Object market,consumers,public_connections,received_ms)
 } catch { $script:Problems.Add('Backend health unavailable; will also attempt readonly disk diagnostics') }
@@ -337,7 +343,7 @@ if (!$SkipNetwork) { $clock.public_references=@((Public-Clock 'https://api.hyper
 $space=$null
 try { $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($root)); $space=[ordered]@{available_bytes=$drive.AvailableFreeSpace; total_bytes=$drive.TotalSize} } catch {}
 $report=[ordered]@{
-  schema=1; tool_version='rc31'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
+  schema=1; tool_version='rc44'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
   health=$health; requested_data_dir=$DataDirectory; active_data_dir=$root; processes=$processes
   profiles=$profiles; observations=$captured.ToArray(); ledgers=$disk; clock=$clock; disk_space=$space; collection_problems=$script:Problems.ToArray()
   limits='Separate readonly observations, not one atomic exchange snapshot. Event queries cap at 120 rows / 2 seconds; fills cap at 120. Null means unavailable, never zero. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'

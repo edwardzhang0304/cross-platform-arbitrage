@@ -35,6 +35,23 @@ impl ProfilePaths {
         s.accounts.secrets.vault_path=self.vault.to_string_lossy().into_owned();s.accounts.secrets.allow_env_fallback=false;
         Ok(Some(s))
     }
+    // An upgrade must inspect the copied ledger without running migrations,
+    // initializing a new balance, acquiring credentials or starting a worker.
+    #[cfg(feature="openai-inventory-live")]
+    pub(crate) fn read_snapshot(&self)->Result<Snapshot> {
+        use rusqlite::{Connection, OpenFlags};
+        let db=Connection::open_with_flags(&self.database,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let body:String=db.query_row("SELECT body FROM state WHERE id=1",[],|row|row.get(0))?;
+        let snapshot:Snapshot=serde_json::from_str(&body)?;
+        ensure!(snapshot.schema==1,"未知账本版本");
+        Ok(snapshot)
+    }
+    #[cfg(feature="openai-inventory-live")]
+    pub(crate) fn existing_snapshot(&self, settings:&Settings)->Result<Snapshot> {
+        let snapshot=self.read_snapshot()?;
+        ensure!(snapshot.config==settings.strategy,"迁移账本与原账户配置不一致");
+        Ok(snapshot)
+    }
     pub fn save(&self,s:&Settings)->Result<()> {
         self.profile.validate_config(&s.strategy)?;
         if self.profile.is_legacy() && self.market==crate::openai_inventory::MarketPair::Openai {

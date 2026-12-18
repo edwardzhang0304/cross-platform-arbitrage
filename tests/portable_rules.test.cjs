@@ -141,7 +141,7 @@ test('same-market control page rejects a foreign profile payload before acceptin
 test('account management renders same-market accounts separately and retries creation with the same ID',async()=>{
   const script=fs.readFileSync(path.join(__dirname,'../frontend/accounts.html'),'utf8').match(/<script>\s*([\s\S]*?)<\/script>/)[1];
   const element=()=>({children:[],append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs}});
-  const elements=new Map(['accounts','notice','add','market','label','feed','capital'].map(k=>[k,element()]));
+  const elements=new Map(['accounts','notice','add','market','label','feed','capital','account-summary','migration-warning'].map(k=>[k,element()]));
   elements.get('market').value='openai';elements.get('label').value='OPENAI <second>';elements.get('capital').value='10';
   const profiles=['openai','second','anth'].map(id=>({profile:{id,label:id==='second'?'OPENAI <second>':id,market:id==='anth'?'anth':'openai',control_path:`/accounts/${id}`,monitor_path:`/accounts/${id}/monitor`},loaded:true,status:'running',held_groups:id==='second'?9:2}));
   const posts=[];let fail=true;let uuid=0;const location={};
@@ -155,6 +155,17 @@ test('account management renders same-market accounts separately and retries cre
   await ctx.addAccount();fail=false;await ctx.addAccount();assert.equal(posts.length,2);assert.equal(posts[0].id,posts[1].id);
   assert.equal(posts[0].capital_multiplier,10);assert.equal(posts[0].confirmation,'CREATE_ACCOUNT_PROFILE');assert.equal(location.href,'/accounts/second');
   assert.equal(elements.get('add').disabled,false);assert.ok(posts.every(p=>!p.command),'creating a slot never loads or starts trading');
+  ctx.renderProfiles({profiles,migration_warning:'旧账户需核对'});
+  assert.equal(elements.get('migration-warning').textContent,'旧账户需核对');
+  assert.equal(elements.get('migration-warning').hidden,false);
+  const only={...profiles[1],profile:{...profiles[1].profile,label:'OPENAI 账户',capital_multiplier:10}};
+  ctx.renderProfiles({profiles:[only],single_openai:true});
+  const cards=elements.get('accounts').children;
+  assert.equal(cards.length,1);assert.equal(cards[0].children[0].textContent,'OPENAI 账户');
+  assert.match(cards[0].children[4].textContent,/50U/);
+  assert.equal(cards[0].children.at(-1).children[0].href,'/accounts/second');
+  assert.equal(elements.get('migration-warning').hidden,true);
+  assert.equal(elements.get('feed').textContent,'');
 });
 
 

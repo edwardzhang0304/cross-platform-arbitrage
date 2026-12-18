@@ -88,6 +88,21 @@ try {
       if ($Observation.flags -notcontains 'PENDING_OPERATION' -or $Observation.flags -match 'LEDGER_MISMATCH') { throw 'Pending ledger attribution is incorrect' }
       if ($Observation.snapshot.pending.requests.first.order_ref -ne $Observation.snapshot.fills_in_operation_window[0].order_ref) { throw 'Live API order linkage was lost' }
     }
+    # A live rc44 host lists only the retained ID. An untouched three-profile
+    # catalog on disk must not reintroduce retired accounts in online reports.
+    $SingleOutput=Join-Path $Root 'single-output'
+    New-Item -ItemType Directory -Path $SingleOutput | Out-Null
+    New-Item -ItemType File -Path (Join-Path $Data 'single-profile') | Out-Null
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Read-Diagnostics.ps1') -Port 19998 -DataDirectory $Data -OutputDirectory $SingleOutput -Samples 1 -IntervalSeconds 0 -SkipNetwork
+    if ($LASTEXITCODE) { throw 'Single-account collector failed' }
+    $SingleZip=Get-ChildItem $SingleOutput -Filter '*.zip' | Select-Object -First 1
+    Expand-Archive $SingleZip.FullName (Join-Path $SingleOutput 'report')
+    $Single=Get-Content (Join-Path $SingleOutput 'report/report.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    if (!$Single.health.single_openai -or $Single.profiles.Count -ne 1 -or $Single.profiles[0].id -cne $ExtraId -or $Single.profiles[0].label -cne 'OPENAI 账户' -or
+        $Single.observations.Count -ne 1 -or $Single.observations[0].profile_id -cne $ExtraId -or !$Single.observations[0].loaded -or
+        $Single.ledgers.$ExtraId.snapshot.closed_groups -ne 99 -or $Single.ledgers.openai -or $Single.ledgers.anth) {
+      throw 'Single OPENAI diagnostics either lost the active account or included retired accounts'
+    }
   } finally { if (!$Server.HasExited) { Stop-Process -Id $Server.Id -Force } }
   $LockedOutput=Join-Path $Root 'locked-output'
   New-Item -ItemType Directory -Path $LockedOutput | Out-Null

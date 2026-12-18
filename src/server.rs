@@ -8,7 +8,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{config::AppConfig, openai_inventory::{self as inventory, *}, portable::{Settings, ProfilePaths}, account_profiles::{self,AccountProfile}, secrets};
 
 #[derive(Clone)]
-pub struct App { inner: Arc<Mutex<Session>>, token: Arc<String>, lease: Arc<AtomicBool>, root: Arc<PathBuf>, port: u16, paths:ProfilePaths, catalog:Arc<Mutex<()>>, notification_serial:Arc<Mutex<()>>, sessions:Arc<std::sync::RwLock<Vec<ProfileSession>>> }
+pub struct App { layout:AccountLayout, inner: Arc<Mutex<Session>>, token: Arc<String>, lease: Arc<AtomicBool>, root: Arc<PathBuf>, port: u16, paths:ProfilePaths, catalog:Arc<Mutex<()>>, notification_serial:Arc<Mutex<()>>, sessions:Arc<std::sync::RwLock<Vec<ProfileSession>>> }
 struct Session { settings: Option<Settings>, password: Option<Zeroizing<String>>, service: Option<InventoryService>, notification:Option<crate::notifications::FeishuSettings>, startup_failure:Option<StartupFailure> }
 #[derive(Clone, serde::Serialize)]
 struct StartupFailure {
@@ -34,38 +34,111 @@ impl ProfileSession {
     fn new(paths:ProfilePaths,settings:Option<Settings>)->Self {Self {paths,inner:Arc::new(Mutex::new(Session{settings,password:None,service:None,notification:None,startup_failure:None})),
         token:Arc::new(uuid::Uuid::new_v4().to_string()),lease:Arc::new(AtomicBool::new(false)),notification_serial:Arc::new(Mutex::new(()))}}
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccountLayout { Multiple, SingleOpenai, Review(&'static str) }
+
+impl AccountLayout {
+    // Project the existing catalog into a single active profile. Never change
+    // IDs, rewrite the catalog, or infer ownership from a label or list order.
+    fn select(paths:&[ProfilePaths],configs:&[Option<Settings>])->Self {
+        let Some(i)=paths.iter().position(|p| !p.profile.is_legacy()
+            && p.market==MarketPair::Openai && p.profile.capital_multiplier==10) else {return Self::Multiple};
+        // Validation already requires both original IDs. Any other arrangement
+        // is ambiguous and must keep its original account controls.
+        if paths.len()!=3 {return Self::Multiple;}
+        if configs.iter().all(Option::is_none) && paths.iter().all(|p|!p.database.exists() && !p.vault.exists()) {
+            return Self::Multiple;
+        }
+        if !paths[i].vault.is_file() || !configs[i].as_ref().is_some_and(|s|paths[i].existing_snapshot(s).is_ok()) {
+            return Self::Review("未能核对原 OPENAI 账号2 的密钥库、配置和账本。请先检查是否完整复制了 data，不要新建账户。");
+        }
+        for (path,config) in paths.iter().zip(configs).filter(|(p,_)|p.profile.is_legacy()) {
+            let Some(state)=config.as_ref().and_then(|s|path.existing_snapshot(s).ok()) else {
+                return Self::Review("旧账户的配置或账本不完整，已保留原入口。请核对旧版 data。");
+            };
+            if path.bound_strategy(&state.config).is_err() {
+                return Self::Review("旧账户缺少 Lighter 钱包绑定，已保留原入口。请先解锁原账户核对绑定，再退出并重启。");
+            }
+            if !retirable(&state) {
+                return Self::Review(match path.market {
+                    MarketPair::Openai=>"OPENAI 账号1 尚未确认已停止、空仓且订单已处理完。已保留原账户入口，请核对后再退出并重启。",
+                    MarketPair::Anth=>"ANTH 账号1 尚未确认已停止、空仓且订单已处理完。已保留原账户入口，请核对后再退出并重启。",
+                });
+            }
+        }
+        Self::SingleOpenai
+    }
+    fn warning(self)->Option<&'static str> {
+        match self { Self::Review(reason)=>Some(reason), _=>None }
+    }
+}
+fn retirable(s:&Snapshot)->bool {
+    s.status==Status::Stopped && s.paused && s.stop_requested && !s.resume_after_recovery
+        && s.lots.is_empty() && s.positions.iter().all(|p|p.units==0)
+        && s.pending.is_none() && s.live_orphan.is_none() && s.loss_stop.is_none()
+        && !s.close_requested && !s.stop_after_close && !s.deferred_rules_recovery
+        && s.liquidation_protection.is_none()
+        && s.emergency_exit.as_ref().is_none_or(|e|e.completed_ms.is_some()
+            && e.flat_confirmed_ms.is_some() && e.remaining_units==[Some(0),Some(0)]
+            && e.prior.iter().chain(e.orders.iter()).all(|o|o.terminal) && e.accounting_error.is_empty())
+}
+
 #[derive(Clone)]
-struct Host {root:Arc<PathBuf>,port:u16,catalog:Arc<Mutex<()>>,sessions:Arc<std::sync::RwLock<Vec<ProfileSession>>>,token:Arc<String>}
+struct Host {root:Arc<PathBuf>,port:u16,catalog:Arc<Mutex<()>>,sessions:Arc<std::sync::RwLock<Vec<ProfileSession>>>,token:Arc<String>,layout:AccountLayout}
 impl Host {
+    // Archived slots have no reachable control or UI routes. Keep them only
+    // for duplicate wallet / account-index checks against the original files.
+    fn visible(&self)->Vec<ProfileSession> {
+        self.sessions.read().unwrap().iter().filter(|s|self.layout!=AccountLayout::SingleOpenai || !s.paths.profile.is_legacy()).cloned().collect()
+    }
     fn app(&self,id:&str)->Result<App> {
-        let slot=self.sessions.read().unwrap().iter().find(|s|s.paths.profile.id==id).cloned().context("账户不存在")?;
-        Ok(App{inner:slot.inner,token:slot.token,lease:slot.lease,root:self.root.clone(),port:self.port,paths:slot.paths,
+        let slot=self.visible().into_iter().find(|s|s.paths.profile.id==id).context("账户不存在")?;
+        Ok(App{layout:self.layout,inner:slot.inner,token:slot.token,lease:slot.lease,root:self.root.clone(),port:self.port,paths:slot.paths,
             catalog:self.catalog.clone(),notification_serial:slot.notification_serial,sessions:self.sessions.clone()})
     }
-    fn profiles(&self)->Vec<AccountProfile> {self.sessions.read().unwrap().iter().map(|s|s.paths.profile.clone()).collect()}
+    fn profiles(&self)->Vec<AccountProfile> {self.visible().into_iter().map(|s|s.paths.profile).collect()}
+    fn control(&self,profile:&AccountProfile)->Html<String> {
+        let mut html=control_page(profile,&self.profiles());
+        if let Some(warning)=self.layout.warning() {
+            // Keep this separate from transient operation receipts.
+            html=html.replacen("<p id=\"notice\"", &format!("<p class=\"notice\" role=\"alert\">{warning}</p><p id=\"notice\""),1);
+        }
+        Html(html)
+    }
 }
-pub fn router(root: PathBuf, port: u16) -> Result<Router> {
+fn open_host(root:PathBuf,port:u16)->Result<Host> {
     let profiles=account_profiles::load(&root)?;
-    let paths=profiles.into_iter().map(|p|ProfilePaths::for_profile(&root,p)).collect::<Vec<_>>();
+    let mut paths=profiles.into_iter().map(|p|ProfilePaths::for_profile(&root,p)).collect::<Vec<_>>();
     let configs=paths.iter().map(ProfilePaths::load).collect::<Result<Vec<_>>>()?;
     for (i,c) in configs.iter().enumerate() {if let Some(c)=c {
         let others=configs.iter().enumerate().filter(|(j,_)|*j!=i).filter_map(|(_,s)|s.as_ref().map(|s|s.strategy.clone())).collect::<Vec<_>>();
         crate::profiles::reject_shared_live_accounts(&c.strategy,&others)?;
     }}
+    let layout=AccountLayout::select(&paths,&configs);
+    if layout==AccountLayout::SingleOpenai {
+        for p in paths.iter_mut().filter(|p|!p.profile.is_legacy()) {p.profile.label="OPENAI 账户".into();}
+    }
     let sessions=Arc::new(std::sync::RwLock::new(paths.into_iter().zip(configs).map(|(p,c)|ProfileSession::new(p,c)).collect()));
-    let host=Host{root:Arc::new(root),port,catalog:Arc::new(Mutex::new(())),sessions,token:Arc::new(uuid::Uuid::new_v4().to_string())};
+    Ok(Host{root:Arc::new(root),port,catalog:Arc::new(Mutex::new(())),sessions,token:Arc::new(uuid::Uuid::new_v4().to_string()),layout})
+}
+pub fn router(root: PathBuf, port: u16) -> Result<Router> {
+    let host=open_host(root,port)?;
     let mut router=Router::new();
-    // Stable legacy URLs continue to refer to the original accounts only.
-    for market in [MarketPair::Openai,MarketPair::Anth] {
-        let app=host.app(market.id())?;let profile=app.paths.profile.clone();
+    if host.layout==AccountLayout::SingleOpenai {
+        let target=host.profiles()[0].control_path();
+        router=router.route("/",get(move||async move{axum::response::Redirect::temporary(&target)}));
+    }
+    // Never redirect a legacy action, inventory request, or monitoring page.
+    for profile in host.profiles().into_iter().filter(AccountProfile::is_legacy) {
+        let app=host.app(&profile.id)?;
         let control_host=host.clone();let monitor_host=host.clone();
         let p=profile.clone();let m=profile.clone();
-        let r=Router::new().route(&profile.control_path(),get(move||async move{Html(control_page(&p,&control_host.profiles()))}))
+        let r=Router::new().route(&profile.control_path(),get(move||async move{control_host.control(&p)}))
             .route(&profile.monitor_path(),get(move||async move{Html(crate::monitor::account_page(&m,&monitor_host.profiles()))}))
             .route(&profile.inventory_api(),get(status)).route(&profile.control_api(),post(action)).with_state(app);
         router=router.merge(r);
     }
-    let host_routes=Router::new().route("/health",get(health)).route("/accounts",get(||async{Html(include_str!("../frontend/accounts.html"))}))
+    let host_routes=Router::new().route("/health",get(health)).route("/accounts",get(account_management))
         .route("/api/accounts",get(account_list).post(add_account))
         .route("/accounts/{profile}",get(account_control_page)).route("/accounts/{profile}/monitor",get(account_monitor_page))
         .route("/api/accounts/{profile}/inventory",get(account_status)).route("/api/accounts/{profile}/control",post(account_action))
@@ -75,6 +148,16 @@ pub fn router(root: PathBuf, port: u16) -> Result<Router> {
         .layer(axum::middleware::map_response(|mut r:axum::response::Response|async{
             for (k,v) in [("cache-control","no-store"),("x-frame-options","DENY"),("x-content-type-options","nosniff")] {r.headers_mut().insert(k,v.parse().unwrap());} r
         })))
+}
+async fn account_management(State(host):State<Host>)->Html<String> {
+    let mut page=include_str!("../frontend/accounts.html").to_owned();
+    if host.layout!=AccountLayout::Multiple {
+        if let Some((head,rest))=page.split_once("<!--create-begin-->")
+            && let Some((_,tail))=rest.split_once("<!--create-end-->") {
+            page=format!("{head}{tail}");
+        }
+    }
+    Html(page)
 }
 fn control_page(profile:&AccountProfile,profiles:&[AccountProfile])->String {
     let mut html=include_str!("../frontend/portable.html")
@@ -86,14 +169,17 @@ fn control_page(profile:&AccountProfile,profiles:&[AccountProfile])->String {
         .replace("RESUME_OPENAI_PROTECTED_EXITS",&profile.protected_exits_confirmation())
         .replace("每平台每组约 15U 名义仓位",&format!("每个平台每组约 {}U 保证金、{}U 持仓金额，亏损保护 {}U",5*profile.capital_multiplier,15*profile.capital_multiplier,30*profile.capital_multiplier))
         .replace("OPENAI 实盘",&format!("{} 实盘",account_profiles::html_escape(&profile.label)))
-        .replace("当前 OPENAI 标的",&format!("当前 {} 账户",account_profiles::html_escape(&profile.label)))
+        .replace("当前 OPENAI 标的",&format!("当前 {}",account_profiles::html_escape(&profile.label)))
         .replace("/*CONTROL_PROFILE*/",&format!("const controlProfile={};",account_profiles::script_json(&profile.descriptor())))
         .replace("/*CONTROL_PROFILES*/",&format!("const controlProfiles={};",account_profiles::script_json(&serde_json::json!(profiles.iter().map(AccountProfile::descriptor).collect::<Vec<_>>()))));
     if profile.market==MarketPair::Anth {html=html.replace("/10000","/100000");}
+    if profiles.len()==1 {
+        html=html.replace("多个账户可填同一个机器人和本人私聊接收 ID，需要分别保存。","");
+    }
     html
 }
 async fn account_control_page(State(host):State<Host>,RoutePath(id):RoutePath<String>)->Response {
-    match host.app(&id) {Ok(app)=>Html(control_page(&app.paths.profile,&host.profiles())).into_response(),Err(_)=>(axum::http::StatusCode::NOT_FOUND,"账户不存在").into_response()}
+    match host.app(&id) {Ok(app)=>host.control(&app.paths.profile).into_response(),Err(_)=>(axum::http::StatusCode::NOT_FOUND,"账户不存在").into_response()}
 }
 async fn account_monitor_page(State(host):State<Host>,RoutePath(id):RoutePath<String>)->Response {
     match host.app(&id) {Ok(app)=>Html(crate::monitor::account_page(&app.paths.profile,&host.profiles())).into_response(),Err(_)=>(axum::http::StatusCode::NOT_FOUND,"账户不存在").into_response()}
@@ -106,11 +192,14 @@ async fn account_action(State(host):State<Host>,RoutePath(id):RoutePath<String>,
 }
 async fn account_list(State(host):State<Host>,h:HeaderMap)->Json<Value> {
     if local(&h,host.port).is_err(){return Json(json!({"ok":false}));}
-    let slots=host.sessions.read().unwrap().clone();let mut profiles=vec![];
+    let slots=host.visible();let mut profiles=vec![];
     for slot in slots {let s=slot.inner.lock().await;let view=s.service.as_ref().map(InventoryService::status);
         profiles.push(json!({"profile":slot.paths.profile.descriptor(),"configured":s.settings.is_some(),"loaded":s.service.is_some(),"unlocked":s.password.is_some(),
             "status":view.as_ref().map(|v|v.snapshot.status),"held_groups":view.as_ref().map(|v|v.snapshot.lots.len()),"notification_enabled":s.service.as_ref().map(|v|v.notifications.status().enabled)}));}
-    Json(json!({"ok":true,"data":{"csrf":host.token.as_str(),"profiles":profiles,"supported_markets":[MarketPair::Openai,MarketPair::Anth],"shared_market_feeds":crate::market_feed::diagnostics().await}}))
+    let markets=if host.layout==AccountLayout::SingleOpenai {vec![MarketPair::Openai]}else{vec![MarketPair::Openai,MarketPair::Anth]};
+    Json(json!({"ok":true,"data":{"csrf":host.token.as_str(),"profiles":profiles,"supported_markets":markets,
+        "single_openai":host.layout==AccountLayout::SingleOpenai,"migration_warning":host.layout.warning(),
+        "shared_market_feeds":crate::market_feed::diagnostics().await}}))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +210,7 @@ async fn add_account(State(host):State<Host>,h:HeaderMap,Json(r):Json<AddAccount
     let result=async {
         local(&h,host.port)?;
         ensure!(h.get("x-inventory-token").and_then(|v|v.to_str().ok())==Some(host.token.as_str()),"请刷新账户管理页面后重试");
+        ensure!(host.layout==AccountLayout::Multiple,"当前账户目录不允许新增账户");
         ensure!(r.confirmation=="CREATE_ACCOUNT_PROFILE","请确认新增独立账户");
         let mut profile=AccountProfile::new(r.market,r.label,&r.id)?;
         profile.capital_multiplier=r.capital_multiplier;profile.validate()?;
@@ -147,14 +237,16 @@ fn local(headers: &HeaderMap, port: u16) -> Result<()> {
 async fn health(State(host): State<Host>, h: HeaderMap) -> Json<Value> {
     if local(&h, host.port).is_err() { return Json(json!({"ok":false})); }
     Json(json!({"application":"openai-paired-trader","version":env!("CARGO_PKG_VERSION"),"build":crate::build_info::current(),"data_dir":host.root.to_string_lossy(),"sleep_prevention":cfg!(windows),"entropy_info":crate::hyperliquid::info_rate_diagnostics(),
-        "profiles":host.profiles().iter().map(AccountProfile::descriptor).collect::<Vec<_>>(),"shared_market_feeds":crate::market_feed::diagnostics().await}))
+        "profiles":host.profiles().iter().map(AccountProfile::descriptor).collect::<Vec<_>>(),
+        "single_openai":host.layout==AccountLayout::SingleOpenai,"migration_warning":host.layout.warning(),
+        "shared_market_feeds":crate::market_feed::diagnostics().await}))
 }
 async fn status(State(app): State<App>, h: HeaderMap) -> Json<Value> {
     if local(&h, app.port).is_err() { return Json(json!({"ok":false,"error":"只允许本机访问"})); }
     let s = app.inner.lock().await;
     let view = s.service.as_ref().map(InventoryService::status);
     let rules = view.as_ref().map(|v| &v.snapshot.config).or(s.settings.as_ref().map(|x| &x.strategy)).map(crate::build_info::rules_fingerprint);
-    Json(json!({"ok":true,"data":{
+    let mut result=json!({"ok":true,"data":{
         "view":view,"csrf":app.token.as_str(),
         "build":crate::build_info::current(),"rules_fingerprint":rules,
         "live_build":cfg!(feature="openai-inventory-live"),"process_dry_run":false,"kill_switch":false,
@@ -166,7 +258,16 @@ async fn status(State(app): State<App>, h: HeaderMap) -> Json<Value> {
         "profile":app.paths.profile.descriptor(),
         "strategy":s.settings.as_ref().map(|x|&x.strategy),"sleep_prevention":cfg!(windows),
         "data_dir":app.root.to_string_lossy()
-    }}))
+    }});
+    drop(s);
+    if app.paths.market==MarketPair::Openai {
+        let data=&mut result["data"];
+        if let Some(view)=data["view"].as_object_mut() {
+            view.insert("research_candles".into(),crate::research::candles());
+        }
+        data["research"]=crate::research::status();
+    }
+    Json(result)
 }
 #[derive(Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
@@ -250,6 +351,7 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
     let mut s = app.inner.lock().await;
     match r.command.as_str() {
         "save_credentials" => {
+            ensure!(app.layout==AccountLayout::Multiple, "迁移的账户必须使用原配置，不可新建或覆盖");
             ensure!(s.service.is_none() && !app.paths.database.exists(), "已有持仓账本或运行中的程序，请使用原配置迁移，不要重新开户配置");
             ensure!(r.password.len() >= 12, "密钥库密码至少 12 位");
             let index: i64 = r.lighter_account_index.parse().context("Lighter 账户 INDEX 必须是数字")?;
@@ -308,6 +410,14 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
                 return Ok(json!({"accounts":evidence}));
             }
             ensure!(r.confirmation=="LOAD_EXCLUSIVE_ACCOUNTS", "请先确认原电脑的交易程序已关闭");
+            if app.layout!=AccountLayout::Multiple {
+                // A copied profile must not silently start with a blank ledger.
+                let existing=app.paths.read_snapshot().context("缺少原账本，请核对完整的 data")?;
+                // An interrupted prior release can have committed its approved
+                // rules to the DB but not yet to the config. Allow that retry.
+                ensure!(existing.config==cfg.strategy || existing.config==inventory::rules_upgrade::current_config(&cfg.strategy)?,
+                    "原账本与账户配置不符，请核对完整的 data");
+            }
             app.paths.upgrade_rules(&mut cfg)?;
             let bound_strategy=app.paths.bound_strategy(&cfg.strategy)?;
             s.settings=Some(cfg.clone());
@@ -400,7 +510,7 @@ mod tests {
     }
     #[tokio::test]
     async fn control_without_session_token_cannot_create_files_or_launch() {
-        let app=App{inner:Arc::new(Mutex::new(Session{settings:None,password:None,service:None,notification:None,startup_failure:None})),token:Arc::new("secret-test-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),MarketPair::Openai),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
+        let app=App{layout:AccountLayout::Multiple,inner:Arc::new(Mutex::new(Session{settings:None,password:None,service:None,notification:None,startup_failure:None})),token:Arc::new("secret-test-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),MarketPair::Openai),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
         let mut h=HeaderMap::new();h.insert("host","127.0.0.1:18794".parse().unwrap());
         let mut r=Request::default();r.command="launch".into();r.id="test".into();
         assert!(handle(&app,&h,&r).await.is_err());assert!(!app.lease.load(Ordering::SeqCst));
@@ -425,7 +535,7 @@ mod tests {
     #[tokio::test]
     async fn manual_recovery_requires_profile_confirmation_token_and_loaded_service() {
         for market in [MarketPair::Openai,MarketPair::Anth] {
-            let app=App{inner:Arc::new(Mutex::new(Session{settings:None,password:None,service:None,notification:None,startup_failure:None})),token:Arc::new("synthetic-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),market),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
+            let app=App{layout:AccountLayout::Multiple,inner:Arc::new(Mutex::new(Session{settings:None,password:None,service:None,notification:None,startup_failure:None})),token:Arc::new("synthetic-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),market),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
             let mut h=HeaderMap::new();h.insert("host","127.0.0.1:18794".parse().unwrap());
             for (command, confirmation) in [
                 ("confirm_rollback_recovery", app.paths.profile.recovery_confirmation()),
@@ -455,10 +565,130 @@ mod account_host_tests {
     fn host()->Host {
         let root=Arc::new(std::env::temp_dir().join(format!("cpa-host-{}",uuid::Uuid::new_v4())));
         let sessions=account_profiles::load(&root).unwrap().into_iter().map(|p|ProfileSession::new(ProfilePaths::for_profile(&root,p),None)).collect();
-        Host{root,port:18794,catalog:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(sessions)),token:Arc::new("synthetic-management".into())}
+        Host{root,port:18794,catalog:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(sessions)),token:Arc::new("synthetic-management".into()),layout:AccountLayout::Multiple}
     }
     fn headers(token:&str)->HeaderMap {let mut h=HeaderMap::new();h.insert("host","127.0.0.1:18794".parse().unwrap());h.insert("x-inventory-token",token.parse().unwrap());h}
     fn request(id:&str,label:&str)->AddAccount {AddAccount{id:id.into(),label:label.into(),market:MarketPair::Openai,confirmation:"CREATE_ACCOUNT_PROFILE".into(),capital_multiplier:1}}
+    fn copied_catalog()->(PathBuf,Vec<ProfilePaths>) {
+        let root=std::env::temp_dir().join(format!("cpa-copied-{}",uuid::Uuid::new_v4()));
+        let mut profiles=account_profiles::load(&root).unwrap();
+        let mut second=AccountProfile::new(MarketPair::Openai,"custom label".into(),&uuid::Uuid::new_v4().to_string()).unwrap();
+        second.capital_multiplier=10;
+        profiles.insert(0,second); // Do not identify by position or name.
+        account_profiles::save(&root,&profiles).unwrap();
+        let paths=profiles.into_iter().map(|p|ProfilePaths::for_profile(&root,p)).collect::<Vec<_>>();
+        for (i,path) in paths.iter().enumerate() {
+            let mut c:InventoryConfig=serde_json::from_str(include_str!("../config/strategy.example.json")).unwrap();
+            c.market=path.market;
+            if c.market==MarketPair::Anth {c.entry_slippage_bps=None;}
+            c.set_initial_capital(path.profile.capital_multiplier).unwrap();
+            c.lighter_account=path.profile.alias("lighter");c.entropy_account=path.profile.alias("entropy");
+            c.lighter_account_index=Some(100+i as i64);c.lighter_address=Some(format!("0x{:040x}",11+i));
+            c.entropy_address=format!("0x{:040x}",21+i);
+            path.save(&Settings{accounts:AppConfig::default(),strategy:c.clone()}).unwrap();
+            std::fs::create_dir_all(path.vault.parent().unwrap()).unwrap();
+            std::fs::write(&path.vault,b"synthetic").unwrap();
+            let (mut store,mut state)=inventory::store::Store::open(&path.database,&c).unwrap();
+            state.status=Status::Stopped;state.paused=true;state.stop_requested=true;state.closed_groups=17+i as u64;
+            if i==0 {
+                state.positions[0].units=-100;state.positions[1].units=100;
+                state.lots.push(Lot{id:"retained".into(),level:0,units:100,opened_ms:1,entry_spread:Decimal::TEN,entry_net_spread:None});
+            }
+            store.commit(&state,100,"synthetic-migration").unwrap();
+        }
+        (root,paths)
+    }
+    #[tokio::test]
+    async fn copied_catalog_uses_exact_second_profile_without_mutating_or_redirecting_old_accounts() {
+        let (root,paths)=copied_catalog();
+        let bytes=||{
+            let mut files=vec![std::fs::read(root.join("profiles/accounts.json")).unwrap()];
+            for p in &paths {for f in [&p.accounts,&p.strategy,&p.vault,&p.database] {files.push(std::fs::read(f).unwrap());}}
+            files
+        };
+        let before=bytes();
+        let h=open_host(root.clone(),18794).unwrap();
+        assert_eq!(h.layout,AccountLayout::SingleOpenai);
+        let p=&paths[0].profile;
+        let active=h.app(&p.id).unwrap();
+        assert_eq!(active.paths.database,paths[0].database);
+        assert!(active.paths.profile.notification_label().starts_with("OPENAI 账户 ·"));
+        let settings=active.paths.load().unwrap().unwrap();
+        let state=active.paths.existing_snapshot(&settings).unwrap();
+        assert_eq!(state.closed_groups,17);assert_eq!(state.lots[0].id,"retained");
+        assert_eq!(settings.strategy.group_notional,Decimal::from(150));
+        assert_eq!(settings.strategy.max_loss_usdc,Decimal::from(300));
+        let list=account_list(State(h.clone()),headers("")).await.0;
+        assert_eq!(list["data"]["single_openai"],true);
+        assert_eq!(list["data"]["profiles"].as_array().unwrap().len(),1);
+        assert_eq!(list["data"]["profiles"][0]["profile"]["id"],p.id);
+        assert_eq!(list["data"]["profiles"][0]["profile"]["label"],"OPENAI 账户");
+        assert_eq!(health(State(h.clone()),headers("")).await.0["profiles"],json!([active.paths.profile.descriptor()]));
+        assert!(!account_management(State(h.clone())).await.0.contains("添加独立账户"));
+        assert_eq!(add_account(State(h.clone()),headers(&h.token),Json(request(&uuid::Uuid::new_v4().to_string(),"extra"))).await.0["ok"],false);
+        for id in ["openai","anth"] {
+            assert!(h.app(id).is_err());
+            assert_eq!(account_control_page(State(h.clone()),RoutePath(id.into())).await.status(),404);
+            assert_eq!(account_status(State(h.clone()),RoutePath(id.into()),headers("")).await.0["ok"],false);
+            assert_eq!(account_action(State(h.clone()),RoutePath(id.into()),headers(&active.token),Json(Request::default())).await.0["ok"],false);
+        }
+        assert_eq!(before,bytes());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[tokio::test]
+    async fn single_account_routes_never_forward_old_api_requests() {
+        let (root,paths)=copied_catalog();
+        let profile=&paths[0].profile;
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let router=router(root.clone(),addr.port()).unwrap();
+        let server=tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let page=client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(page.status(),307);
+        assert_eq!(page.headers()["location"].to_str().unwrap(),profile.control_path());
+        for path in [profile.control_path(),profile.monitor_path()] {
+            let html=client.get(format!("http://{addr}{path}")).send().await.unwrap().text().await.unwrap();
+            assert!(html.contains("OPENAI 账户"));assert!(html.contains(&profile.inventory_api()));
+            assert!(!html.contains("ANTH 账号1"));assert!(!html.contains("OPENAI 账号1"));
+        }
+        for path in ["/anth","/openai-inventory","/anth-inventory","/api/openai-inventory","/api/anth-inventory"] {
+            assert_eq!(client.get(format!("http://{addr}{path}")).send().await.unwrap().status(),404);
+        }
+        for path in ["/api/portable","/api/anth-portable"] {
+            assert_eq!(client.post(format!("http://{addr}{path}")).send().await.unwrap().status(),404);
+        }
+        server.abort();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn legacy_risk_missing_ledger_or_ambiguous_catalog_never_hide_accounts() {
+        let (root,paths)=copied_catalog();
+        let legacy=&paths[2];
+        let cfg=legacy.load().unwrap().unwrap();
+        let mut s=legacy.existing_snapshot(&cfg).unwrap();
+        assert!(retirable(&s));
+        s.deferred_rules_recovery=true;assert!(!retirable(&s));s.deferred_rules_recovery=false;
+        inventory::emergency_exit::latch(&mut s,1).unwrap();
+        s.close_requested=false;s.stop_after_close=false;s.status=Status::Stopped;
+        assert!(!retirable(&s));
+        let e=s.emergency_exit.as_mut().unwrap();e.completed_ms=Some(3);e.flat_confirmed_ms=Some(2);e.remaining_units=[Some(0),Some(0)];
+        assert!(retirable(&s));
+        s.positions[1].units=1;
+        inventory::store::Store::open(&legacy.database,&cfg.strategy).unwrap().0.commit(&s,101,"legacy-risk").unwrap();
+        let h=open_host(root.clone(),18794).unwrap();
+        assert_eq!(h.profiles().len(),3);assert!(h.layout.warning().unwrap().contains("ANTH"));
+        assert!(h.control(&paths[0].profile).0.contains(h.layout.warning().unwrap()));
+        assert!(h.app("anth").is_ok());assert!(h.app("openai").is_ok());
+        std::fs::remove_file(&legacy.database).unwrap();
+        assert!(open_host(root.clone(),18794).unwrap().layout.warning().is_some());
+        assert!(!legacy.database.exists());
+        let mut profiles=account_profiles::load(&root).unwrap();
+        let mut extra=AccountProfile::new(MarketPair::Openai,"another".into(),&uuid::Uuid::new_v4().to_string()).unwrap();
+        extra.capital_multiplier=10;profiles.push(extra);account_profiles::save(&root,&profiles).unwrap();
+        assert_eq!(open_host(root.clone(),18794).unwrap().layout,AccountLayout::Multiple);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     #[tokio::test]
     async fn unloaded_bootstrap_failure_is_public_scoped_and_cleared_only_on_success() {
         let host=host();let anth=host.app("anth").unwrap();let openai=host.app("openai").unwrap();

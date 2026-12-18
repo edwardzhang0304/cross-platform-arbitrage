@@ -105,12 +105,16 @@ function Get-Process([int]$Id) {
 }
 function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
     if ($scenario -eq 'rc38DormantChanged' -and $script:polled) { $fixture.dormant.stop_requested=$false }
+    if ($scenario -eq 'rc43RetiredDormant' -and $Id -eq 'openai') { return $fixture.firstDormant }
     return $fixture.dormant
 }
 function Read-CpaCatalog([string]$Root) {
-    if ($scenario -eq 'rc38CatalogMissing') { return $null }
+    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing') { return $null }
     $profiles=$fixture.health.profiles | ConvertTo-Json | ConvertFrom-Json
     if ($scenario -eq 'rc38CatalogChanged') { $profiles[2].id='p-'+('2'*32) }
+    if ($scenario -eq 'rc43CatalogChanged' -and $script:round -eq 2) { $profiles[2].id='p-'+('2'*32) }
+    if ($scenario -eq 'rc43CatalogTier') { $profiles[2].capital_multiplier=1 }
+    if ($scenario -eq 'rc43CatalogReordered') { $profiles=@($profiles[1],$profiles[2],$profiles[0]) }
     return [pscustomobject]@{schema=1;profiles=$profiles}
 }
 function Read-CpaSuspendedState([string]$Root,[string]$Id) {
@@ -175,6 +179,10 @@ function New-Fixture {
         $build.version='0.2.0-rc.42'; $build.target='x86_64-pc-windows-msvc'
         $build.source_commit='89bccf9c856269311f8992738548bf29d4328e91'
     }
+    if ($scenario -like 'rc43*') {
+        $build.version='0.2.0-rc.43'; $build.target='x86_64-pc-windows-msvc'
+        $build.source_commit='0885f1640b2c031ea8d91c6e1f68c2eefa9f4381'
+    }
     $profiles=@(
         @{id='openai';market='openai';mode='live';capital_multiplier=1}
         @{id='anth';market='anth';mode='live';capital_multiplier=1}
@@ -189,10 +197,11 @@ function New-Fixture {
              stop_requested=$true;resume_after_recovery=$false;close_requested=$false;stop_after_close=$false
              direction='lighter_short';lots=@(@{id='original';units=1000;level=1});pending=$null
              positions=@(@{units=-1000},@{units=1000});fills=@{}
-             emergency_exit=@{completed_ms=222;flat_confirmed_ms=222;remaining_units=@(0,0);accounting_error=''}}
+             emergency_exit=@{completed_ms=222;flat_confirmed_ms=222;remaining_units=@(0,0);accounting_error='';prior=@();orders=@(@{terminal=$true})}}
         if ($item.id -eq $extra) {
             $cfg.capital_multiplier=10
-            if ($scenario -notin 'clean','rc38Clean','rc39Clean','rc39Build','rc39Target','rc40Clean','rc40Build','rc40Target','rc40Running','rc40Dirty',
+            if (($scenario -notlike 'rc43*' -or $scenario -eq 'rc43Tail') -and
+                $scenario -notin 'clean','rc38Clean','rc39Clean','rc39Build','rc39Target','rc40Clean','rc40Build','rc40Target','rc40Running','rc40Dirty',
                 'rc41Clean','rc41Build','rc41Target','rc41Running','rc41Dirty',
                 'rc42Clean','rc42Build','rc42Target','rc42Running','rc42Dirty') {
                 if ($scenario -like 'rc38*') { $s.deferred_rules_recovery=$true }
@@ -223,22 +232,52 @@ function New-Fixture {
                 }
             }
         }
+        if ($item.id -eq 'openai' -and $scenario -match '^rc4[0-3]' -and $scenario -ne 'rc43OldPair') {
+            $s.lots=@(); $s.positions=@(@{units=0},@{units=0})
+        }
+        if ($item.id -eq 'anth') {
+            $s.lots=@(); $cfg.market='anth'; $s.positions=@(@{units=0},@{units=0})
+            $dormant=$s
+        }
         $view=@{snapshot=$s;submission_enabled=$false;order_lookup_note='';accounts=@(
             @{venue='lighter';account='L';authenticated=$true;open_orders=0;position_units=$s.positions[0].units;observed_ms=($now-500)}
             @{venue='entropy';account='E';authenticated=$true;open_orders=0;position_units=$s.positions[1].units;observed_ms=($now-500)})}
-        if ($item.id -eq 'anth') {
-            $s.lots=@(); $cfg.market='anth'; $s.positions=@(@{units=0},@{units=0})
-            $dormant=$s; $view=$null
-        }
+        if ($item.id -eq 'anth' -and $scenario -ne 'rc43AllLoaded') { $view=$null }
         $policy=@{minimum_order_failure='wait_for_legal_verified_close';unknown_order_action='lookup_only'}
         $replies+=@{ok=$true;data=@{profile=$item;data_dir=$base;configured=$true;live_build=$true;vault_exists=$true;startup_failure=$null;build=$build;view=$view;csrf='synthetic-private';residual_recovery_version=5;recovery_policy=$policy}}
     }
-    $replies[1].data.startup_failure=@{operation='launch';issue=@{message='historical dormant account failure'}}
+    if ($null -eq $replies[1].data.view) {
+        $replies[1].data.startup_failure=@{operation='launch';issue=@{message='historical dormant account failure'}}
+    }
     return (@{health=$health;dormant=$dormant;replies=$replies} | ConvertTo-Json -Depth 18 -Compress | ConvertFrom-Json)
 }
 
 $cases=[ordered]@{
     clean={}; tail={}; tail37={}; frozen={}; change={}; replacement={}
+    rc43Clean={}; rc43Tail={}; rc43OldPair={}; rc43AllLoaded={}
+    rc43RetiredDormant={
+        $fixture | Add-Member -NotePropertyName firstDormant -NotePropertyValue $fixture.replies[0].data.view.snapshot
+        $fixture.replies[0].data.view=$null
+    }
+    rc43Build={ $fixture.health.build.source_commit='unknown' }
+    rc43Target={ $fixture.health.build.target='aarch64-apple-darwin' }
+    rc43Running={ $state.status='running' }
+    rc43Dirty={ $fixture.health.build.dirty=$true }
+    rc43CatalogMissing={}; rc43CatalogTier={}; rc43CatalogChanged={}; rc43CatalogReordered={}
+    rc43WrongMarket={ $fixture.health.profiles[2].market='anth' }
+    rc43WrongTier={ $fixture.health.profiles[2].capital_multiplier=1 }
+    rc43Ambiguous={ $fixture.health.profiles+=@([pscustomobject]@{id='p-'+('3'*32);market='openai';mode='live';capital_multiplier=10}) }
+    rc43MissingSource={ $fixture.health.profiles=@($fixture.health.profiles[0],$fixture.health.profiles[1]) }
+    rc43NoVault={ $fixture.replies[2].data.vault_exists=$false }
+    rc43NotLoaded={ $fixture.replies[2].data.view=$null }
+    rc43OldUnverified={ $fixture.replies[0].data.view.accounts[0].authenticated=$false }
+    rc43OldOrder={ $fixture.replies[0].data.view.accounts[1].open_orders=1 }
+    rc43OldMismatch={ $fixture.replies[0].data.view.accounts[1].position_units=10 }
+    rc43OldEmergency={ $fixture.replies[0].data.view.snapshot.emergency_exit.orders[0].terminal=$false }
+    rc43OldConfigMissing={ $fixture.replies[1].data.configured=$false }
+    rc43OldDormantOrder={ $fixture.dormant.pending=@{action='open'} }
+    rc43OldDormantRecovery={ $fixture.dormant | Add-Member -NotePropertyName deferred_rules_recovery -NotePropertyValue $true }
+    rc43OldDormantPosition={ $fixture.dormant.positions[0].units=100 }
     rc42Clean={}; rc42Tail={}
     rc42Build={ $fixture.health.build.source_commit='unknown' }
     rc42Target={ $fixture.health.build.target='aarch64-apple-darwin' }
@@ -302,7 +341,7 @@ foreach ($scenario in $cases.Keys) {
     $view=$fixture.replies[2].data.view
     $state=$view.snapshot
     & $cases[$scenario]
-    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean'
+    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded'
     try { $out=Invoke-CpaUpgradeCheck 6>$null } catch {
         if ($pass) { Write-Host "$scenario $script:CpaPhase $script:CpaBlocker"; throw }
         if ($scenario -in 'rc38Mixed','rc38NoThreads','rc38OtherProcess','rc38NoDeferred','rc38FirstActive','rc38Unknown','rc38Policy','rc38Build' -and $script:ledgerReads) {
@@ -311,7 +350,8 @@ foreach ($scenario in $cases.Keys) {
         continue
     }
     $suspended=$scenario -eq 'rc38Tail'
-    if (!$pass -or $out.Count -ne 3 -or $out.Loaded -ne 2 -or $out.TailCount -ne [int]($scenario -in 'tail','tail37','rc38Tail') -or
+    $expectedLoaded=if ($scenario -eq 'rc43RetiredDormant') { 1 } elseif ($scenario -eq 'rc43AllLoaded') { 3 } else { 2 }
+    if (!$pass -or $out.Count -ne 3 -or $out.Loaded -ne $expectedLoaded -or $out.TailCount -ne [int]($scenario -in 'tail','tail37','rc38Tail') -or
         $out.Suspended -ne $suspended -or $script:ledgerReads -ne (2*[int]$suspended) -or ($script:polled -gt 0) -ne $suspended -or
         ($out | ConvertTo-Json) -match 'synthetic-private') { throw "Unexpected handoff result in $scenario" }
 }

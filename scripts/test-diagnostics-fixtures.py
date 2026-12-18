@@ -18,6 +18,10 @@ if len(sys.argv)>2 and sys.argv[2]=='--serve':
         def do_GET(self):
             if self.path=='/health':
                 value=dict(application='openai-paired-trader',version='synthetic',data_dir=str(root),build=dict(source_commit='synthetic'),profiles=profiles,shared_market_feeds=[dict(market='openai',consumers=2,public_connections=2,received_ms=[1,1])],entropy_info=dict(available=True,limit=900,routine_limit=300,used_weight=432,routine_weight=300,local_deferrals=7,market_recovery_limit=120,market_recovery_weight=100,market_recovery_deferrals=3,server_cooldown_remaining_ms=0,unexpected_secret='synthetic-credential-NOT-FOR-EXPORT'))
+                if (root/'single-profile').exists():
+                    value['single_openai']=True
+                    value['profiles']=[dict(profiles[2],label='OPENAI 账户')]
+                    value['shared_market_feeds'][0]['consumers']=1
             else:
                 profile=next(p for p in profiles if self.path == (f"/api/accounts/{p['id']}/inventory" if p['id']==extra_id else f"/api/{p['id']}-inventory"))
                 path=ledger_path(profile)

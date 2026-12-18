@@ -11,7 +11,18 @@
 <section class="glass monitor-health" aria-label="账户状态"><div class="monitor-health-main"><span id="monitor-state" class="badge">读取中</span><span id="monitor-pair-status" class="muted">正在核对账户与持仓…</span></div><span id="mode-tag" class="badge">检查中</span><span id="updated">等待更新</span></section>
 <section aria-label="收益概览"><div id="status-metrics"></div></section>
 <div id="comparison" class="market-layout">
-<section id="comparison-chart-panel" class="glass"><div class="section-heading"><div><h2><i class="ph ph-chart-bar" aria-hidden="true"></i>价差 K 线</h2><p class="muted">最近 8 小时 · 5 分钟 / 根 · 盘口第一档 · U / 份</p></div><span id="comparison-chart-note" class="badge"></span></div><div class="chart-toolbar"><div class="chart-switch" role="group" aria-label="价差类型"><button id="comparison-chart-entry" type="button" aria-pressed="true">开仓价差</button><button id="comparison-chart-exit" type="button" aria-pressed="false">平仓价差</button></div><span class="chart-legend"><span class="candle-up">绿涨</span><span class="candle-down">红跌</span></span></div><div id="comparison-candles" aria-live="off"></div><p id="comparison-chart-status" class="muted">等待有效行情</p><p id="comparison-chart-hover" class="muted"></p></section>
+<section id="comparison-chart-panel" class="glass"><div class="section-heading"><div><h2><i class="ph ph-chart-bar" aria-hidden="true"></i>价差 K 线</h2><p class="muted" id="comparison-chart-caption">最近 8 小时 · 5 分钟 / 根 · 盘口第一档 · U / 份</p></div><span id="comparison-chart-note" class="badge"></span></div>
+<div class="chart-toolbar">
+  <div class="chart-periods" role="group" aria-label="K 线周期">
+    <button id="comparison-period-5m" type="button" aria-pressed="true">5分钟</button>
+    <button id="comparison-period-1h" type="button" aria-pressed="false">1小时</button>
+    <button id="comparison-period-4h" type="button" aria-pressed="false">4小时</button>
+    <button id="comparison-period-1d" type="button" aria-pressed="false">1天</button>
+  </div>
+  <div class="chart-switch" role="group" aria-label="价差类型"><button id="comparison-chart-entry" type="button" aria-pressed="true">开仓价差</button><button id="comparison-chart-exit" type="button" aria-pressed="false">平仓价差</button></div>
+  <span class="chart-legend"><span class="candle-up">绿涨</span><span class="candle-down">红跌</span></span>
+</div>
+<div id="comparison-candles" aria-live="off"></div><p id="comparison-chart-status" class="muted">等待有效行情</p><p id="comparison-chart-hover" class="muted"></p></section>
 <aside class="market-quotes" aria-label="两平台买卖价"><table class="quote-table"><caption class="visually-hidden">两平台买卖价</caption><thead class="visually-hidden"><tr><th>平台 / 标的</th><th>可买入价</th><th>可卖出价</th><th>报价更新</th></tr></thead><tbody id="comparison-quotes"></tbody></table></aside>
 </div>
 <div id="inventory-tables"></div>
@@ -30,7 +41,7 @@ const n=value=>Number(value);
 const money=value=>Number.isFinite(n(value))?n(value).toFixed(2):'—';
 function marketPayload(view){
   const books=(view.books||[]).map(b=>({bid:b.bids?.[0]?{price:b.bids[0].price}:null,ask:b.asks?.[0]?{price:b.asks[0].price}:null,connected:b.connected,received_ms:b.received_ms}));
-  return {symbols:profile.symbols,available:true,snapshot:view.snapshot,status:{books,market_transport:view.market_transport,running:true,started_ms:view.snapshot.created_ms,observed_ms:Date.now()},rules:{book_max_age_ms:view.snapshot.config.book_max_age_ms},chart_points:view.chart_points||[]};
+  return {symbols:profile.symbols,available:true,snapshot:view.snapshot,status:{books,market_transport:view.market_transport,running:true,started_ms:view.snapshot.created_ms,observed_ms:Date.now()},rules:{book_max_age_ms:view.snapshot.config.book_max_age_ms},chart_points:view.chart_points||[],research_candles:view.research_candles};
 }
 function render(payload){
   if(!payload.ok||!payload.view){throw new Error(payload.ok?'策略尚未启动':payload.error||'连接失败')}

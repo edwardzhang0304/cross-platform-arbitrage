@@ -16,6 +16,21 @@
 #inventory-tables .section-heading .badge:empty{display:none}
 .chart-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:15px}.chart-switch{display:inline-flex;padding:3px;border-radius:12px;background:#b6cae22e;border:1px solid #ffffffa6;gap:3px}.chart-switch button{border:0;background:transparent;color:var(--muted);padding:7px 13px;border-radius:9px;font:inherit;font-size:12px;cursor:pointer;box-shadow:none;white-space:nowrap}.chart-switch button[aria-pressed="true"]{color:var(--blue);background:#ffffffd9;box-shadow:0 2px 8px #31507512}.chart-switch button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}.chart-legend{display:flex;gap:12px;font-size:11px;white-space:nowrap}.candle-up{color:#139b55}.candle-down{color:#e24444}.chart-legend span::before{content:'';display:inline-block;width:5px;height:10px;border-radius:1px;background:currentColor;margin-right:5px;vertical-align:-1px}
 
+.chart-toolbar{justify-content:flex-start;flex-wrap:wrap;gap:8px 24px}
+.chart-legend{margin-left:auto}
+.chart-periods{display:flex;align-items:center;gap:4px;margin-left:-8px}
+.chart-periods button{position:relative;padding:9px 8px;border:0;background:none;box-shadow:none;color:var(--muted);border-radius:8px;font-size:14px;font-weight:500;white-space:nowrap}
+.chart-periods button:hover{background:#ffffff80;color:var(--ink)}
+.chart-periods button:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.chart-periods button[aria-pressed=true]{color:var(--ink);font-weight:700}
+.chart-periods button[aria-pressed=true]::after{content:"";position:absolute;bottom:1px;left:8px;right:8px;height:3px;border-radius:3px;background:var(--blue)}
+@media(max-width:620px),(min-width:761px) and (max-width:975px){
+  .chart-toolbar{column-gap:8px}
+  .chart-periods{flex-basis:100%}
+  .chart-periods button{min-width:50px}
+  .chart-switch button{padding-inline:9px}
+}
+
 /* Settled paired closes, oldest day on the left. */
 .daily-summary{display:flex;align-items:baseline;gap:10px;color:var(--muted);font-size:13px;margin:-6px 0 0}
 .daily-summary strong{font-size:19px;font-weight:650}

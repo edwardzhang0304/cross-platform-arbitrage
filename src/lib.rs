@@ -22,6 +22,8 @@ pub mod server;
 pub mod profiles;
 pub mod account_profiles;
 pub mod market_feed;
+#[cfg(feature="openai-inventory-live")]
+pub mod research;
 pub mod monitor;
 mod ui_assets;
 #[cfg(feature="paper-runtime")]
