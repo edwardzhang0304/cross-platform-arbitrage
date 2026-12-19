@@ -84,15 +84,26 @@ impl Bar {
 #[derive(Default)]
 pub(super) struct Series {
     sets: [BTreeMap<u64, Bar>; 4],
+    // Immutable part of each longer candle before the current five-minute slot.
+    prefixes: [Option<Bar>; 3],
 }
 impl Series {
-    // Ordered backfill uses committed 5-minute aggregates. Live updates add
-    // one observed spread, never the entire growing candle a second time.
+    // Both replayed 5m bars and incoming seconds pass through the same 5m base.
+    // Replace the forming suffix, never append its previous samples twice.
     pub(super) fn record(&mut self, bar: Bar) {
-        for (set, (_, width, _)) in self.sets.iter_mut().zip(PERIODS) {
-            set.entry(bucket(bar.first, width))
-                .and_modify(|b| b.append(bar))
-                .or_insert(bar);
+        let start = bucket(bar.first, FIVE);
+        let new_slot = !self.sets[0].contains_key(&start);
+        let five = *self.sets[0].entry(start).and_modify(|b| b.append(bar)).or_insert(bar);
+        for (i, (_, width, _)) in PERIODS.iter().copied().enumerate().skip(1) {
+            let parent = bucket(start, width);
+            if new_slot {
+                self.prefixes[i - 1] = self.sets[i].get(&parent).copied();
+            }
+            let merged = self.prefixes[i - 1].map_or(five, |mut prefix| {
+                prefix.append(five);
+                prefix
+            });
+            self.sets[i].insert(parent, merged);
         }
     }
     pub(super) fn five(&self, at: u64) -> Option<&Bar> {
@@ -100,7 +111,13 @@ impl Series {
     }
     pub(super) fn trim(&mut self, now: u64) {
         for (set, (_, width, count)) in self.sets.iter_mut().zip(PERIODS) {
-            let start = bucket(now, width).saturating_sub((count - 1) * width);
+            // Include the prefix of the oldest hour overlapped by live quotes.
+            // The UI still displays just 96 slots. Only up to 12 extra are sent.
+            let start = if width == FIVE {
+                bucket(now.saturating_sub(count * FIVE), HOUR)
+            } else {
+                bucket(now, width).saturating_sub((count - 1) * width)
+            };
             while set.first_key_value().is_some_and(|(t, _)| *t < start) {
                 set.pop_first();
             }

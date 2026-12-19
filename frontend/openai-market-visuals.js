@@ -9,6 +9,7 @@
     '1d':{ms:24*HOUR,slots:90,label:'1 天',span:'90 天'}
   };
   const SPREAD_KEYS=['shortL','shortE','closeL','closeE'];
+  const bucket=(t,ms)=>Math.floor((t+BEIJING)/ms)*ms-BEIJING;
   const stamp = t => t ? new Date(t).toLocaleString('zh-CN', {hour12:false,timeZone:'Asia/Shanghai'}) : '—';
   const quotePrice = n => n == null || !Number.isFinite(Number(n)) || Number(n)<=0 ? '—' : Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:4});
   function validBar(b,start,end,now) {
@@ -45,6 +46,35 @@
     if(bar)bar.incomplete=incomplete||bar.first_ms-start>2500||until-bar.last_ms>2500;
     return bar;
   }
+  function archived(history,period,start,until){
+    const map=new Map(),ms=PERIODS[period].ms;
+    if(Array.isArray(history?.[period]))for(const c of history[period]){
+      if(Number.isSafeInteger(c?.time_ms)&&c.time_ms>=start&&c.time_ms<until&&bucket(c.time_ms,ms)===c.time_ms)
+        map.set(c.time_ms,c);
+    }
+    return map;
+  }
+  function rollUp(parts,ms,now){
+    const merged=new Map();
+    for(const part of parts){
+      const time_ms=bucket(part.time_ms,ms);
+      let candle=merged.get(time_ms);
+      if(!candle){candle={time_ms};merged.set(time_ms,candle);}
+      for(const key of SPREAD_KEYS){
+        const b=part[key];if(!b)continue;
+        const prev=candle[key];
+        if(!prev){candle[key]={...b};continue;}
+        prev.incomplete ||= b.incomplete||b.first_ms-prev.last_ms>2500;
+        prev.high=Math.max(prev.high,b.high);prev.low=Math.min(prev.low,b.low);
+        prev.last_ms=b.last_ms;prev.close=b.close;prev.samples+=b.samples;
+      }
+    }
+    for(const [t,c] of merged)for(const key of SPREAD_KEYS){
+      const b=c[key];
+      if(b)b.incomplete ||= b.first_ms-t>2500||Math.min(t+ms,now)-b.last_ms>2500;
+    }
+    return merged;
+  }
   function chartModel(raw,observedMs,period='5m',history) {
     const price=v=>v==null||!Number.isFinite(Number(v))||Number(v)<=0?null:Number(v);
     let rows=(Array.isArray(raw)?raw:[]).map(p=>{
@@ -60,22 +90,52 @@
     if(!now)return null;
     const {ms:candleMs,slots}=PERIODS[period];
     // Align all periods to Beijing midnight, including the forming slot.
-    const end=(Math.floor((now+BEIJING)/candleMs)+1)*candleMs-BEIJING,start=end-slots*candleMs;
+    const end=bucket(now,candleMs)+candleMs,start=end-slots*candleMs;
     rows=rows.filter(p=>p.time_ms>=start&&p.time_ms<=now);
-    const buckets=Array.from({length:slots},()=>[]);
-    for(const row of rows)buckets[Math.floor((row.time_ms-start)/candleMs)].push(row);
-    const archive=new Map();
-    if(Array.isArray(history?.[period]))for(const c of history[period]){
-      if(c?.time_ms>=start&&c.time_ms<=now)archive.set(c.time_ms,c);
+    // Merge the live tail exactly once per 5m bucket. A valid quote at the
+    // edge of a 5m gap must survive even when it is inside a longer archive bar.
+    const coarseOnly=!Array.isArray(history?.['5m'])&&Array.isArray(history?.[period]);
+    const base=coarseOnly?period:'5m',ms=PERIODS[base].ms;
+    const from=base===period?start:bucket(Math.min(now-8*HOUR,rows[0]?.time_ms??now),HOUR);
+    const archive=archived(history,base,from,now+1);
+    const groups=new Map();
+    for(const row of rows){
+      const t=bucket(row.time_ms,ms);
+      if(!groups.has(t))groups.set(t,[]);
+      groups.get(t).push(row);
     }
-    const candles=buckets.map((points,i)=>{
-      const time_ms=start+i*candleMs,limit=time_ms+candleMs,saved=archive.get(time_ms);
-      const candle={time_ms,forming:limit>now};
+    const fine=[];
+    for(const time_ms of [...new Set([...archive.keys(),...groups.keys()])].sort((a,b)=>a-b)){
+      const limit=time_ms+ms,saved=archive.get(time_ms),points=groups.get(time_ms)||[];
+      const candle={time_ms};
       for(const key of SPREAD_KEYS){
         const b=saved?.[key];
         candle[key]=combineBar(points,key,validBar(b,time_ms,limit,now)?b:null,time_ms,Math.min(limit,now));
       }
-      return candle;
+      fine.push(candle);
+    }
+    // Earlier history was already rolled up from committed 5m bars. Preserve
+    // complete hours before the live window within its first 4h/day candle.
+    const boundary=bucket(from,candleMs);
+    const past=archived(history,period,start,boundary);
+    const prefix=[];
+    if(boundary<from){
+      for(const [time_ms,c] of archived(history,'1h',boundary,from)){
+        const part={time_ms};
+        for(const key of SPREAD_KEYS)if(validBar(c[key],time_ms,time_ms+HOUR,now))part[key]=c[key];
+        prefix.push(part);
+      }
+      prefix.sort((a,b)=>a.time_ms-b.time_ms);
+    }
+    const recent=rollUp([...prefix,...fine],candleMs,now);
+    const candles=Array.from({length:slots},(_,i)=>{
+      const time_ms=start+i*candleMs,limit=time_ms+candleMs,bar=past.get(time_ms)??recent.get(time_ms);
+      const c={time_ms,forming:limit>now};
+      for(const key of SPREAD_KEYS){
+        const b=bar?.[key];
+        c[key]=validBar(b,time_ms,limit,now)?b:null;
+      }
+      return c;
     });
     if(!rows.length&&!candles.some(c=>SPREAD_KEYS.some(k=>c[k])))return null;
     return {rows,candles,start,end,now,candleMs};
@@ -141,8 +201,8 @@
   }
 
   // Leave room only where a marker would reach an edge. Tick values and OHLC stay unchanged.
-  function markerLayout(candles,key,range,height,step,scale) {
-    const size=Math.min(24,17/scale),radius=size/2,gap=radius+6;
+  function markerLayout(candles,key,range,height,step,scale,size=Math.min(24,17/scale)) {
+    const radius=size/2,gap=radius+6;
     const nearby=Math.floor(radius/step+.35),pins=[];
     let above=0,below=0;
     for(const [i,c] of candles.entries()){
@@ -167,26 +227,54 @@
       // Stagger neighboring labels without moving their time anchors.
       while(adjacent.some(p=>Math.abs(p.cy-pin.cy)<size+1)){
         const next=pin.cy+dir*(size+1);
-        if(next<radius||next>height-radius)break;
+        if(next<radius||next>height-radius){
+          // Tight clusters at a plot edge can exhaust the available lanes.
+          // Fit smaller badges before allowing overlap. Keep the candle x fixed.
+          if(size>13)return markerLayout(candles,key,range,height,step,scale,size-1);
+          break;
+        }
         pin.cy=next;
       }
     }
     return {pins,size,y};
   }
 
-  function drawMarkers(svg,node,layout,candles,key,left,step,top,y) {
+  function drawMarkers(svg,node,layout,candles,left,step,top) {
     const r=layout.size/2;
     for(const {i,kind,times,dir,cy} of layout.pins){
-      const c=candles[i],bar=c[key],cx=left+(i+.5)*step;
+      const c=candles[i],cx=left+(i+.5)*step;
       const color=kind==='B'?'#079c69':'#ef365c',label=tradeLabel(kind,times);
       const group=node('g',{'data-trade-marker':kind,'data-time':c.time_ms,'data-count':times.length,
         transform:`translate(${cx} ${top+cy})`,role:'img','aria-label':label});
-      const tip=-dir*r,anchor=y(dir===1?bar.low:bar.high)-top-cy;
+      const tip=-dir*r;
       group.append(node('title',{},label),
-        node('line',{x1:0,y1:tip,x2:0,y2:anchor-dir*2,stroke:color,'stroke-width':1}),
         node('rect',{x:-r,y:-r,width:2*r,height:2*r,rx:r*.5,fill:color,stroke:'#fff','stroke-width':1}),
         node('path',{d:`M -3.5 ${tip+dir} L 0 ${tip-dir*3.5} L 3.5 ${tip+dir} Z`,fill:color}),
         node('text',{x:0,y:r*.47,'font-size':r*1.35,'font-weight':700,fill:'#fff','text-anchor':'middle'},kind));
+      svg.append(group);
+    }
+  }
+  // Values are from the displayed spread only. Neither the other spread,
+  // rounded ticks nor the positions of the trade badges are price samples.
+  function drawExtremes(svg,node,candles,key,left,step,y,scale,compact){
+    let high,low;
+    for(const [i,c] of candles.entries()){
+      const b=c[key];if(!b)continue;
+      if(!high||b.high>high.price)high={i,price:b.high};
+      if(!low||b.low<low.price)low={i,price:b.low};
+    }
+    if(!high)return;
+    const right=left+step*candles.length;
+    for(const [p,kind,name,color] of [[high,'high','最高','#1262c8'],[low,'low','最低','#7951ba']]){
+      const t=candles[p.i].time_ms,label=name+' '+p.price.toFixed(4);
+      const group=node('g',{'data-extreme':kind,'data-time':t,role:'img','aria-label':label});
+      const stack=compact||scale<.8;
+      const x=right-(!stack&&p===high?130/scale:0),row=stack&&p===high?25:47;
+      group.append(node('title',{},stamp(t)+' · '+label),
+        node('text',{x,y:row,'text-anchor':'end','font-size':Math.min(19,13/scale),
+          'font-weight':600,fill:color},label));
+      if(high.price!==low.price)group.append(node('circle',{cx:left+(p.i+.5)*step,cy:y(p.price),
+        r:Math.min(4,3/scale),fill:color,stroke:'#fff','stroke-width':1}));
       svg.append(group);
     }
   }
@@ -263,7 +351,7 @@
     // Keep axis labels readable in CSS pixels even when SVG meet-scaling adds
     // letterboxing. A nominal 12px SVG font used to shrink below 10px here.
     const scale=Math.min((root.clientWidth||1000)/(compact?480:1000),(root.clientHeight||255)/255);
-    const axisFont=14/scale,captionFont=13/scale;
+    const axisFont=14/scale,captionFont=compact?Math.min(19,13/scale):13/scale;
     const label=pointer.series==='entry'?'开仓价差 · Bid−Ask':'平仓价差 · Ask−Bid';
     const svg=node('svg',{viewBox:`0 0 ${compact?480:1000} 255`,role:'img','aria-label':`${label} · ${period.label}蜡烛图 · 最近 ${period.span}`,style:'user-select:none;-webkit-user-select:none'});
     svg.append(node('title',{},`${label} · ${period.label} / 根 · 绿涨红跌`));
@@ -306,7 +394,8 @@
         group.append(node('title',{},`${stamp(candle.time_ms)} · ${label} · 开 ${value(bar.open)} 高 ${value(bar.high)} 低 ${value(bar.low)} 收 ${value(bar.close)}${candle.forming?' · 形成中':''}${bar.incomplete?' · 含行情缺口':''}`));
         svg.append(group);
       }
-      drawMarkers(svg,node,layout,model.candles,key,left,step,top,y);
+      drawExtremes(svg,node,model.candles,key,left,step,y,scale,compact);
+      drawMarkers(svg,node,layout,model.candles,left,step,top);
     }
     const cursors=panels.map(p=>node('line',{x1:left,x2:left,y1:p.top,y2:p.top+height,stroke:'#94a3b8','stroke-dasharray':'3 3',visibility:'hidden','pointer-events':'none'}));
     svg.append(...cursors);

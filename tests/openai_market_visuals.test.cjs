@@ -168,7 +168,8 @@ test('period controls retain the selected series, restore historical candles, an
     assert.ok(f.caption.textContent.includes(spans[i]));
     assert.equal(f.buttons[period].events.click.length,1);
     assert.equal(f.candleNodes()[0].attrs['data-series'],'closeL');
-    assert.ok(f.hover.textContent.includes('开 '+(20+i)+'.0000'));
+    // A conflicting parent snapshot must never overwrite its available 5m data.
+    assert.ok(f.hover.textContent.includes('开 20.0000'));
     assert.match(f.hover.textContent,/2026\/12\/18 00:00:00/);
     const ticks=f.root.children[0].children.filter(n=>n.attrs['data-axis']==='x').map(n=>n.textContent);
     assert.equal(ticks.at(-1),['00:05','12/18 01:00','12/18 04:00','12/18'][i]);
@@ -502,4 +503,120 @@ test('adjacent entry markers near the chart floor stay inside the panel and stag
     assert(ys.every(y=>y+size/2<=216));
     assert(Math.abs(ys[0]-ys[1])>=size);
   }
+});
+
+test('a missing archive second at a 5m edge is merged once for all timeframes and directions',()=>{
+  const now=midnight+13*HOUR+33*60000,at=midnight+6*HOUR;
+  const recorded=[point(at,26),point(at+FIVE+1000,31),point(at+FIVE+2000,30),point(at+2*FIVE,27)];
+  const history=Object.fromEntries(Object.keys(periods).map(k=>[k,chartModel(recorded,now,k).candles.filter(c=>c.shortL)]));
+  const raw=[point(at+FIVE,66),point(at+FIVE+1300,999),point(at+FIVE+3000,-4)];
+  const original=JSON.stringify(history);
+  for(const period of Object.keys(periods)){
+    const candles=chartModel(raw,now,period,history).candles;
+    for(const [key,high,low] of [['shortL',66,-4],['shortE',2,-68],['closeL',68,-2],['closeE',4,-66]]){
+      const bars=candles.map(c=>c[key]).filter(Boolean);
+      assert.equal(Math.max(...bars.map(b=>b.high)),high);
+      assert.equal(Math.min(...bars.map(b=>b.low)),low);
+      assert.equal(bars.reduce((n,b)=>n+b.samples,0),6);
+      assert.equal(bars[0].incomplete,true);
+    }
+    const joined=candles.filter(c=>c.shortL);
+    assert.equal(joined[0].shortL.open,26);
+    assert.equal(joined.at(-1).shortL.close,27);
+  }
+  assert.equal(JSON.stringify(history),original);
+});
+
+test('rolling off the 8h view never clips the first hour, 4h or Beijing day',()=>{
+  const now=midnight+13*HOUR+33*60000;
+  const bar=(t,v)=>({time_ms:t,shortL:storedBar(t,v)});
+  const history={'5m':[bar(midnight+5*HOUR+FIVE,50),bar(midnight+6*HOUR,24)],
+    '1h':[bar(midnight,80),bar(midnight+4*HOUR,65),bar(midnight+5*HOUR,50)],
+    '4h':[bar(midnight,80)],'1d':[bar(midnight-86400000,92)]};
+  const raw=[point(now,30)];
+  const find=(k,t)=>chartModel(raw,now,k,history).candles.find(c=>c.time_ms===t)?.shortL;
+  assert.equal(find('5m',midnight+5*HOUR+FIVE),undefined);
+  assert.equal(find('1h',midnight+5*HOUR).high,54);
+  assert.equal(find('4h',midnight+4*HOUR).high,69);
+  assert.equal(find('1d',midnight).high,84);
+  assert.equal(find('1d',midnight).samples,9);
+  assert.equal(find('1d',midnight-86400000).high,96);
+});
+
+test('every full parent matches its children on boundaries, with stale seconds and gaps',()=>{
+  const now=midnight+7*HOUR+59*60000,raw=[];
+  for(let t=midnight;t<=now;t+=37000){
+    if(t>=midnight+2*HOUR&&t<midnight+3*HOUR)continue;
+    const p=point(t,(t%103)-41);
+    if(t%5===0)p.entropy_ask=null;
+    raw.push(p);
+  }
+  const {candles}=chartModel(raw,now);
+  for(const k of ['1h','4h','1d']){
+    for(const c of chartModel(raw,now,k).candles.filter(c=>c.time_ms>=midnight)){
+      for(const key of ['shortL','shortE','closeL','closeE']){
+        const parts=candles.filter(v=>v.time_ms>=c.time_ms&&v.time_ms<c.time_ms+periods[k]).map(v=>v[key]).filter(Boolean);
+        if(!parts.length){assert.equal(c[key],null);continue;}
+        assert.deepEqual([c[key].open,c[key].high,c[key].low,c[key].close,c[key].samples],
+          [parts[0].open,Math.max(...parts.map(b=>b.high)),Math.min(...parts.map(b=>b.low)),parts.at(-1).close,
+            parts.reduce((sum,b)=>sum+b.samples,0)]);
+      }
+    }
+  }
+});
+
+test('visible extremes label actual wicks, not axes or staggered trade badges, in all four periods',()=>{
+  for(const width of [360,1300]){
+    const {f,t,s,fill,open}=tradeChart(width);
+    f.payload.chart_points=[point(t,25),point(t+1000,35.4),point(t+FIVE,31),point(t+2*FIVE,23.5)];
+    for(let i=0;i<3;i++){
+      open('lot'+i,t+i*FIVE);
+      fill('close'+i+'-v2-first','lighter','buy',100,t+i*FIVE+1);
+      fill('close'+i+'-v2-hedge','entropy','sell',100,t+i*FIVE+2);
+      s.closed_lot_allocations['close'+i]=[{lot_id:'lot'+i,units:100}];
+    }
+    s.lots=[];f.render();
+    for(const k of Object.keys(periods)){
+      f.buttons[k].dispatch('click');
+      for(const [button,labels] of [[f.entry,['最高 35.4000','最低 23.5000']],[f.exit,['最高 37.4000','最低 25.5000']]]){
+        button.dispatch('click');
+        const nodes=f.root.children[0].children;
+        const pins=nodes.filter(g=>g.attrs['data-trade-marker']);
+        assert(pins.length>=2);
+        assert(pins.every(g=>!g.children.some(c=>c.tag==='line')));
+        const prices=nodes.filter(n=>n.attrs['data-extreme']);
+        assert.deepEqual(prices.map(g=>g.children.find(n=>n.tag==='text').textContent),labels);
+        for(const g of prices){
+          const wick=f.candleNodes().find(n=>n.attrs['data-candle']===g.attrs['data-time']).children[0];
+          const circle=g.children.find(n=>n.tag==='circle');
+          near(circle.attrs.cx,wick.attrs.x1);
+          near(circle.attrs.cy,wick.attrs[g.attrs['data-extreme']==='high'?'y1':'y2']);
+        }
+      }
+    }
+  }
+});
+
+test('three adjacent four-hour trades at an edge keep separate badges and the exact time anchors',()=>{
+  const {f,t,open}=tradeChart(960);
+  const start=midnight+4*HOUR;
+  f.payload.status.observed_ms=start+9*HOUR;
+  f.payload.chart_points=[];
+  for(let i=0;i<3;i++){
+    const at=start+i*4*HOUR+1000;
+    f.payload.chart_points.push(point(at,45),point(at+1000,51));
+    open('open'+i,at+1000);
+  }
+  f.render();f.buttons['4h'].dispatch('click');
+  const badges=f.root.children[0].children.filter(g=>g.attrs['data-trade-marker']==='B');
+  assert.equal(badges.length,3);
+  const boxes=badges.map((g,i)=>{
+    const [x,y]=g.attrs.transform.slice(10,-1).split(' ').map(Number);
+    const size=Number(g.children.find(c=>c.tag==='rect').attrs.width);
+    near(x,f.candleNodes()[i].children[0].attrs.x1);
+    assert(y-size/2>=62&&y+size/2<=216);
+    return {x,y,size};
+  });
+  for(const [i,a] of boxes.entries())for(const b of boxes.slice(i+1))
+    assert(Math.abs(a.x-b.x)>=a.size||Math.abs(a.y-b.y)>=a.size);
 });

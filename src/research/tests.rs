@@ -236,3 +236,45 @@ fn failed_candle_update_rolls_back_that_second_and_reopens_cleanly() {
     assert_eq!(c["5m"][0]["shortL"]["high"], 19.5);
     assert_eq!(c["5m"][0]["shortL"]["samples"], 2);
 }
+
+#[test]
+fn growing_five_minute_bar_rolls_up_once_even_with_gaps_and_restarts() {
+    let dir = Fixture::new();
+    let hour = 3_600_000;
+    let at = MIDNIGHT + 5 * hour;
+    let mut a = Archive::open(&dir.0, at).unwrap();
+    let samples = [(0, 20), (1, 72), (300, 22), (302, -4), (3599, 16), (3600, 40)];
+    for (i, (second, spread)) in samples.into_iter().enumerate() {
+        let now = at + second * 1000;
+        a.save(&fixture(now, spread)).unwrap();
+        let c = a.series.json(now);
+        for period in ["1h", "4h", "1d"] {
+            let total: u64 = c[period].as_array().unwrap().iter()
+                .map(|b| b["shortL"]["samples"].as_u64().unwrap()).sum();
+            assert_eq!(total, (i + 1) as u64);
+        }
+        drop(a);
+        a = Archive::open(&dir.0, now).unwrap();
+        assert_eq!(c, a.series.json(now));
+    }
+    // At 13:59 the 05:00 prefix is outside the displayed 96 five-minute slots.
+    let now = MIDNIGHT + 14 * hour - 1;
+    a.save(&fixture(now, 30)).unwrap();
+    let c = a.series.json(now);
+    assert_eq!(c["5m"][0]["time_ms"], at);
+    assert_eq!(c["1h"][0]["shortL"]["samples"], 5);
+    for period in ["1h", "4h", "1d"] {
+        let b = &c[period][0]["shortL"];
+        assert_eq!(b["high"], 71.5);
+        assert_eq!(b["low"], -4.5);
+        assert_eq!(b["incomplete"], true);
+        assert_eq!(c[period][0]["closeE"]["high"], 4.5);
+    }
+    a.save(&fixture(now + 1, 10)).unwrap();
+    let c = a.series.json(now + 1);
+    assert_eq!(c["5m"][0]["time_ms"], at + hour);
+    assert_eq!(c["1h"][0]["shortL"]["high"], 71.5);
+    assert_eq!(c["1d"][0]["shortL"]["samples"], 8);
+    drop(a);
+    assert_eq!(c, Archive::open(&dir.0, now + 1).unwrap().series.json(now + 1));
+}

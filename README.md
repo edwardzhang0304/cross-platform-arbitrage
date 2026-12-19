@@ -4,6 +4,8 @@
 
 源码仓库：[edwardzhang0304/cross-platform-arbitrage](https://github.com/edwardzhang0304/cross-platform-arbitrage)。原仓库名为 `openai-paired-trader`。
 
+rc.45 的价差 K 线统一从 5 分钟行情汇总，按当前方向和开仓或平仓视图标出最高、最低价差，B 和 S 保留短箭头。[从 rc.44 复制 data 升级](docs/rc45价差K线升级步骤.txt)，包内文件为「rc45升级说明.txt」。交易规则和参数不变。
+
 rc.44 沿用原 OPENAI 账号2 的密钥库、账本、参数和飞书设置。价差 K 线支持 5 分钟、1 小时、4 小时、1 天，四个周期都保留开仓或加仓的绿 B 和平仓的红 S。[从 rc.40 至 rc.43 复制 data 升级](docs/rc44行情研究与单账户升级步骤.txt)，包内文件为「rc44升级说明.txt」。
 
 加载 OPENAI 后，独立后台线程每秒尝试读取一次现有公共行情，保存两平台各自的买卖前五档、报价时间、有效状态和标记价格。仅双边有效的样本生成价差 K 线。研究库位于 `%LOCALAPPDATA%\Cross-Platform-Arbitrage\research-data\openai-v1.sqlite`，按北京时间保留含今天的 90 个自然日，淘汰的页面可供新数据复用。磁盘可用空间不足 2 GiB 或写入失败时暂停采集并重试。交易策略不依赖该库。
@@ -40,7 +42,7 @@ rc.26 统一控制中心、账户管理和实盘监控的毛玻璃界面与共�
 
 1. 从本仓库成功的 GitHub Actions 运行中下载 `verified-windows`，使用其中的 `Cross-Platform-Arbitrage-Windows-x64.zip`。目前只交付 Windows 包；发布前验证 Windows live/paper 的同一核心、参数和决策轨迹。
 2. **解压整个文件夹**到本机，例如 `D:\Cross-Platform-Arbitrage`。不要在压缩包内直接运行。
-3. 升级时先按 [rc.44 升级步骤](docs/rc44行情研究与单账户升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
+3. 从 rc.44 升级时先按 [rc.45 升级步骤](docs/rc45价差K线升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
 4. 核对账户管理中的「OPENAI 账户」和原账本。若升级后出现未配置的默认账户，先核对目录，切勿新建账本。全新安装才需要填写公开账户信息和**交易 API 私钥**。
 5. 解锁 → 只读检查 → 确认旧电脑程序已关闭 → 加载账户和账本 → 查看实盘监控 → 本人点击启动实盘策略。
 
