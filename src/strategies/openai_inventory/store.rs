@@ -2,6 +2,7 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     path::Path,
 };
@@ -9,6 +10,82 @@ use std::{
 pub struct Store {
     db: Connection,
     _lock: Option<File>,
+}
+
+#[cfg(test)]
+#[path = "quota_migration_tests.rs"]
+mod quota_migration_tests;
+
+/// Before slot recycling, the last N *completed* opens were exactly the N
+/// timed additions since the last grid fill. A closed grid lot need not be
+/// present in lots. Recover the opening order from immutable operation IDs,
+/// never from surviving levels, reservation attempts, or the wall clock.
+fn legacy_stage_owners(s: &Snapshot) -> Option<BTreeSet<String>> {
+    let used = s.time_adds_used;
+    let base = s.config.max_groups;
+    if s.time_add_lot_ids.is_some() || !Snapshot::uses_time_slots(&s.config)
+        || s.status != Status::Stopped || !s.paused || !s.stop_requested
+        || s.pending.is_some() || s.live_orphan.is_some() || s.deferred_rules_recovery
+        || s.close_requested || s.stop_after_close || s.loss_stop.is_some()
+        || s.emergency_exit.as_ref().is_some_and(|e| e.completed_ms.is_none())
+        || s.liquidation_protection.as_ref().is_some_and(|p| p.completed_ms.is_none())
+        || used > s.config.accumulation.as_ref()?.max_time_adds {
+        return None;
+    }
+    let held = s.lots.iter().try_fold(0_i64, |sum, l| {
+        (l.units > 0 && l.units % s.config.common_step() == 0).then_some(())?;
+        sum.checked_add(l.units)
+    })?;
+    for venue in [Venue::Lighter, Venue::Entropy] {
+        if s.positions[venue.index()].units != s.direction.open_side(venue).sign() * held {
+            return None;
+        }
+    }
+    if used == 0 { return Some(BTreeSet::new()); }
+    let last = s.last_open_completed?;
+    if held == 0 || s.anchor.is_none() { return None; }
+    let held_lots: BTreeMap<_, _> = s.lots.iter().map(|l| (l.id.as_str(), l)).collect();
+    if held_lots.len() != s.lots.len() { return None; }
+    // Very old closes may have no allocation history. No remaining timed
+    // lots, or only the exact last timed fill, need no historical inference.
+    let mut timed = s.lots.iter().filter(|l| l.level >= base);
+    let Some(first) = timed.next() else { return Some(BTreeSet::new()); };
+    if timed.next().is_none() && first.level == base + used - 1
+        && (first.opened_ms, first.entry_spread) == last
+        && s.lots.iter().all(|l| l.id == first.id || l.opened_ms < last.0) {
+        return Some(BTreeSet::from([first.id.clone()]));
+    }
+    if s.closed_groups.checked_add(s.lots.len() as u64)? != s.opened_groups {
+        return None;
+    }
+    let prefix = format!("openai-{}-", s.instance_id);
+    let mut opens = BTreeMap::new();
+    // Partial closes can repeat the same lot across many allocations. Count it
+    // once, including when some quantity is still held.
+    for id in held_lots.keys().copied().chain(s.closed_lot_allocations.values().flatten()
+        .filter(|a| a.units > 0).map(|a| a.lot_id.as_str())) {
+        let suffix = id.strip_prefix(&prefix)?;
+        let seq: u64 = suffix.parse().ok()?;
+        if seq == 0 || seq > s.sequence || seq.to_string() != suffix { return None; }
+        opens.insert(seq, id);
+    }
+    if opens.len() as u64 != s.opened_groups || opens.len() <= used { return None; }
+    let mut recent = opens.values().rev().copied();
+    let mut owners = BTreeSet::new();
+    for slot in (0..used).rev() {
+        let id = recent.next()?;
+        if let Some(lot) = held_lots.get(id) {
+            if lot.level != base + slot
+                || (slot == used - 1 && (lot.opened_ms, lot.entry_spread) != last) {
+                return None;
+            }
+            owners.insert(id.to_owned());
+        }
+    }
+    if held_lots.get(recent.next()?).is_some_and(|lot| lot.level >= base) {
+        return None;
+    }
+    Some(owners)
 }
 
 #[cfg(test)]
@@ -125,6 +202,12 @@ impl Store {
         };
         ensure!(state.direction == Direction::LighterLong || config.direction_policy == DirectionPolicy::Both,
             "reverse inventory requires bidirectional configuration");
+        // Persist together in the ordinary loaded transaction. If the old
+        // history is incomplete, keep its original quota until a proven reset.
+        if let Some(owners) = legacy_stage_owners(&state) {
+            state.time_adds_used = owners.len();
+            state.time_add_lot_ids = Some(owners);
+        }
         if !state.mean_initialized
             && state.last_sample_ms > 0
             && strategy::sampling_progress(&state, state.last_sample_ms).ready

@@ -410,6 +410,7 @@ fn ordinary_start_clears_exhausted_bounded_entry_budget() {
     s.pending = Some(Operation {
         entry_hedge_retry: None,
         profit_slippage_bps: None,
+        entry_slippage_bps: None,
         close_allocations: Vec::new(),
         close_lot_id: None,
         id: "pending".into(),

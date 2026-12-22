@@ -54,8 +54,10 @@ fn probe_direction(s: &mut Snapshot, books: &[Book; 2], accounts: &[AccountEvide
     s.direction = direction;
     let result = (|| {
         strategy::risk_check(s, books, accounts, now, qty, Action::Open)?;
-        for venue in [Venue::Lighter, Venue::Entropy] {
-            execution::protected_entry_limit(s, books, venue, direction.open_side(venue), qty, now)
+        // Dynamic entry risk checks already walk both sides at the selected
+        // tier. A second fixed-guard probe would incorrectly pause 5 bp entries.
+        if !execution::dynamic_entry(&s.config) {
+            execution::entry_quote(s, books, direction, qty, now, false)
                 .map_err(|e| classify(e, Obstacle::Depth))?;
         }
         Ok(())

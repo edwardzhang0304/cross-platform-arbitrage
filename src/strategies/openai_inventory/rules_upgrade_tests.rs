@@ -114,7 +114,12 @@ fn rule_upgrade_preserves_money_inventory_and_used_quota_for_both_markets_and_mo
             assert_eq!(s.lots.iter().map(|l|l.level).collect::<Vec<_>>(),vec![0,0,0,1,24]);
             assert_eq!(s.time_adds_used,4);
             let mut actual=serde_json::to_value(&s).unwrap();
-        for (i,l) in actual["lots"].as_array_mut().unwrap().iter_mut().enumerate() {l["level"]=before["lots"][i]["level"].clone();}
+            // Legacy round-wide usage stays reserved. No pre-upgrade ID can
+            // refund a slot in the new grid stage without proof of ownership.
+            assert!(before.get("time_add_lot_ids").is_none());
+            assert_eq!(actual.as_object_mut().unwrap().remove("time_add_lot_ids"),
+                (market == MarketPair::Openai).then(|| serde_json::json!([])));
+            for (i,l) in actual["lots"].as_array_mut().unwrap().iter_mut().enumerate() {l["level"]=before["lots"][i]["level"].clone();}
             for key in ["config","entry_attempts_remaining","resume_after_recovery","reason","entry_high_water","armed"] {actual[key]=before[key].clone();}
             if before.get("entry_high_water").is_none() {actual.as_object_mut().unwrap().remove("entry_high_water");}
             assert_eq!(actual,before,"balances, fills, prices, fees, funding, group IDs and history must stay intact");

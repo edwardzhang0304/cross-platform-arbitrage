@@ -350,6 +350,10 @@ pub struct Operation {
     /// reservations, forced reductions, entries and fixed-slippage markets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profit_slippage_bps: Option<u32>,
+    /// Selected from both books for the full group, frozen on first dispatch.
+    /// Legacy requests without this field keep their original entry protection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_slippage_bps: Option<u32>,
     /// Selected logical lot. None retains round/FIFO exits and emergency closes.
     #[serde(default)]
     pub close_lot_id: Option<String>,
@@ -434,9 +438,14 @@ pub struct Snapshot {
     /// Live-only incident: one owned leg vanished at the venue; never infer its PnL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_orphan: Option<super::live_orphan::Incident>,
-    /// Completed time additions within the configured round or grid-stage scope.
+    /// Current stage occupancy for OPENAI. Legacy scopes count completed additions.
     #[serde(default)]
     pub time_adds_used: usize,
+    /// A level can be reused across stages. Only these paired lot IDs can
+    /// refund a slot. Any unproven legacy usage stays charged until a reset.
+    /// Missing means legacy accounting, not an empty stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_add_lot_ids: Option<BTreeSet<String>>,
     #[serde(default)]
     pub last_open_completed: Option<(u64, Decimal)>,
     /// Highest completed entry spread in this nonempty inventory round.
@@ -537,6 +546,28 @@ pub struct Snapshot {
     pub execution_cost_tracked_fills: u64,
 }
 impl Snapshot {
+    pub(super) fn uses_time_slots(config: &InventoryConfig) -> bool {
+        config.market == super::MarketPair::Openai && config.accumulation.as_ref()
+            .is_some_and(|r| r.quota_scope == super::TimeAddQuotaScope::GridStage)
+    }
+
+    pub(super) fn reset_time_quota(&mut self) {
+        self.time_adds_used = 0;
+        self.time_add_lot_ids = Self::uses_time_slots(&self.config).then(BTreeSet::new);
+    }
+
+    pub(super) fn next_time_level(&self) -> usize {
+        let base = self.config.max_groups;
+        let legacy = base + self.time_adds_used;
+        if !Self::uses_time_slots(&self.config) { return legacy; }
+        let Some(ids) = &self.time_add_lot_ids else { return legacy; };
+        let Some(reserved) = self.time_adds_used.checked_sub(ids.len()) else { return legacy; };
+        // Keep any unverifiable legacy prefix reserved. Reuse holes only in
+        // this stage's known suffix, ignoring older stages' levels.
+        (base + reserved..=legacy).find(|level| !self.lots.iter()
+            .any(|lot| lot.level == *level && ids.contains(&lot.id))).unwrap_or(legacy)
+    }
+
     pub fn held_entry_floor(&self) -> Option<Decimal> {
         if self.lots.is_empty() || self.config.grid_spacing != GridSpacing::CappedDoubling { return None; }
         self.entry_high_water.into_iter()
@@ -564,6 +595,7 @@ impl Snapshot {
         Ok(Self {
             live_orphan: None,
             time_adds_used: 0,
+            time_add_lot_ids: Self::uses_time_slots(&config).then(BTreeSet::new),
             last_open_completed: None,
             entry_high_water: None,
             liquidation_protection: None,
@@ -811,7 +843,7 @@ impl Snapshot {
                 .sum::<Decimal>() / self.config.quantity(paired);
             self.lots.push(Lot {
                 entry_net_spread: known.then_some(opening_net),
-                id: op.id,
+                id: op.id.clone(),
                 level: op.level,
                 units: paired,
                 opened_ms: now,
@@ -821,10 +853,13 @@ impl Snapshot {
             if let Some(rules) = &self.config.accumulation {
                 if op.level >= self.config.max_groups {
                     self.time_adds_used += 1;
+                    if Self::uses_time_slots(&self.config) {
+                        self.time_add_lot_ids.get_or_insert_with(BTreeSet::new).insert(op.id);
+                    }
                 } else if rules.quota_scope == super::config::TimeAddQuotaScope::GridStage {
                     // Reset only after a positive, reconciled paired grid fill.
                     // Reservation, rejection and a fully unwound attempt grant no quota.
-                    self.time_adds_used = 0;
+                    self.reset_time_quota();
                 }
                 self.last_open_completed=Some((now,spread));
             }
@@ -859,6 +894,10 @@ impl Snapshot {
                 left -= take;
                 actual.push(CloseAllocation { lot_id: lot.id.clone(), units: take });
                 if lot.units == 0 && take > 0 {
+                    if lot.level >= self.config.max_groups && Self::uses_time_slots(&self.config)
+                        && self.time_add_lot_ids.as_mut().is_some_and(|ids| ids.remove(&lot.id)) {
+                        self.time_adds_used = self.time_adds_used.saturating_sub(1);
+                    }
                     if let Some(armed)=self.armed.get_mut(lot.level) { *armed=false; }
                     self.closed_groups += 1;
                 }
@@ -873,7 +912,7 @@ impl Snapshot {
         }
         if self.lots.is_empty() {
             self.previous_group_exit.clear();
-            self.time_adds_used=0;
+            self.reset_time_quota();
             self.last_open_completed=None;
             self.entry_high_water=None;
             self.anchor = None;

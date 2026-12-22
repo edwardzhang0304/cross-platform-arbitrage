@@ -66,6 +66,7 @@ function Pending-View($p) {
     align_close_filled=$p.align_close_filled; unwind_hedge_filled=$p.unwind_hedge_filled
     close_lot_ref=(Ref $p.close_lot_id); close_allocations=@($p.close_allocations | Where-Object { $null -ne $_ } | ForEach-Object { [ordered]@{lot_ref=(Ref $_.lot_id); units=$_.units} })
     failed=$p.failed; repair_attempt=$p.repair_attempt; repair_retry_after_ms=$p.repair_retry_after_ms
+    entry_slippage_bps=$p.entry_slippage_bps; profit_slippage_bps=$p.profit_slippage_bps
     recovery_slippage_bps=$p.recovery_slippage_bps; recovery_wait_reason=(SafeText $p.recovery_wait_reason)
     minimum_recovery=$(if ($null -ne $m) { [ordered]@{
       original_units=$m.original_units; added_units=$m.added_units; exited_units=$m.exited_units
@@ -177,7 +178,7 @@ function Capture-Market($Profile) {
       profile_id=$ProfileId; profile_label=(SafeText $Profile.label); market=$Market; captured_ms=$at; available=$true; loaded=($null -ne $s); flags=$flags.ToArray()
       startup_failure=$(if ($null -ne $d.startup_failure) { [ordered]@{at_ms=$d.startup_failure.at_ms; operation=(SafeText $d.startup_failure.operation); issue=[ordered]@{stage=(SafeText $d.startup_failure.issue.stage); code=(SafeText $d.startup_failure.issue.code); message=(SafeText $d.startup_failure.issue.message)}} })
       snapshot=(Snapshot-View $s)
-      recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,minimum_order_failure,unknown_order_action,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}})
+      recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}})
       accounts=@($v.accounts | Select-Object venue,position_units,open_orders,authenticated,observed_ms,equity,free_margin,isolated,leverage,@{Name='entry_margin';Expression={$_.entry_margin | Select-Object reported_available,collateral,allocated_margin,unrealized_pnl,position_value,initial_margin_fraction,mark_price,isolated_only}})
       books=@($v.books | Where-Object { $null -ne $_ } | ForEach-Object { Book-View $_ })
       risk_valuation=($v.risk_valuation | Select-Object estimated_total_pnl,depth_complete,unseen_exit_units)

@@ -30,6 +30,9 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "unknown_order_action":"lookup_only",
         "close_alignment":"remaining_original_close_budget",
         "minimum_order_failure":"verified_single_topup_then_reduce",
+        "entry_guard_bps":if dynamic_entry(config) { (1..=ENTRY_MAX_BPS).map(Decimal::from).collect::<Vec<_>>() }
+            else { vec![config.entry_slippage()] },
+        "profit_guard_bps":strategy::profit_guard_steps(config),
         "entry_hedge_retry":{"retry_interval_ms":3000,"initial_slippage_bps":config.entry_slippage(),
             "slippage_bps":(1..=4).map(|attempt|entry_hedge_retry::slippage(config,attempt)).collect::<Vec<_>>(),
             "after_exhaustion":"reduce_unpaired_exposure","unknown_order_action":"lookup_only"}})
@@ -296,6 +299,54 @@ pub(super) fn protected_entry_limit(s:&Snapshot,books:&[Book;2],venue:Venue,side
     protected_limit_with_slippage(s,books,venue,side,qty,now,s.config.entry_slippage())
 }
 
+pub(super) const ENTRY_MAX_BPS: u32 = 5;
+
+pub(super) fn dynamic_entry(config: &InventoryConfig) -> bool {
+    config.market == MarketPair::Openai && config.entry_slippage_bps == Some(Decimal::from(4))
+        && config.accumulation.is_some() && config.entry_confirmation_ms.is_some()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EntryQuote {
+    pub tier: Option<u32>,
+    pub spread: Decimal,
+}
+
+/// One immutable book pair and one walk of each side for the exact same size.
+/// Find the smallest common guard locally. No probes are sent to either venue.
+pub(super) fn entry_quote(
+    s: &Snapshot, books: &[Book; 2], direction: Direction, qty: i64, now: u64, allow_dynamic: bool,
+) -> Result<EntryQuote> {
+    if !allow_dynamic || !dynamic_entry(&s.config) {
+        let [l, e] = [Venue::Lighter, Venue::Entropy].map(|v|
+            protected_entry_limit(s, books, v, direction.open_side(v), qty, now));
+        return Ok(EntryQuote { tier: None, spread: (e? - l?) * Decimal::from(direction.sign()) });
+    }
+    for book in books { book.validate(now, s.config.book_max_age_ms)?; }
+    let buy = &books[direction.long()];
+    let sell = &books[direction.short()];
+    let (_, worst_buy) = buy.vwap(Side::Buy, qty)?;
+    let (_, worst_sell) = sell.vwap(Side::Sell, qty)?;
+    for tier in 1..=ENTRY_MAX_BPS {
+        let [l, e] = [Venue::Lighter, Venue::Entropy].map(|v|
+            protected_price_bound(s, &books[v.index()], v, direction.open_side(v), Decimal::from(tier)));
+        let limits = [l?, e?];
+        let ceiling = limits[direction.long()];
+        let floor = limits[direction.short()];
+        if worst_buy <= ceiling && worst_sell >= floor {
+            return Ok(EntryQuote { tier: Some(tier), spread: floor - ceiling });
+        }
+    }
+    anyhow::bail!("depth exceeds protected execution price")
+}
+
+fn reserved_entry_slippage(s: &Snapshot, p: &Operation) -> Decimal {
+    if p.action == Action::Open && dynamic_entry(&s.config) {
+        if let Some(tier @ 1..=ENTRY_MAX_BPS) = p.entry_slippage_bps { return Decimal::from(tier); }
+    }
+    s.config.entry_slippage()
+}
+
 pub(super) fn protected_limit_with_slippage(s:&Snapshot,books:&[Book;2],venue:Venue,side:Side,qty:i64,now:u64,slippage:Decimal)->Result<Decimal> {
     let b = &books[venue.index()];
     b.validate(now, s.config.book_max_age_ms)?;
@@ -388,11 +439,11 @@ fn request(
 ) -> Result<OrderRequest> {
     let slippage=if recovery_request(reduce,suffix) {
         Decimal::from(recovery_slippage(s.pending.as_ref().context("missing operation")?))
-    }else if suffix == "hedge" && s.pending.as_ref().is_some_and(|p|p.action==Action::Open) {
-        s.pending.as_ref().and_then(|p|p.entry_hedge_retry.as_ref())
-            .filter(|r|r.attempt>0).map_or(s.config.entry_slippage(),|r|entry_hedge_retry::slippage(&s.config,r.attempt))
     }else if !reduce {
-        s.config.entry_slippage()
+        let op = s.pending.as_ref().context("missing entry operation")?;
+        op.entry_hedge_retry.as_ref()
+            .filter(|r| suffix == "hedge" && r.attempt > 0)
+            .map_or_else(|| reserved_entry_slippage(s, op), |r| entry_hedge_retry::slippage(&s.config,r.attempt))
     }else{
         strategy::close_slippage(s, s.pending.as_ref().context("missing close operation")?)
     };
@@ -648,7 +699,7 @@ pub(super) async fn advance_with_hedge_evidence(
     // No attempt marker means no request could have been sent. A transient
     // stale quote must discard this intention, not strand a flat live worker.
     // Never apply this to a submitted/unknown order or to a protective close.
-    let entry_ready = || -> Result<()> {
+    let entry_ready = || -> Result<(Option<u32>, Decimal)> {
         for b in books {
             b.validate(now, s.config.book_max_age_ms)?;
         }
@@ -666,16 +717,21 @@ pub(super) async fn advance_with_hedge_evidence(
         );
         let mean = strategy::entry_reference_mean_for(s, now, s.direction)
             .ok_or_else(|| anyhow::anyhow!("missing reference mean"))?;
-        let threshold = s.required_entry_spread(mean,op.level);
+        let mut threshold = s.required_entry_spread(mean,op.level);
+        if op.entry_slippage_bps.is_some() {
+            ensure!(strategy::funding_is_current(s, now), "funding reconciliation required before entry");
+            // Never give up the confirmed spread while refreshing a reservation.
+            threshold = threshold.max(op.min_entry_spread.context("missing reserved entry floor")?);
+        }
         let entry = s.direction.entry(books, op.requested_units)?;
         ensure!(entry >= threshold, "entry spread moved below threshold");
-        let [l,e] = [Venue::Lighter,Venue::Entropy].map(|v|
-            protected_entry_limit(s,books,v,s.direction.open_side(v),op.requested_units,now));
-        ensure!((e? - l?) * Decimal::from(s.direction.sign()) >= threshold,
+        let quote = entry_quote(s, books, s.direction, op.requested_units, now, op.entry_slippage_bps.is_some())?;
+        ensure!(quote.spread >= threshold,
             "paired protected limits no longer meet entry threshold");
-        Ok(())
+        Ok((quote.tier, threshold))
     };
-    if unsent_entry && s.loss_stop.is_none() && entry_ready().is_err() {
+    let refreshed = (unsent_entry && s.loss_stop.is_none()).then(entry_ready);
+    if matches!(refreshed, Some(Err(_))) {
         s.pending = None;
         s.previous_signal = None;
         s.previous_reverse_signal = None;
@@ -722,8 +778,15 @@ pub(super) async fn advance_with_hedge_evidence(
             *s = next;
             return Ok(());
         }
-        if let Err(error) = strategy::risk_check(s,books,a,now,op.requested_units,Action::Open) {
+        let (tier, floor) = refreshed.context("entry preflight missing")??;
+        if let Err(error) = strategy::risk_check_at(s, books, a, now, op.requested_units, Action::Open, tier) {
             return defer_reserved_entry(s,store,now,error.to_string());
+        }
+        if tier.is_some() {
+            // The first attempt marker persists both values before dispatch.
+            let op = s.pending.as_mut().unwrap();
+            op.entry_slippage_bps = tier;
+            op.min_entry_spread = Some(floor);
         }
     }
     if s.pending

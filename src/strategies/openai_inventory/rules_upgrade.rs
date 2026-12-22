@@ -74,6 +74,10 @@ pub fn migrate_snapshot(state: &mut Snapshot, desired: &InventoryConfig) -> Resu
             .chain(state.last_open_completed.map(|(_, spread)| spread))
             .chain(state.lots.iter().map(|l| l.entry_spread)).max();
     } else { state.entry_high_water = None; }
+    if !Snapshot::uses_time_slots(&state.config) && Snapshot::uses_time_slots(desired) {
+        // Earlier round-wide counters cannot be attributed to a single grid stage.
+        state.time_add_lot_ids = Some(Default::default());
+    }
     state.config = desired.clone();
     state.deferred_rules_recovery = false;
     // Installing an update does not itself award extra same-price entries.
@@ -82,8 +86,10 @@ pub fn migrate_snapshot(state: &mut Snapshot, desired: &InventoryConfig) -> Resu
     strategy::clear_entry_confirmation(state);
     state.entry_attempts_remaining = Some(0);
     state.resume_after_recovery = false;
-    state.reason = format!("已升级：开仓滑点 {}%、网格间距5/10/20U后固定20U、同价至少4小时、每档最多{}次；逐组24小时止盈衰减。原持仓和计时保留，等待账户核对后启动",
-        desired.entry_slippage()/Decimal::from(100),desired.accumulation.as_ref().unwrap().max_time_adds);
+    let guard = if execution::dynamic_entry(desired) { "0.01% 至 0.05%".to_owned() }
+        else { format!("{}%", desired.entry_slippage()/Decimal::from(100)) };
+    state.reason = format!("已升级，开仓滑点 {guard}，网格间距5/10/20U后固定20U，同价至少4小时，每档上限{}组。逐组24小时止盈衰减。原持仓和计时保留，等待账户核对后启动",
+        desired.accumulation.as_ref().unwrap().max_time_adds);
     Ok(true)
 }
 

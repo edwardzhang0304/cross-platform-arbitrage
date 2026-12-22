@@ -45,5 +45,9 @@ mod live_limits_tests;
 mod accounting_tests;
 #[cfg(test)]
 mod profit_decay_tests;
+#[cfg(test)]
+mod time_quota_tests;
+#[cfg(test)]
+mod entry_guard_tests;
 
 pub mod feed;

@@ -220,6 +220,17 @@ pub fn risk_check(
     qty: i64,
     action: Action,
 ) -> Result<()> {
+    let guard = if action == Action::Open && execution::dynamic_entry(&s.config) {
+        execution::entry_quote(s, books, s.direction, qty, now, true)
+            .map_err(|e| entry_availability::classify(e, entry_availability::Obstacle::Depth))?.tier
+    } else { None };
+    risk_check_at(s, books, accounts, now, qty, action, guard)
+}
+
+pub(super) fn risk_check_at(
+    s: &Snapshot, books: &[Book; 2], accounts: &[AccountEvidence; 2],
+    now: u64, qty: i64, action: Action, tier: Option<u32>,
+) -> Result<()> {
     ensure!(qty > 0 && qty % s.config.common_step() == 0, "invalid common quantity");
     if action == Action::Open {
         ensure!(s.entry_margin_block.is_none(), "{}", entry_margin::BLOCK_MESSAGE);
@@ -272,7 +283,8 @@ pub fn risk_check(
                 s.config.quantity(qty) * px >= Decimal::from(10),
                 "below venue minimum notional"
             );
-            let limit = execution::protected_price_bound(s,&books[i],a.venue,side,s.config.entry_slippage())?;
+            let bps = tier.map_or_else(|| s.config.entry_slippage(), Decimal::from);
+            let limit = execution::protected_price_bound(s,&books[i],a.venue,side,bps)?;
             entry_margin::check_account(a,&s.config,qty,limit,side).map_err(|e| entry_availability::classify(e, entry_availability::Obstacle::Funding))?;
             let risk_price = limit.max(px);
             let ntl = s.config.quantity(qty) * risk_price;
@@ -319,21 +331,25 @@ fn timed_entry_candidates(s: &mut Snapshot, books: &[Book; 2], accounts: &[Accou
         s.next_grid_level()
     } else if *armed { Some(0) } else { None };
     if s.lots.len() >= s.config.max_groups { return Ok([None; 2]); }
+    // A flat account may enter in either direction. A thin, ineligible side
+    // must not reset the opposite direction's otherwise valid confirmation.
+    if s.anchor.is_none() && entry < threshold && execution::dynamic_entry(&s.config) {
+        return Ok([None; 2]);
+    }
     let qty = s.config.common_units(s.config.group_notional, (books[0].mid().unwrap() + books[1].mid().unwrap()) / Decimal::TWO)?;
-    let e = execution::protected_entry_limit(s, books, Venue::Entropy, direction.open_side(Venue::Entropy), qty, now)?;
-    let l = execution::protected_entry_limit(s, books, Venue::Lighter, direction.open_side(Venue::Lighter), qty, now)?;
-    let entry = entry.min(direction.entry(books, qty)?).min((e - l) * Decimal::from(direction.sign()));
+    let quote = execution::entry_quote(s, books, direction, qty, now, true)?;
+    let entry = entry.min(direction.entry(books, qty)?).min(quote.spread);
     let grid = grid_level.filter(|level| entry >= s.required_entry_spread(mean, *level));
     let time = s.config.accumulation.as_ref().and_then(|r| {
         let (at, spread) = s.last_open_completed?;
         (s.anchor.is_some() && s.time_adds_used < r.max_time_adds && now >= at
             && now - at >= r.interval_ms && entry >= spread.max(s.held_entry_floor().unwrap_or(spread)))
-            .then_some(s.config.max_groups + s.time_adds_used)
+            .then(|| s.next_time_level())
     });
     if grid.is_none() && time.is_none() { return Ok([None; 2]); }
     let original = s.direction;
     s.direction = direction;
-    let risk = risk_check(s, books, accounts, now, qty, Action::Open);
+    let risk = risk_check_at(s, books, accounts, now, qty, Action::Open, quote.tier);
     s.direction = original;
     risk?;
     Ok([grid.map(|level| (level, qty)), time.map(|level| (level, qty))])
@@ -347,6 +363,10 @@ fn confirmed_entry(candidate: Option<(usize, i64)>, clock: &mut Option<(u64, usi
         if now - at >= wait_ms { return Some((level, qty)); }
     } else { *clock = Some((now, level)); }
     None
+}
+
+pub(super) fn funding_is_current(s: &Snapshot, now: u64) -> bool {
+    s.funding_synced_ms > 0 && s.funding_synced_ms <= now && now - s.funding_synced_ms <= 90_000
 }
 
 /// Return a durable proposal, never a venue call. Sample by time, not message count.
@@ -451,8 +471,7 @@ fn evaluate_inner(
     let mid = books[1].mid().unwrap() - books[0].mid().unwrap();
     let entry = books[1].bids[0].price - books[0].asks[0].price;
     // Both backends supply funding evidence; simulation cannot bypass this gate.
-    let funding_ready = s.funding_synced_ms > 0 && s.funding_synced_ms <= now
-        && now - s.funding_synced_ms <= 90_000;
+    let funding_ready = funding_is_current(s, now);
     let previous = [s.previous_signal, s.previous_reverse_signal];
     let exit_means = [mean, warm.then(|| reference_mean_for(s, now, Direction::LighterShort)).flatten()];
     let entry_progress = entry_sampling_progress(s, now);
@@ -640,16 +659,12 @@ fn evaluate_inner(
         return Ok(None);
     };
     let mean = means[s.direction.long()].unwrap_or(mid * Decimal::from(s.direction.sign()));
-    risk_check(s, books, accounts, now, qty, action)?;
+    let mut entry_slippage_bps = None;
     if action == Action::Open {
-        let protected = execution::protected_entry_limit(s, books, Venue::Entropy, s.direction.open_side(Venue::Entropy), qty, now)
-            .and_then(|e| {
-                execution::protected_entry_limit(s, books, Venue::Lighter, s.direction.open_side(Venue::Lighter), qty, now)
-                    .map(|l| (e - l) * Decimal::from(s.direction.sign()))
-            });
+        let protected = execution::entry_quote(s, books, s.direction, qty, now, true);
         let required = s.required_entry_spread(mean,level);
         match protected {
-            Ok(spread) if spread >= required => {}
+            Ok(quote) if quote.spread >= required => { entry_slippage_bps = quote.tier; }
             Ok(_) => {
                 s.reason="waiting: protected entry limits do not cover spread threshold; test budget retained".into();
                 return Ok(None);
@@ -660,6 +675,7 @@ fn evaluate_inner(
             }
         }
     }
+    risk_check_at(s, books, accounts, now, qty, action, entry_slippage_bps)?;
     if action == Action::Open && s.lots.is_empty() {
         s.round_start_pnl = s.total_pnl(books)?;
     }
@@ -676,6 +692,7 @@ fn evaluate_inner(
         entry_hedge_retry: (action == Action::Open).then(Default::default),
         close_allocations,
         profit_slippage_bps,
+        entry_slippage_bps,
         close_lot_id,
         align_close: None,
         align_close_terminal: false,
@@ -798,10 +815,19 @@ fn profit_slice_units(s: &Snapshot, books: &[Book; 2], held: i64, now: u64, bps:
 
 const PROFIT_MAX_BPS: u32 = 5;
 
+fn supports_dynamic_profit(config: &InventoryConfig) -> bool {
+    config.market == MarketPair::Openai && config.execution_slippage_bps == Decimal::ONE
+        && config.exit_policy == ExitPolicy::PerGroup && config.shared_exit_conditions
+        && config.accumulation.is_some()
+}
+
+pub(super) fn profit_guard_steps(config: &InventoryConfig) -> Vec<Decimal> {
+    if supports_dynamic_profit(config) { (1..=PROFIT_MAX_BPS).map(Decimal::from).collect() }
+    else { vec![config.execution_slippage_bps] }
+}
+
 fn dynamic_profit(s: &Snapshot) -> bool {
-    s.config.market == MarketPair::Openai && s.config.execution_slippage_bps == Decimal::ONE
-        && s.config.exit_policy == ExitPolicy::PerGroup && s.config.shared_exit_conditions
-        && s.config.accumulation.is_some() && !s.close_requested && s.loss_stop.is_none()
+    supports_dynamic_profit(&s.config) && !s.close_requested && s.loss_stop.is_none()
         && !emergency_exit::active(s) && s.liquidation_protection.is_none()
 }
 
@@ -898,8 +924,7 @@ pub fn refresh_unsent_close_batch(s: &mut Snapshot, books: &[Book; 2], now: u64)
 
 pub fn normal_exit_eligible(s: &Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
     if s.config.exit_policy == ExitPolicy::PerGroup && s.config.accumulation.is_some() {
-        ensure!(s.funding_synced_ms > 0 && s.funding_synced_ms <= now
-            && now - s.funding_synced_ms <= 90_000, "funding reconciliation required before profit exit");
+        ensure!(funding_is_current(s, now), "funding reconciliation required before profit exit");
     }
     if let Some(op) = &s.pending {
         let bps = close_slippage(s, op);

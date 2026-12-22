@@ -18,7 +18,9 @@
     "src/strategies/openai_inventory/rules_upgrade.rs",
     "src/strategies/openai_inventory/alerts.rs",
     "src/strategies/openai_inventory/market_alerts.rs",
+    "src/strategies/openai_inventory/liquidation.rs",
     "src/strategies/openai_inventory/emergency_exit.rs",
+    "src/strategies/openai_inventory/entry_availability.rs",
     "src/strategies/openai_inventory/entry_margin.rs"
   ],
   "mode_agnostic": [
@@ -32,6 +34,7 @@
     "src/strategies/openai_inventory/entry_mean.rs",
     "src/strategies/openai_inventory/rules_upgrade.rs",
     "src/strategies/openai_inventory/emergency_exit.rs",
+    "src/strategies/openai_inventory/entry_availability.rs",
     "src/strategies/openai_inventory/entry_margin.rs"
   ]
 }
