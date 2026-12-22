@@ -494,24 +494,36 @@ fn evaluate_inner(
     let mut action = None;
     let mut close_lot_id = None;
     let mut close_allocations = Vec::new();
+    let mut profit_slippage_bps = None;
     if held > 0 {
         if s.config.exit_policy == ExitPolicy::PerGroup && !s.close_requested {
-            let funding = accounting::ProfitFunding::new(s);
             let previous = std::mem::take(&mut s.previous_group_exit);
-            let mut confirmed = Vec::new();
-            for lot in &s.lots {
-                let qty = profit_slice_units(s, books, lot.units, now)?;
-                if qty == 0 { continue; }
-                let eligible = funding_ready && if s.config.shared_exit_conditions {
-                    shared_profit_exit_with_funding(s,Some(lot),books,qty,mean,now,&funding).unwrap_or(false)
-                } else {group_exit_eligible(s, lot, books, qty, now).unwrap_or(false)};
-                if eligible { s.previous_group_exit.insert(lot.id.clone(), now); }
-                if eligible && previous.get(&lot.id)
-                    .is_some_and(|t| now > *t && now - *t <= s.config.confirmation_window_ms()) {
-                    confirmed.push(CloseAllocation { lot_id: lot.id.clone(), units: qty });
-                }
+            if funding_ready {
+                // All price trials share one observation. A wider guard cannot
+                // count as the second confirmation of a tighter one.
+                let mut current = std::collections::BTreeMap::new();
+                (close_allocations, profit_slippage_bps) = plan_profit_exit(
+                    s, books, now, dynamic_profit(s), |bps, funding| {
+                        let mut confirmed = Vec::new();
+                        for lot in &s.lots {
+                            let qty = profit_slice_units(s, books, lot.units, now, bps)?;
+                            if qty == 0 { continue; }
+                            let eligible = if s.config.shared_exit_conditions {
+                                shared_profit_exit_with_funding(s, Some(lot), books, qty, mean, now, funding, bps)
+                            } else {
+                                group_exit_with_funding(s, lot, books, qty, now, funding, bps)
+                            };
+                            if !eligible.unwrap_or(false) { continue; }
+                            current.insert(lot.id.clone(), now);
+                            if previous.get(&lot.id).is_some_and(|t| now > *t && now - *t <= s.config.confirmation_window_ms()) {
+                                confirmed.push(CloseAllocation { lot_id: lot.id.clone(), units: qty });
+                            }
+                        }
+                        Ok(confirmed)
+                    },
+                )?;
+                s.previous_group_exit = current;
             }
-            close_allocations = select_close_batch(s, books, &confirmed, now)?;
             if let Some(first) = close_allocations.first() {
                 let level = s.lots.iter().find(|l| l.id == first.lot_id).unwrap().level;
                 let qty = close_allocations.iter().map(|a| a.units).sum();
@@ -551,8 +563,8 @@ fn evaluate_inner(
                 }
                 qty
             } else {
-                let qty = profit_slice_units(s, books, held, now)?;
-                if legal_profit_size(s, books, qty, now)? { qty } else { 0 }
+                let qty = profit_slice_units(s, books, held, now, s.config.execution_slippage_bps)?;
+                if legal_profit_size(s, books, qty, now, s.config.execution_slippage_bps)? { qty } else { 0 }
             };
             if qty > 0 {
                 action = Some((Action::Close, 0, qty));
@@ -663,6 +675,7 @@ fn evaluate_inner(
     Ok(Some(Operation {
         entry_hedge_retry: (action == Action::Open).then(Default::default),
         close_allocations,
+        profit_slippage_bps,
         close_lot_id,
         align_close: None,
         align_close_terminal: false,
@@ -721,17 +734,17 @@ pub fn group_profit_target(config: &InventoryConfig, lot: &Lot, now: u64) -> Dec
 
 /// Actual opening cash flows, protected exit prices, and attributed settlement costs.
 pub fn group_exit_eligible(s: &Snapshot, lot: &Lot, books: &[Book; 2], qty: i64, now: u64) -> Result<bool> {
-    group_exit_with_funding(s, lot, books, qty, now, &accounting::ProfitFunding::new(s))
+    group_exit_with_funding(s, lot, books, qty, now, &accounting::ProfitFunding::new(s), s.config.execution_slippage_bps)
 }
 
 fn group_exit_with_funding(s: &Snapshot, lot: &Lot, books: &[Book; 2], qty: i64, now: u64,
-    funding: &accounting::ProfitFunding) -> Result<bool> {
+    funding: &accounting::ProfitFunding, bps: Decimal) -> Result<bool> {
     ensure!(qty > 0 && qty <= lot.units, "invalid group exit size");
     if s.config.shared_exit_conditions {
         let mean = if s.config.accumulation.is_some() { Decimal::ZERO } else {
             reference_mean_for(s,now,s.direction).ok_or_else(|| anyhow::anyhow!("missing close reference mean"))?
         };
-        return shared_profit_exit_with_funding(s,Some(lot),books,qty,mean,now,funding);
+        return shared_profit_exit_with_funding(s,Some(lot),books,qty,mean,now,funding,bps);
     }
     let entry_net = lot.entry_net_spread.ok_or_else(|| anyhow::anyhow!("group opening costs unavailable"))?;
     let long = s.direction.long(); let short = s.direction.short();
@@ -747,13 +760,13 @@ fn group_exit_with_funding(s: &Snapshot, lot: &Lot, books: &[Book; 2], qty: i64,
 /// Check both submitted price bounds even for a small lot whose entire
 /// remainder fits the book. Only a venue's actual full position can qualify
 /// for a full-close exception. No depth is assumed for a future remainder.
-fn legal_profit_size(s: &Snapshot, books: &[Book; 2], units: i64, now: u64) -> Result<bool> {
+fn legal_profit_size(s: &Snapshot, books: &[Book; 2], units: i64, now: u64, bps: Decimal) -> Result<bool> {
     if units <= 0 || units % s.config.common_step() != 0 { return Ok(false); }
     for venue in [Venue::Lighter, Venue::Entropy] {
         let book = &books[venue.index()];
         book.validate(now, s.config.book_max_age_ms)?;
         let side = s.direction.side(venue, Action::Close);
-        let limit = execution::protected_price_bound(s, book, venue, side, s.config.execution_slippage_bps)?;
+        let limit = execution::protected_price_bound(s, book, venue, side, bps)?;
         if !execution::legal_reduction(s, venue, side, units, limit)? { return Ok(false); }
     }
     Ok(true)
@@ -762,14 +775,14 @@ fn legal_profit_size(s: &Snapshot, books: &[Book; 2], units: i64, now: u64) -> R
 /// Prefer finishing this lot when the configured slice would strand dust.
 /// If the book cannot fill it all, take less so the remainder is tradable.
 /// The slice itself may still need to join other confirmed profitable lots.
-fn profit_slice_units(s: &Snapshot, books: &[Book; 2], held: i64, now: u64) -> Result<i64> {
+fn profit_slice_units(s: &Snapshot, books: &[Book; 2], held: i64, now: u64, bps: Decimal) -> Result<i64> {
     let mut wanted = s.config.common_units(s.config.close_slice_notional, books[0].mid().unwrap())?.min(held);
-    if wanted < held && !legal_profit_size(s, books, held - wanted, now)? {
+    if wanted < held && !legal_profit_size(s, books, held - wanted, now, bps)? {
         wanted = held;
     }
     if wanted == 0 { return Ok(0); }
-    let units = execution::protected_close_units(s, books, wanted, now)?;
-    if units == 0 || units == held || legal_profit_size(s, books, held - units, now)? {
+    let units = execution::protected_close_units_at(s, books, wanted, now, bps)?;
+    if units == 0 || units == held || legal_profit_size(s, books, held - units, now, bps)? {
         return Ok(units);
     }
     // Search common quantity steps, keeping the largest slice with a legal tail.
@@ -777,37 +790,85 @@ fn profit_slice_units(s: &Snapshot, books: &[Book; 2], held: i64, now: u64) -> R
     let (mut lo, mut hi) = (0, units / step);
     while lo < hi {
         let mid = lo + (hi - lo + 1) / 2;
-        if legal_profit_size(s, books, held - mid * step, now)? { lo = mid; }
+        if legal_profit_size(s, books, held - mid * step, now, bps)? { lo = mid; }
         else { hi = mid - 1; }
     }
     Ok(lo * step)
+}
+
+const PROFIT_MAX_BPS: u32 = 5;
+
+fn dynamic_profit(s: &Snapshot) -> bool {
+    s.config.market == MarketPair::Openai && s.config.execution_slippage_bps == Decimal::ONE
+        && s.config.exit_policy == ExitPolicy::PerGroup && s.config.shared_exit_conditions
+        && s.config.accumulation.is_some() && !s.close_requested && s.loss_stop.is_none()
+        && !emergency_exit::active(s) && s.liquidation_protection.is_none()
+}
+
+/// A price guard belongs to the paired reservation, not to the account. Old
+/// operations and risk reductions always retain their original fixed guard.
+pub(super) fn close_slippage(s: &Snapshot, op: &Operation) -> Decimal {
+    if op.action == Action::Close && !op.close_allocations.is_empty() && dynamic_profit(s) {
+        if let Some(bps @ 1..=PROFIT_MAX_BPS) = op.profit_slippage_bps {
+            return Decimal::from(bps);
+        }
+    }
+    s.config.execution_slippage_bps
+}
+
+/// Quote both legs without sending orders. Prefer the planned volume, then the
+/// tightest common guard. If no guard covers it, retain the best legal slice.
+/// Each batch is independently checked for depth, dust and P&L at that guard.
+fn plan_profit_exit(
+    s: &Snapshot, books: &[Book; 2], now: u64, dynamic: bool,
+    mut candidates: impl FnMut(Decimal, &accounting::ProfitFunding) -> Result<Vec<CloseAllocation>>,
+) -> Result<(Vec<CloseAllocation>, Option<u32>)> {
+    let funding = accounting::ProfitFunding::new(s);
+    let mut best = (Vec::new(), None);
+    let mut best_units = 0_i64;
+    for step in 1..=if dynamic { PROFIT_MAX_BPS } else { 1 } {
+        let bps = if dynamic { Decimal::from(step) } else { s.config.execution_slippage_bps };
+        let slices = candidates(bps, &funding)?;
+        if slices.is_empty() { continue; }
+        let batch = select_close_batch_at(s, books, &slices, now, &funding, bps)?;
+        let units = batch.iter().map(|a| a.units).sum::<i64>();
+        if units > best_units {
+            best = (batch, dynamic.then_some(step));
+            best_units = units;
+        }
+    }
+    Ok(best)
 }
 
 /// Select whole candidate slices in lot order against shared depth, not the same
 /// liquidity once per group. Only individually confirmed lots may be candidates.
 pub fn select_close_batch(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAllocation], now: u64)
     -> Result<Vec<CloseAllocation>> {
+    select_close_batch_at(s, books, candidates, now, &accounting::ProfitFunding::new(s), s.config.execution_slippage_bps)
+}
+
+fn select_close_batch_at(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAllocation], now: u64,
+    funding: &accounting::ProfitFunding, bps: Decimal) -> Result<Vec<CloseAllocation>> {
     let mut selected = Vec::new();
     let mut total = 0_i64;
     let mut seen = std::collections::BTreeSet::new();
-    let funding = accounting::ProfitFunding::new(s);
     for allocation in candidates {
         ensure!(allocation.units > 0 && allocation.units % s.config.common_step() == 0 && seen.insert(&allocation.lot_id),
             "invalid or duplicate batch exit allocation");
         let lot = s.lots.iter().find(|l| l.id == allocation.lot_id)
             .ok_or_else(|| anyhow::anyhow!("selected group missing"))?;
         ensure!(allocation.units <= lot.units, "batch exit exceeds selected group inventory");
-        if lot.units > allocation.units && !legal_profit_size(s, books, lot.units - allocation.units, now)? {
+        if lot.units > allocation.units && !legal_profit_size(s, books, lot.units - allocation.units, now, bps)? {
             continue;
         }
-        if !group_exit_with_funding(s, lot, books, allocation.units, now, &funding).unwrap_or(false) { continue; }
+        if !group_exit_with_funding(s, lot, books, allocation.units, now, funding, bps).unwrap_or(false) { continue; }
         let combined = total.checked_add(allocation.units).ok_or_else(|| anyhow::anyhow!("batch quantity overflow"))?;
         if [Venue::Lighter, Venue::Entropy].into_iter().all(|v|
-            execution::protected_limit(s, books, v, s.direction.side(v, Action::Close), combined, now).is_ok()) {
+            execution::protected_limit_with_slippage(s, books, v, s.direction.side(v, Action::Close), combined, now, bps).is_ok()) {
             selected.push(allocation.clone());
             total = combined;
-        } else if !legal_profit_size(s, books, total, now)?
-            && legal_profit_size(s, books, allocation.units, now)? {
+        } else if !legal_profit_size(s, books, total, now, bps)?
+            && legal_profit_size(s, books, allocation.units, now, bps)? {
             // A small earlier lot cannot consume the only available depth
             // and prevent a later, independently confirmed legal exit.
             selected.clear();
@@ -815,7 +876,7 @@ pub fn select_close_batch(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAl
             total = allocation.units;
         }
     }
-    if !legal_profit_size(s, books, total, now)? { selected.clear(); }
+    if !legal_profit_size(s, books, total, now, bps)? { selected.clear(); }
     Ok(selected)
 }
 
@@ -824,9 +885,11 @@ pub fn select_close_batch(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAl
 pub fn refresh_unsent_close_batch(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
     let Some(op) = &s.pending else { return Ok(false); };
     if op.action != Action::Close || op.first.is_some() || op.close_allocations.is_empty() { return Ok(false); }
-    let selected = select_close_batch(s, books, &op.close_allocations, now)?;
-    if selected == op.close_allocations { return Ok(false); }
+    let dynamic = dynamic_profit(s) && op.profit_slippage_bps.is_some();
+    let (selected, guard) = plan_profit_exit(s, books, now, dynamic, |_, _| Ok(op.close_allocations.clone()))?;
+    if selected == op.close_allocations && guard == op.profit_slippage_bps { return Ok(false); }
     let op = s.pending.as_mut().unwrap();
+    op.profit_slippage_bps = guard;
     op.requested_units = selected.iter().map(|a| a.units).sum();
     op.close_lot_id = if selected.len() == 1 { Some(selected[0].lot_id.clone()) } else { None };
     op.close_allocations = selected;
@@ -839,23 +902,25 @@ pub fn normal_exit_eligible(s: &Snapshot, books: &[Book; 2], now: u64) -> Result
             && now - s.funding_synced_ms <= 90_000, "funding reconciliation required before profit exit");
     }
     if let Some(op) = &s.pending {
-        if !legal_profit_size(s, books, op.requested_units, now)? { return Ok(false); }
+        let bps = close_slippage(s, op);
+        if !legal_profit_size(s, books, op.requested_units, now, bps)? { return Ok(false); }
         if !op.close_allocations.is_empty() {
             ensure!(s.config.exit_policy == ExitPolicy::PerGroup, "group exit policy mismatch");
             ensure!(op.close_allocations.iter().map(|a| a.units).sum::<i64>() == op.requested_units,
                 "batch exit reservation size mismatch");
-            return Ok(select_close_batch(s, books, &op.close_allocations, now)? == op.close_allocations);
+            return Ok(select_close_batch_at(s, books, &op.close_allocations, now,
+                &accounting::ProfitFunding::new(s), bps)? == op.close_allocations);
         }
         if let Some(id) = &op.close_lot_id {
             ensure!(s.config.exit_policy == ExitPolicy::PerGroup, "group exit policy mismatch");
             let lot=s.lots.iter().find(|l| &l.id==id).ok_or_else(|| anyhow::anyhow!("selected group missing"))?;
-            if lot.units > op.requested_units && !legal_profit_size(s, books, lot.units - op.requested_units, now)? {
+            if lot.units > op.requested_units && !legal_profit_size(s, books, lot.units - op.requested_units, now, bps)? {
                 return Ok(false);
             }
             return group_exit_eligible(s, lot, books, op.requested_units, now);
         }
         let held = s.paired_units();
-        if held > op.requested_units && !legal_profit_size(s, books, held - op.requested_units, now)? {
+        if held > op.requested_units && !legal_profit_size(s, books, held - op.requested_units, now, bps)? {
             return Ok(false);
         }
     }
@@ -870,11 +935,11 @@ pub fn normal_exit_eligible(s: &Snapshot, books: &[Book; 2], now: u64) -> Result
 /// Identical price, cost and threshold model. Only the inventory being evaluated differs.
 /// `None` means all remaining lots; a selected lot uses its own opening cash flow.
 fn shared_profit_exit_eligible(s: &Snapshot, lot: Option<&Lot>, books: &[Book;2], qty:i64, mean:Decimal, now:u64) -> Result<bool> {
-    shared_profit_exit_with_funding(s,lot,books,qty,mean,now,&accounting::ProfitFunding::new(s))
+    shared_profit_exit_with_funding(s,lot,books,qty,mean,now,&accounting::ProfitFunding::new(s),s.config.execution_slippage_bps)
 }
 
 fn shared_profit_exit_with_funding(s: &Snapshot, lot: Option<&Lot>, books: &[Book;2], qty:i64,
-    mean:Decimal, now:u64, funding:&accounting::ProfitFunding) -> Result<bool> {
+    mean:Decimal, now:u64, funding:&accounting::ProfitFunding, bps: Decimal) -> Result<bool> {
     ensure!(qty>0,"empty exit inventory");
     let opening = if let Some(lot)=lot {
         ensure!(qty<=lot.units,"invalid group exit size");
@@ -885,7 +950,7 @@ fn shared_profit_exit_with_funding(s: &Snapshot, lot: Option<&Lot>, books: &[Boo
             .ok_or_else(|| anyhow::anyhow!("group opening costs unavailable"))?)).collect::<Result<Vec<Decimal>>>()?.into_iter().sum()
     };
     let [l,e]=[Venue::Lighter,Venue::Entropy].map(|v|
-        execution::protected_limit(s,books,v,s.direction.side(v,Action::Close),qty,now));
+        execution::protected_limit_with_slippage(s,books,v,s.direction.side(v,Action::Close),qty,now,bps));
     let prices=[l?,e?];
     let exit_spread=prices[s.direction.short()]-prices[s.direction.long()];
     let fees=s.config.quantity(qty)*(prices[0]*s.config.fee_lighter+prices[1]*s.config.fee_entropy);

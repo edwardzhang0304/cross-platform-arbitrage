@@ -346,6 +346,10 @@ pub struct Operation {
     /// legacy single-lot/FIFO operations, including requests already in flight.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_allocations: Vec<CloseAllocation>,
+    /// Both normal profit legs use this one preflight guard. Missing on legacy
+    /// reservations, forced reductions, entries and fixed-slippage markets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profit_slippage_bps: Option<u32>,
     /// Selected logical lot. None retains round/FIFO exits and emergency closes.
     #[serde(default)]
     pub close_lot_id: Option<String>,

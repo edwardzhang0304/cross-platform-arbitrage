@@ -65,7 +65,7 @@ fn close_alignment_needed(s: &Snapshot, p: &Operation, books: &[Book;2]) -> bool
     // Do not expand an already submitted hedge, or touch any unreserved group.
     let side=s.direction.side(Venue::Entropy,Action::Close);
     let limit=books[1].mid().and_then(|_|protected_price_bound(s,&books[1],Venue::Entropy,
-        side,s.config.execution_slippage_bps).ok());
+        side,strategy::close_slippage(s, p)).ok());
     p.first_filled<p.requested_units && p.hedge.is_none() && p.repair.is_none()
         && p.first_filled<s.positions[1].units.abs()
         && limit.is_some_and(|px|matches!(legal_reduction(s,Venue::Entropy,side,p.first_filled,px),Ok(false)))
@@ -296,7 +296,7 @@ pub(super) fn protected_entry_limit(s:&Snapshot,books:&[Book;2],venue:Venue,side
     protected_limit_with_slippage(s,books,venue,side,qty,now,s.config.entry_slippage())
 }
 
-fn protected_limit_with_slippage(s:&Snapshot,books:&[Book;2],venue:Venue,side:Side,qty:i64,now:u64,slippage:Decimal)->Result<Decimal> {
+pub(super) fn protected_limit_with_slippage(s:&Snapshot,books:&[Book;2],venue:Venue,side:Side,qty:i64,now:u64,slippage:Decimal)->Result<Decimal> {
     let b = &books[venue.index()];
     b.validate(now, s.config.book_max_age_ms)?;
     let (_, worst) = b.vwap(side, qty)?;
@@ -327,13 +327,17 @@ pub(super) fn protected_price_bound(s:&Snapshot,b:&Book,venue:Venue,side:Side,sl
 /// venues can execute that same base quantity inside the ordinary price guard.
 /// Existing requests, uncertain fills, and entry quantities are never resized.
 pub(super) fn protected_close_units(s:&Snapshot,books:&[Book;2],wanted:i64,now:u64)->Result<i64> {
+    protected_close_units_at(s, books, wanted, now, s.config.execution_slippage_bps)
+}
+
+pub(super) fn protected_close_units_at(s:&Snapshot,books:&[Book;2],wanted:i64,now:u64,slippage:Decimal)->Result<i64> {
     ensure!(wanted>0,"nonpositive close size");
     let mut paired = wanted;
     for venue in [Venue::Lighter,Venue::Entropy] {
         let book=&books[venue.index()];
         book.validate(now,s.config.book_max_age_ms)?;
         let side=s.direction.side(venue,Action::Close);
-        let limit=protected_price_bound(s,book,venue,side,s.config.execution_slippage_bps)?;
+        let limit=protected_price_bound(s,book,venue,side,slippage)?;
         let mut available=0;
         for level in if side==Side::Buy {&book.asks}else{&book.bids} {
             if if side==Side::Buy {level.price>limit}else{level.price<limit} {break;}
@@ -387,7 +391,11 @@ fn request(
     }else if suffix == "hedge" && s.pending.as_ref().is_some_and(|p|p.action==Action::Open) {
         s.pending.as_ref().and_then(|p|p.entry_hedge_retry.as_ref())
             .filter(|r|r.attempt>0).map_or(s.config.entry_slippage(),|r|entry_hedge_retry::slippage(&s.config,r.attempt))
-    }else if !reduce {s.config.entry_slippage()}else{s.config.execution_slippage_bps};
+    }else if !reduce {
+        s.config.entry_slippage()
+    }else{
+        strategy::close_slippage(s, s.pending.as_ref().context("missing close operation")?)
+    };
     request_with_slippage(s,books,venue,side,qty,reduce,suffix,now,slippage)
 }
 
