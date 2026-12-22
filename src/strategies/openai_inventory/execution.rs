@@ -707,6 +707,9 @@ pub(super) async fn advance_with_hedge_evidence(
         s.risk_valuation(books, now)?;
         // The loss latch below must run even when the new valuation breaches it.
         let op = s.pending.as_ref().unwrap();
+        if op.level >= s.config.max_groups && s.remaining_time_floor().is_some() {
+            ensure!(s.time_add_ready(now), "time addition is no longer eligible");
+        }
         ensure!(
             now.saturating_sub(op.created_ms) <= s.config.operation_timeout_ms,
             "entry intention expired"

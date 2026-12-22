@@ -109,9 +109,9 @@ function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
     return $fixture.dormant
 }
 function Read-CpaCatalog([string]$Root) {
-    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing','rc44CatalogMissing','rc45CatalogMissing') { return $null }
+    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing','rc44CatalogMissing','rc45CatalogMissing','rc46CatalogMissing') { return $null }
     if ($singleFixture) {
-        if ($scenario -in 'rc44CatalogChanged','rc45CatalogChanged' -and $script:round -eq 2) { $fixture.catalog[2].id='p-'+('2'*32) }
+        if ($scenario -in 'rc44CatalogChanged','rc45CatalogChanged','rc46CatalogChanged' -and $script:round -eq 2) { $fixture.catalog[2].id='p-'+('2'*32) }
         return [pscustomobject]@{schema=1;profiles=$fixture.catalog}
     }
     $profiles=$fixture.health.profiles | ConvertTo-Json | ConvertFrom-Json
@@ -188,6 +188,10 @@ function New-Fixture {
         $build.version='0.2.0-rc.43'; $build.target='x86_64-pc-windows-msvc'
         $build.source_commit='0885f1640b2c031ea8d91c6e1f68c2eefa9f4381'
     }
+    if ($scenario -like 'rc46*') {
+        $build.version='0.2.0-rc.46'; $build.target='x86_64-pc-windows-msvc'
+        $build.source_commit='bc9b3c32f7beaae38daa5dcdb8a400fe0a0ade9f'
+    }
     if ($scenario -like 'rc45*') {
         $build.version='0.2.0-rc.45'; $build.target='x86_64-pc-windows-msvc'
         $build.source_commit='d3c49dc7770ef2bcb677bbcb0976539752ee0fcb'
@@ -218,7 +222,7 @@ function New-Fixture {
         if ($item.id -eq $extra) {
             $cfg.capital_multiplier=10
             if ($singleFixture) { $s.deferred_rules_recovery=$false }
-            if (($scenario -notmatch '^rc4[345]' -or $scenario -in 'rc43Tail','rc44Tail','rc45Tail') -and
+            if (($scenario -notmatch '^rc4[3456]' -or $scenario -in 'rc43Tail','rc44Tail','rc45Tail','rc46Tail') -and
                 $scenario -notin 'clean','rc38Clean','rc39Clean','rc39Build','rc39Target','rc40Clean','rc40Build','rc40Target','rc40Running','rc40Dirty',
                 'rc41Clean','rc41Build','rc41Target','rc41Running','rc41Dirty',
                 'rc42Clean','rc42Build','rc42Target','rc42Running','rc42Dirty') {
@@ -381,19 +385,25 @@ $cases=[ordered]@{
     missing={ $fixture.replies[1].data.PSObject.Properties.Remove('view') }
     empty={ $fixture.replies[2].data.view=$null; $fixture.dormant=$null }
 }
-# Exercise the full single-account suite on both permitted Windows builds.
+# Exercise the full single-account suite on every permitted single-account build.
 foreach ($name in @($cases.Keys)) {
-    if ($name -like 'rc44*') { $cases.Add(('rc45' + $name.Substring(4)), $cases[$name]) }
+    if ($name -like 'rc44*') {
+        foreach ($prefix in 'rc45','rc46') { $cases.Add(($prefix + $name.Substring(4)), $cases[$name]) }
+    }
 }
 $cases.Add('rc45WrongCommit', { $fixture.health.build.source_commit='10d063e6c07b7d2975f681fd6fb65cdf7e032c60' })
+$cases.Add('rc46WrongCommit', { $fixture.health.build.source_commit='d3c49dc7770ef2bcb677bbcb0976539752ee0fcb' })
+# The earlier rc46 candidate predates the approved entry guards and slot accounting.
+$cases.Add('rc46EarlierCandidate', { $fixture.health.build.source_commit='ad0bd28527d1b95de15a7231cbd30d46e791f9f6' })
+$cases.Add('rc46CommitArray', { $fixture.health.build.source_commit=@($fixture.health.build.source_commit,'another') })
 foreach ($scenario in $cases.Keys) {
-    $singleFixture=$scenario -match '^rc4[45]'
+    $singleFixture=$scenario -match '^rc4[456]'
     $script:round=0; $script:reads=0; $script:polled=0; $script:ledgerReads=0
     $fixture=New-Fixture
     $view=$fixture.replies[2].data.view
     $state=$view.snapshot
     & $cases[$scenario]
-    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded','rc44Clean','rc44Flat','rc44CatalogReordered','rc45Clean','rc45Flat','rc45CatalogReordered'
+    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded','rc44Clean','rc44Flat','rc44CatalogReordered','rc45Clean','rc45Flat','rc45CatalogReordered','rc46Clean','rc46Flat','rc46CatalogReordered'
     try { $out=Invoke-CpaUpgradeCheck 6>$null } catch {
         if ($pass) { Write-Host "$scenario $script:CpaPhase $script:CpaBlocker"; throw }
         if ($scenario -in 'rc38Mixed','rc38NoThreads','rc38OtherProcess','rc38NoDeferred','rc38FirstActive','rc38Unknown','rc38Policy','rc38Build' -and $script:ledgerReads) {

@@ -32,22 +32,23 @@ fn capped_spacing_thresholds_and_four_hour_boundary() {
 }
 
 #[test]
-fn falling_spread_and_vacant_old_slots_never_bypass_high_water_or_time_quota() {
+fn falling_spread_uses_remaining_lots_only_for_time_adds_and_respects_quota() {
     for reverse in [false,true] {for used in [4,5] {
         let now=20_000_000;
         let (mut s,mut a)=capped_fixture(now,reverse);
-        // A higher-entry group has already closed; its floor survives with the lower group.
+        // A higher-entry group has already closed. Its floor survives for grid entries.
         s.entry_high_water=Some(d(30));s.last_open_completed=Some((now-14_400_000,d(30)));
         s.time_adds_used=used;s.armed.fill(true);
         let restored:Snapshot=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(restored.held_entry_floor(),Some(d(30)));
         assert_eq!(restored.next_grid_level(),Some(3)); // next price is 45, not 15 or 25
-        for spread in [20,29,30] {
+        assert_eq!(restored.required_entry_spread(d(5),20),d(10));
+        for spread in [9,10,20,29,30] {
             let mut s=restored.clone();
             for offset in [0,1000] {
                 let t=now+offset;for x in &mut a{x.observed_ms=t;}
                 let op=strategy::evaluate(&mut s,&bidir_books(t,spread,reverse),&a,t).unwrap();
-                let expected=(spread==30 && used<5 && offset>0).then_some(24);
+                let expected=(spread>=10 && used<5 && offset>0).then_some(24);
                 assert_eq!(op.map(|o|o.level),expected,"{reverse}/{used}/{spread}");
             }
         }

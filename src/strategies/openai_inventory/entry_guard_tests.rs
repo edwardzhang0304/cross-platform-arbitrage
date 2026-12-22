@@ -140,6 +140,48 @@ fn missing_or_stale_depth_breaks_confirmation_and_never_sends_a_smaller_entry() 
 }
 
 #[tokio::test]
+async fn time_add_preflight_honors_the_reduced_floor_and_the_new_clock() {
+    for direction in [Direction::LighterLong, Direction::LighterShort] {
+        let mut s = inventory(direction, true);
+        s.last_open_completed.as_mut().unwrap().0 -= 60_000;
+        s.time_add_rebased_ms = Some(NOW - CURRENT_TIME_ADD_INTERVAL_MS);
+        let lot = &mut s.lots[0];
+        lot.level = 0;
+        lot.entry_spread = d(30);
+        lot.entry_net_spread = Some(d(30));
+        lot.opened_ms = NOW - 2 * CURRENT_TIME_ADD_INTERVAL_MS;
+        s.reset_time_quota();
+        for i in 0..=5 { s.pending = observe(&mut s,i,d(35),[2,3]); }
+        let p = s.pending.as_ref().unwrap();
+        assert_eq!((p.level,p.min_entry_spread), (s.config.max_groups,Some(d(30))));
+        let t = NOW + 5100;
+        let b = books(direction,t,d(35),[2,3]);
+        let shared = Arc::new(RwLock::new(b.clone()));
+        let clock = Arc::new(AtomicU64::new(t));
+        let workers = [Venue::Lighter, Venue::Entropy].map(|v| {
+            let backend = venue::PaperBackend::new(v, s.config.clone(), s.positions[v.index()].clone(), shared.clone())
+                .with_orderbook_matching();
+            venue::AccountWorker::spawn_replay(v, backend, clock.clone()).unwrap()
+        });
+        let (mut db,_) = store::Store::offline_replay(&s.config).unwrap();
+        let a = accounts(&s,t);
+        let mut early = s.clone();
+        early.time_add_rebased_ms = Some(t - CURRENT_TIME_ADD_INTERVAL_MS + 1);
+        execution::advance_with_hedge_evidence(&mut early,&mut db,&workers,&b,t,Some(&a)).await.unwrap();
+        assert!(early.pending.is_none() && early.fills.is_empty());
+        for _ in 0..3 {
+            execution::advance_with_hedge_evidence(&mut s,&mut db,&workers,&b,t,Some(&a)).await.unwrap();
+        }
+        assert!(s.pending.is_none());
+        assert_eq!(s.fills.len(),2);
+        assert_eq!(s.time_adds_used,1);
+        assert_eq!(s.time_add_clock_ms(),Some(t));
+        assert!(s.remaining_time_floor().unwrap() > d(30));
+        assert_eq!(s.entry_high_water,Some(Decimal::new(432,1)));
+    }
+}
+
+#[tokio::test]
 async fn original_intent_is_rechecked_before_first_dispatch_and_frozen_afterwards() {
     for direction in [Direction::LighterLong, Direction::LighterShort] {
         let mut s = inventory(direction, false);

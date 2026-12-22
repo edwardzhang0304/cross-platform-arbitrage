@@ -177,7 +177,10 @@ fn paper_and_live_share_the_same_decision_trace() {
                 let p=strategy::evaluate(&mut paper,&b,&a,t).unwrap();
                 let l=strategy::evaluate(&mut live,&b,&a,t).unwrap();
                 assert_eq!(serde_json::to_value(&p).unwrap(),serde_json::to_value(&l).unwrap());
-                let expected=match case {"four_hour_ready"=>Some(20),"second_grid"=>Some(2),"capped_grid"=>Some(4),_=>None};
+                let expected=match case {
+                    "held_floor" if market == MarketPair::Openai => Some(20),
+                    "four_hour_ready"=>Some(20),"second_grid"=>Some(2),"capped_grid"=>Some(4),_=>None
+                };
                 assert_eq!(p.as_ref().map(|o|o.level),if offset>0 {expected}else{None},"{market:?}/{scale}/{reverse}/{case}");
                 let mut normalized=serde_json::to_value(&live).unwrap();normalized["config"]["mode"]="paper".into();
                 assert_eq!(serde_json::to_value(&paper).unwrap(),normalized);

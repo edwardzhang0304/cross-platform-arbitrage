@@ -40,6 +40,22 @@ fn legacy(remaining: [i64; 7]) -> Snapshot {
 }
 
 #[test]
+fn old_clock_fallback_requires_a_proven_drop_and_never_uses_startup_time() {
+    let mut s = legacy([530, 0, 0, 0, 0, 0, 0]);
+    let (store, _) = Store::offline_replay(&s.config).unwrap();
+    let opened = s.last_open_completed.unwrap().0;
+    s.last_action_ms = opened + 20_000;
+    assert_eq!(legacy_rebase_ms(&store.db, &s), Some(s.last_action_ms));
+    s.time_add_rebased_ms = Some(opened + 1_000);
+    assert_eq!(legacy_rebase_ms(&store.db, &s), None);
+    assert_eq!(s.time_add_clock_ms(), Some(opened + 1_000));
+    let mut intact = legacy([530, 0, 0, 0, 0, 0, 500]);
+    intact.last_action_ms = s.last_action_ms;
+    assert_eq!(legacy_rebase_ms(&store.db, &intact), None);
+    assert_eq!(intact.time_add_clock_ms(), Some(opened));
+}
+
+#[test]
 fn stopped_upgrade_recovers_last_timed_lot_without_old_allocations_and_is_idempotent() {
     let mut s = legacy([530, 0, 0, 0, 0, 0, 990]);
     s.closed_lot_allocations.clear();

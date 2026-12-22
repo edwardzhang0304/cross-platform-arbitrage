@@ -448,8 +448,11 @@ pub struct Snapshot {
     pub time_add_lot_ids: Option<BTreeSet<String>>,
     #[serde(default)]
     pub last_open_completed: Option<(u64, Decimal)>,
-    /// Highest completed entry spread in this nonempty inventory round.
-    /// Closing one group must not lower the admission floor for the rest.
+    /// Most recent paired close that lowered the maximum still held since
+    /// the last open. Independent of open history and grid-stage quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_add_rebased_ms: Option<u64>,
+    /// Highest completed entry spread in this round, retained for grid entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_high_water: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,6 +571,22 @@ impl Snapshot {
             .any(|lot| lot.level == *level && ids.contains(&lot.id))).unwrap_or(legacy)
     }
 
+    pub(super) fn remaining_time_floor(&self) -> Option<Decimal> {
+        if !Self::uses_time_slots(&self.config) || self.config.grid_spacing != GridSpacing::CappedDoubling {
+            return None;
+        }
+        self.lots.iter().filter(|lot| lot.units > 0).map(|lot| lot.entry_spread).max()
+    }
+    pub(super) fn time_add_clock_ms(&self) -> Option<u64> {
+        let (opened, _) = self.last_open_completed?;
+        Some(opened.max(self.time_add_rebased_ms.unwrap_or(0)))
+    }
+    pub(super) fn time_add_ready(&self, now: u64) -> bool {
+        let Some(rules) = &self.config.accumulation else { return false };
+        self.anchor.is_some() && self.time_adds_used < rules.max_time_adds
+            && self.time_add_clock_ms().and_then(|at| now.checked_sub(at))
+                .is_some_and(|elapsed| elapsed >= rules.interval_ms)
+    }
     pub fn held_entry_floor(&self) -> Option<Decimal> {
         if self.lots.is_empty() || self.config.grid_spacing != GridSpacing::CappedDoubling { return None; }
         self.entry_high_water.into_iter()
@@ -583,7 +602,9 @@ impl Snapshot {
     pub fn required_entry_spread(&self, mean:Decimal, level:usize) -> Decimal {
         let base=self.config.entry_threshold(mean);
         if self.config.accumulation.is_some() && level>=self.config.max_groups {
-            // Time additions reuse the last completed entry price, not the moving MA gate.
+            // Timed additions can follow the remaining lots down without
+            // rearming any lower grid levels or lowering their history.
+            if let Some(floor) = self.remaining_time_floor() { return floor; }
             let last = self.last_open_completed.map_or(base,|(_,spread)|spread);
             return self.held_entry_floor().map_or(last, |floor| last.max(floor));
         }
@@ -597,6 +618,7 @@ impl Snapshot {
             time_adds_used: 0,
             time_add_lot_ids: Self::uses_time_slots(&config).then(BTreeSet::new),
             last_open_completed: None,
+            time_add_rebased_ms: None,
             entry_high_water: None,
             liquidation_protection: None,
             previous_group_exit: BTreeMap::new(),
@@ -862,9 +884,11 @@ impl Snapshot {
                     self.reset_time_quota();
                 }
                 self.last_open_completed=Some((now,spread));
+                self.time_add_rebased_ms = None;
             }
             self.opened_groups += 1;
         } else if op.action == Action::Close {
+            let before = self.remaining_time_floor();
             let planned = if op.close_allocations.is_empty() {
                 self.lots.iter().filter(|lot| op.close_lot_id.as_ref().is_none_or(|id| id == &lot.id))
                     .map(|lot| CloseAllocation { lot_id: lot.id.clone(), units: lot.units }).collect::<Vec<_>>()
@@ -909,11 +933,18 @@ impl Snapshot {
             self.lots.retain(|x| x.units > 0);
             self.previous_group_exit.retain(|id, _| self.lots.iter().any(|l| &l.id == id));
             ensure!(left == 0, "exit exceeds owned inventory");
+            if let (Some(old), Some(new)) = (before, self.remaining_time_floor()) {
+                if new < old {
+                    self.time_add_rebased_ms = Some(now.max(self.time_add_clock_ms().unwrap_or(0)));
+                    self.time_entry_confirmations = [None; 2];
+                }
+            }
         }
         if self.lots.is_empty() {
             self.previous_group_exit.clear();
             self.reset_time_quota();
             self.last_open_completed=None;
+            self.time_add_rebased_ms=None;
             self.entry_high_water=None;
             self.anchor = None;
             self.armed.fill(true);

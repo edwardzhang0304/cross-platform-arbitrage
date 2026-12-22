@@ -340,12 +340,8 @@ fn timed_entry_candidates(s: &mut Snapshot, books: &[Book; 2], accounts: &[Accou
     let quote = execution::entry_quote(s, books, direction, qty, now, true)?;
     let entry = entry.min(direction.entry(books, qty)?).min(quote.spread);
     let grid = grid_level.filter(|level| entry >= s.required_entry_spread(mean, *level));
-    let time = s.config.accumulation.as_ref().and_then(|r| {
-        let (at, spread) = s.last_open_completed?;
-        (s.anchor.is_some() && s.time_adds_used < r.max_time_adds && now >= at
-            && now - at >= r.interval_ms && entry >= spread.max(s.held_entry_floor().unwrap_or(spread)))
-            .then(|| s.next_time_level())
-    });
+    let time = (s.time_add_ready(now) && entry >= s.required_entry_spread(mean, s.config.max_groups))
+        .then(|| s.next_time_level());
     if grid.is_none() && time.is_none() { return Ok([None; 2]); }
     let original = s.direction;
     s.direction = direction;

@@ -186,6 +186,7 @@ fn finish(s:&mut Snapshot,now:u64)->Result<()> {
     next.closed_groups+=next.lots.len() as u64;
     next.lots.clear();next.pending=None;next.anchor=None;next.last_open_completed=None;next.reset_time_quota();
     next.entry_high_water=None;
+    next.time_add_rebased_ms=None;
     next.previous_group_exit.clear();next.previous_exit=None;next.exit_batch_active=false;
     next.close_requested=false;next.stop_after_close=false;next.status=Status::Stopped;
     next.emergency_exit.as_mut().unwrap().completed_ms=Some(now);

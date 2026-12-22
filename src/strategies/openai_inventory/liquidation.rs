@@ -222,6 +222,7 @@ async fn advance_protection(s:&mut Snapshot,store:&mut Store,workers:&[AccountWo
             s.last_open_completed = None;
         }
         s.entry_high_water=None;
+        s.time_add_rebased_ms=None;
         s.close_requested=false;s.exit_batch_active=false;s.status=Status::Stopped;
         s.reason="liquidation protection completed; both venues flat; manual review before restart".into();
         let guard=s.liquidation_protection.as_mut().unwrap();guard.completed_ms.get_or_insert(now);

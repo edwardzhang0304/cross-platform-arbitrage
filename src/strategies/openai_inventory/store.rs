@@ -16,6 +16,62 @@ pub struct Store {
 #[path = "quota_migration_tests.rs"]
 mod quota_migration_tests;
 
+/// rc46 did not record a separate cooldown after a drop. Only inspect the
+/// journal if the last actual open proves a higher group has since closed.
+/// Walk backwards to the final removal of a group above today's held maximum.
+/// Later closes of cheaper groups, partial sales, and empty orders don't count.
+fn legacy_rebase_ms(db: &Connection, s: &Snapshot) -> Option<u64> {
+    let (opened, last) = s.last_open_completed?;
+    let floor = s.remaining_time_floor()?;
+    if s.time_add_rebased_ms.is_some() || last <= floor || s.last_action_ms <= opened
+        || s.pending.is_some() || s.live_orphan.is_some() || s.status != Status::Stopped
+        || !s.paused || !s.stop_requested {
+        return None;
+    }
+    let find_drop = || -> Option<u64> {
+        // Match non-empty closes by operation sequence as well as journal
+        // order. A missing final event must not turn a partial sale into
+        // the apparent completion time.
+        let instance = format!("openai-{}-", s.instance_id);
+        let mut expected: BTreeSet<u64> = s.closed_lot_allocations.iter()
+            .filter(|(_, parts)| !parts.is_empty())
+            .filter_map(|(id, _)| id.strip_prefix(&instance)?.parse().ok()).collect();
+        let mut q = db.prepare("SELECT at_ms,body FROM events WHERE at_ms>?1 AND at_ms<=?2
+            AND kind IN ('operation_matched','minimum_close_reconciled') ORDER BY seq DESC").ok()?;
+        let mut rows = q.query(params![opened, s.last_action_ms]).ok()?;
+        while let Some(row) = rows.next().ok()? {
+            let at: u64 = row.get(0).ok()?;
+            let event: serde_json::Value = serde_json::from_str(&row.get::<_, String>(1).ok()?).ok()?;
+            let sequence = event["sequence"].as_u64()?;
+            if sequence > *expected.last()? { continue; } // rolled-back entry
+            if expected.pop_last()? != sequence { return None; }
+            let closed = s.closed_lot_allocations.get(&format!("{instance}{sequence}"))?;
+            for part in closed {
+                if part.units <= 0 || s.lots.iter().any(|l| l.id == part.lot_id) { continue; }
+                // Rebuild gross entry VWAPs, excluding repairs and reducing fills.
+                let prefix = format!("{}-v2-", part.lot_id);
+                let average = |v: Venue| {
+                    let mut value = rust_decimal::Decimal::ZERO;
+                    let mut units = 0_i64;
+                    for f in s.fills.values().filter(|f| f.venue == v && f.side == s.direction.open_side(v)
+                        && (f.order_id == part.lot_id || f.order_id.starts_with(&prefix))) {
+                        units = units.checked_add(f.units)?;
+                        value = value.checked_add(f.price.checked_mul(f.units.into())?)?;
+                    }
+                    value.checked_div(units.into())
+                };
+                let spread = (average(Venue::Entropy)? - average(Venue::Lighter)?)
+                    * rust_decimal::Decimal::from(s.direction.sign());
+                if spread > floor { return Some(at); }
+            }
+        }
+        None
+    };
+    // Missing old evidence: the last settled operation bounds a proven
+    // drop from above. Never start a fresh interval at install/restart.
+    Some(find_drop().unwrap_or(s.last_action_ms))
+}
+
 /// Before slot recycling, the last N *completed* opens were exactly the N
 /// timed additions since the last grid fill. A closed grid lot need not be
 /// present in lots. Recover the opening order from immutable operation IDs,
@@ -207,6 +263,9 @@ impl Store {
         if let Some(owners) = legacy_stage_owners(&state) {
             state.time_adds_used = owners.len();
             state.time_add_lot_ids = Some(owners);
+        }
+        if let Some(at) = legacy_rebase_ms(&db, &state) {
+            state.time_add_rebased_ms = Some(at);
         }
         if !state.mean_initialized
             && state.last_sample_ms > 0
