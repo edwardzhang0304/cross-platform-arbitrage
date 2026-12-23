@@ -126,6 +126,32 @@ fn close_identity(state: &Snapshot, p: &Operation) -> serde_json::Value {
     })
 }
 
+// Before moving windows, a cold start itself covered the flat cooldown.
+// When importing warm quotes, carry forward only a real recent final close,
+// never a later zero-fill attempt or the time of installation.
+fn legacy_flat_until(db: &Connection, state: &Snapshot, now: u64) -> Result<u64> {
+    let cutoff = now.saturating_sub(moving::FLAT_WAIT);
+    let mut flat = state.emergency_exit.as_ref().and_then(|p| p.completed_ms)
+        .into_iter().chain(state.liquidation_protection.as_ref().and_then(|p| p.completed_ms))
+        .filter(|ms| *ms > cutoff).max();
+    if state.last_action_ms > cutoff && !state.closed_lot_allocations.is_empty() {
+        let mut query = db.prepare("SELECT at_ms,body FROM events WHERE at_ms>?1
+            AND kind IN ('operation_matched','minimum_close_reconciled') ORDER BY seq DESC")?;
+        let mut rows = query.query([cutoff])?;
+        while let Some(row) = rows.next()? {
+            let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.get::<_,String>(1)?) else { continue; };
+            let Some(seq) = body["sequence"].as_u64() else { continue; };
+            let key = format!("openai-{}-{seq}", state.instance_id);
+            if body["groups"].as_u64() == Some(0) &&
+                state.closed_lot_allocations.get(&key).is_some_and(|v| v.iter().any(|a| a.units > 0)) {
+                flat = flat.max(Some(row.get(0)?));
+                break;
+            }
+        }
+    }
+    Ok(flat.map_or(0, |t| t.saturating_add(moving::FLAT_WAIT)))
+}
+
 fn prepare_ledger(path: &Path, desired: &InventoryConfig, source: Option<&InventoryConfig>) -> Result<Preparation> {
     if !path.exists() { return Ok(Preparation::Unchanged); }
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -203,7 +229,12 @@ fn prepare_ledger(path: &Path, desired: &InventoryConfig, source: Option<&Invent
     let old_spacing = state.config.grid_spacing;
     let old_interval = state.config.accumulation.as_ref().map(|r| r.interval_ms);
     let old_entry_slippage = state.config.entry_slippage();
+    let legacy_flat = !state.config.moving_spread && desired.moving_spread && state.lots.is_empty();
     if !migrate_snapshot(&mut state, desired)? { return Ok(Preparation::Unchanged); }
+    if legacy_flat {
+        state.moving.flat_until_ms = state.moving.flat_until_ms.max(
+            legacy_flat_until(&tx, &state, crate::domain::now_ms())?);
+    }
     let after = serde_json::to_string(&state)?;
     tx.execute("UPDATE state SET body=?1 WHERE id=1", [&after])?;
     let event = serde_json::json!({"from_grid":old_grid,"to_grid":desired.grid,

@@ -220,6 +220,9 @@ fn paper_and_live_share_the_same_decision_trace() {
         let paper = super::moving::tests::trace(Mode::Paper,dir);
         assert_eq!(paper,super::moving::tests::trace(Mode::Live,dir));
         trace.extend(paper);
+        let warm = super::moving::preload_tests::trace(Mode::Paper,dir);
+        assert_eq!(warm,super::moving::preload_tests::trace(Mode::Live,dir));
+        trace.extend(warm);
     }
     if let Some(path) = std::env::var_os("STRATEGY_PARITY_REPORT") {
         let mut report = crate::build_info::current();

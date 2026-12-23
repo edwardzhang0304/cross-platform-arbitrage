@@ -80,6 +80,40 @@ pub struct InventoryService {
     pub notifications: crate::notifications::NotificationHandle,
     transport: Arc<RwLock<[crate::crossvenue_a::MarketStreamHealth; 2]>>,
 }
+// Reading or decoding a research archive must never delay the trading actor.
+// Only the startup adapter knows where public history is stored.
+type HistoryReader = Option<oneshot::Receiver<moving::Prepared>>;
+
+fn preload_history(config: &InventoryConfig) -> HistoryReader {
+    if config.market != MarketPair::Openai || !config.moving_spread { return None; }
+    #[cfg(feature="openai-inventory-live")]
+    {
+        let path = crate::research::preload_path()?;
+        let config = config.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new().name("openai-preload".into()).spawn(move || {
+            let at = crate::domain::now_ms();
+            match crate::research::read_preload(&path, at).and_then(|h| h.prepare(config, at)) {
+                Ok(prepared) => { let _ = tx.send(prepared); }
+                Err(_) => tracing::debug!("OPENAI history unavailable, retaining live windows"),
+            }
+        }).ok()?;
+        Some(rx)
+    }
+    #[cfg(not(feature="openai-inventory-live"))]
+    None
+}
+
+fn try_preload(reader: &mut HistoryReader, state: &mut Snapshot, now: u64) {
+    let Some(rx) = reader.as_mut() else { return; };
+    match rx.try_recv() {
+        Ok(history) => history.apply(state, now),
+        Err(oneshot::error::TryRecvError::Empty) => return,
+        Err(oneshot::error::TryRecvError::Closed) => {}
+    }
+    *reader = None;
+}
+
 impl InventoryService {
     pub async fn launch(
         config: InventoryConfig,
@@ -114,6 +148,7 @@ impl InventoryService {
         let (mut store, mut state) = if upgrade { Store::open_with_live_limit_upgrade(path, &config)? }
             else { Store::open(path, &config)? };
         quarantine_live_start(&mut state);
+        let mut preload = preload_history(&state.config);
         let feed=crate::market_feed::acquire(pair,store.load_transport()?).await?;
         ensure!(feed.max_leverage>=config.leverage,"market leverage limit changed");
         let books=feed.books.clone();let marks=feed.marks.clone();let transport=feed.transport.clone();
@@ -146,6 +181,7 @@ impl InventoryService {
             state.status = Status::Recovering;
             state.resume_after_recovery = !state.stop_requested;
         }
+        try_preload(&mut preload, &mut state, crate::domain::now_ms());
         store.commit(&state, crate::domain::now_ms(), "service_started")?;
         let mut accounting_cache=accounting::AccountingCache::default();
         let profit_accounting=accounting_cache.report(&state,&books.read().unwrap(),crate::domain::now_ms());
@@ -248,6 +284,7 @@ impl InventoryService {
                     },
                     _=timer.tick()=>{
                         let now=crate::domain::now_ms();let current=books.read().unwrap().clone();
+                        try_preload(&mut preload, &mut state, now);
                         if now.saturating_sub(last_transport_save) >= 5_000 {
                             let health=transport_output.read().unwrap().clone();
                             // Diagnostic persistence is independent of strategy state and orders.
@@ -1025,4 +1062,30 @@ mod loss_control_tests {
             assert!(validate_loss_stop_control(&s, &c).is_ok());
         }
     }
+}
+
+#[test]
+fn preload_checks_once_without_waiting_for_the_archive_reader() {
+    let now = 1_800_000_000;
+    let cfg = crate::profiles::paper_config(MarketPair::Openai).unwrap();
+    let mut s = Snapshot::new(cfg.clone()).unwrap();
+    let (tx,rx) = oneshot::channel();
+    let mut reader = Some(rx);
+    try_preload(&mut reader,&mut s,now);
+    assert!(reader.is_some());
+    let mut h = moving::Preload::default();
+    for i in 1..=49 {
+        h.bars.push((now - (50-i)*300_000,[Decimal::from(30);2]));
+    }
+    assert!(tx.send(h.prepare(cfg,now).unwrap()).is_ok());
+    try_preload(&mut reader,&mut s,now);
+    assert!(reader.is_none());
+    assert_eq!(s.moving.trend(now,s.direction),Some(moving::Trend::Sideways));
+    let (tx,rx) = oneshot::channel();
+    let mut reader = Some(rx);
+    drop(tx);
+    let before = serde_json::to_value(&s).unwrap();
+    try_preload(&mut reader,&mut s,now);
+    assert!(reader.is_none());
+    assert_eq!(serde_json::to_value(&s).unwrap(),before);
 }

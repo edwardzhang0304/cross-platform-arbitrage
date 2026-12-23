@@ -1,14 +1,30 @@
-//! rc48. The strategy owns this bounded history. It never reads the monitor,
-//! archive or research database. Bucket endpoints use the last valid quote.
+//! Bounded market observations owned by the strategy. The startup adapter
+//! can supply validated public observations, never a database handle.
 use super::*;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+#[path = "moving_preload.rs"]
+mod preload;
+pub(crate) use preload::Prepared;
+
+#[cfg(test)]
+#[path = "moving_preload_tests.rs"]
+pub(crate) mod preload_tests;
+
+/// Validated public observations only. Bars are indexed by long venue,
+/// with the last valid quote's timestamp, not the start of the bucket.
+#[derive(Default)]
+pub(crate) struct Preload {
+    pub bars: Vec<(u64, [Decimal; 2])>,
+    pub seconds: Vec<(u64, [Book; 2])>,
+}
+
 const BAR: u64 = 300_000;
 const PEAK: u64 = 15 * 60_000;
 const RANGE: u64 = 2 * 60 * 60_000;
-const FLAT_WAIT: u64 = 15 * 60_000;
+pub(super) const FLAT_WAIT: u64 = 15 * 60_000;
 // Outside the 0..20 grid and the legacy 20..25 time-add levels.
 pub(super) const ZONE: usize = 1000;
 pub(super) const REOPEN: usize = ZONE + 1;

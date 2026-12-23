@@ -79,6 +79,17 @@ impl Bar {
             && bucket(self.first, FIVE) == start
             && bucket(self.last, FIVE) == start
     }
+
+    pub(super) fn endpoint(&self, start: u64, now: u64) -> Option<(u64, PricePair)> {
+        if !self.valid(start) || self.last > now { return None; }
+        let span = self.last / 1000 - self.first / 1000 + 1;
+        if self.n > span || self.gap != (self.n < span) { return None; }
+        for i in 0..2 {
+            if self.low[i] > self.open[i].min(self.close[i])
+                || self.high[i] < self.open[i].max(self.close[i]) { return None; }
+        }
+        Some((self.last, self.close))
+    }
 }
 
 #[derive(Default)]

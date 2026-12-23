@@ -2,6 +2,8 @@
 //! clock and directory. It never submits orders, requests network data, opens
 //! a trading ledger or waits for a market-feed lock.
 mod opportunities;
+mod preload;
+pub(crate) use preload::{preload_path, read_preload};
 mod series;
 #[cfg(test)]
 mod tests;
