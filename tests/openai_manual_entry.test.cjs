@@ -72,7 +72,7 @@ test('only the supported live OPENAI profile exposes the panel, with both URLs b
   assert.match(header,/id="entry-trend"/);
   assert.match(header,/id="manual-entry"/);
   assert.doesNotMatch(html+script,/entry-(high|low|spread|threshold)/);
-  assert.doesNotMatch(header,/8 小时最高|8 小时最低|当前整组价差|自动首仓门槛/);
+  assert.doesNotMatch(header,/comparison-chart-caption|盘口第一档|8 小时最高|8 小时最低|当前整组价差|自动首仓门槛/);
   assert.equal(f.button.disabled,false);
   f.payload.view.manual_entry=null;f.render();
   assert(f.$('manual-panel').hidden);await f.preview();assert.equal(f.posts.length,0);

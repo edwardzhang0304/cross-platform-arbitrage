@@ -28,11 +28,11 @@ function fixture({width=1300,height=245,zoom=1,left=40,top=20}={}) {
   }
   global.document={createElementNS:(_,tag)=>new Element(tag)};
   const root=new Element('div'),status=new Element('p'),hover=new Element('p'),entry=new Element('button'),exit=new Element('button');
-  const caption=new Element('p'),buttons=Object.fromEntries(Object.keys(periods).map(k=>[k,new Element('button')]));
+  const buttons=Object.fromEntries(Object.keys(periods).map(k=>[k,new Element('button')]));
   const direction=new Element('span'),label=new Element('span'),spread=new Element('strong');
   Object.defineProperty(root,'clientWidth',{get:()=>viewport.width});
   Object.defineProperty(root,'clientHeight',{get:()=>viewport.height});
-  const get=id=>id.startsWith('comparison-period-')?buttons[id.split('-').pop()]:({'comparison-candles':root,'comparison-chart-status':status,'comparison-chart-hover':hover,'comparison-chart-caption':caption,
+  const get=id=>id.startsWith('comparison-period-')?buttons[id.split('-').pop()]:({'comparison-candles':root,'comparison-chart-status':status,'comparison-chart-hover':hover,
     'comparison-direction':direction,'comparison-spread-label':label,'comparison-spread':spread,
     'comparison-chart-entry':entry,'comparison-chart-exit':exit})[id];
   const start=START+48*FIVE;
@@ -41,7 +41,7 @@ function fixture({width=1300,height=245,zoom=1,left=40,top=20}={}) {
   const cursor=()=>root.children[0].children.find(n=>n.attrs['pointer-events']==='none');
   const move=(x,y=120)=>{const {s,tx,ty}=matrix();root.dispatch('pointermove',{clientX:x*s+tx,clientY:y*s+ty});};
   const candleNodes=()=>root.children[0].children.filter(n=>n.attrs['data-candle']);
-  return {root,status,hover,entry,exit,payload,render,cursor,move,viewport,candleNodes,buttons,caption,direction,label,spread};
+  return {root,status,hover,entry,exit,payload,render,cursor,move,viewport,candleNodes,buttons,direction,label,spread};
 }
 const near=(actual,expected)=>assert.ok(Math.abs(Number(actual)-expected)<1e-8,`${actual} != ${expected}`);
 
@@ -167,7 +167,7 @@ test('period controls retain the selected series, restore historical candles, an
     assert.equal(f.exit.attrs['aria-pressed'],'true');
     assert.equal(f.buttons[period].attrs['aria-pressed'],'true');
     assert.equal(Object.values(f.buttons).filter(b=>b.attrs['aria-pressed']==='true').length,1);
-    assert.ok(f.caption.textContent.includes(spans[i]));
+    assert.ok(f.root.children[0].attrs['aria-label'].includes(spans[i]));
     assert.equal(f.buttons[period].events.click.length,1);
     assert.equal(f.candleNodes()[0].attrs['data-series'],'closeL');
     // A conflicting parent snapshot must never overwrite its available 5m data.

@@ -367,8 +367,7 @@
     }
     for(const series of ['entry','exit'])toggle(`comparison-chart-${series}`,'series',series);
     for(const period of Object.keys(PERIODS))toggle(`comparison-period-${period}`,'period',period);
-    const period=PERIODS[pointer.period],caption=get('comparison-chart-caption');
-    if(caption)caption.textContent=`最近 ${period.span} · ${period.label} / 根 · 盘口第一档 · U / 份`;
+    const period=PERIODS[pointer.period];
     root.replaceChildren();status.textContent='';if(hover)hover.textContent='';
     const model=chartModel(payload?.chart_points,payload?.status?.observed_ms,pointer.period,payload?.research_candles);
     const selected=displayDirection(payload,model);
