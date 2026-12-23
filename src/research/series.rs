@@ -84,6 +84,9 @@ impl Bar {
 #[derive(Default)]
 pub(super) struct Series {
     sets: [BTreeMap<u64, Bar>; 4],
+    // Only these extrema and closes are needed outside the chart's 8h window.
+    // Keep them independent so the public candle payload stays small.
+    pub(super) ranges: BTreeMap<u64, (PricePair, PricePair)>,
     // Immutable part of each longer candle before the current five-minute slot.
     prefixes: [Option<Bar>; 3],
 }
@@ -94,6 +97,7 @@ impl Series {
         let start = bucket(bar.first, FIVE);
         let new_slot = !self.sets[0].contains_key(&start);
         let five = *self.sets[0].entry(start).and_modify(|b| b.append(bar)).or_insert(bar);
+        self.ranges.insert(start, (five.high, five.close));
         for (i, (_, width, _)) in PERIODS.iter().copied().enumerate().skip(1) {
             let parent = bucket(start, width);
             if new_slot {
@@ -110,6 +114,10 @@ impl Series {
         self.sets[0].get(&bucket(at, FIVE))
     }
     pub(super) fn trim(&mut self, now: u64) {
+        let cutoff = bucket(now, DAY).saturating_sub(6 * DAY);
+        while self.ranges.first_key_value().is_some_and(|(t, _)| *t < cutoff) {
+            self.ranges.pop_first();
+        }
         for (set, (_, width, count)) in self.sets.iter_mut().zip(PERIODS) {
             // Include the prefix of the oldest hour overlapped by live quotes.
             // The UI still displays just 96 slots. Only up to 12 extra are sent.

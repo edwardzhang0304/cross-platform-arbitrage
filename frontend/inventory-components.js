@@ -14,6 +14,17 @@
       className:rounded > 0 ? 'good' : rounded < 0 ? 'badtext' : '',
       title:Number.isFinite(raw) ? `${raw.toFixed(6)} U` : ''};
   }
+  function targetTitle(row) {
+    const p=row.profit;
+    if(p?.exit_spread_ceiling==null)return '等待后台计算';
+    if(row.movingSpread){
+      if(p.trailing_rebound_spread!=null)
+        return `平仓价差反弹到 ${amount(p.trailing_rebound_spread)} 且收窄至少 ${amount(p.take_profit_contraction)}，净收益为正才平仓。`;
+      if(number(p.take_profit_contraction)===7)
+        return `平仓价差降至 ${amount(p.exit_spread_ceiling)} 时启动移动止盈。`;
+    }
+    return `平仓价差上限 ${p.exit_spread_ceiling} U，扣除手续费、滑点和资金费后净收益须为正。`;
+  }
   function netProfit(view, quotesFresh) {
     const {live_orphan, emergency_exit} = view.snapshot;
     if (!quotesFresh || live_orphan || (emergency_exit && emergency_exit.completed_ms == null)) return profit(null);
@@ -25,6 +36,10 @@
     return cell;
   }
 
+  // The server already sent Beijing day numbers. Never apply the browser's time zone again.
+  const dayDate = day => new Date(day * 86400000).toISOString().slice(0, 10);
+  const dayLabel = (date, today) => `<time datetime="${date}">${today ? '今天' : date.slice(5).replace('-', '/')}</time>`;
+
   function dailyChart(data) {
     if (!Number.isSafeInteger(data?.today) || data.today < 0 || data.today > 100000000 ||
         !Array.isArray(data.values) || data.values.length !== 7 || !Number.isFinite(number(data.total))) return '';
@@ -35,20 +50,37 @@
     const zero = range ? high / range * 100 : 50;
     const width = Math.max(5, high.toFixed(2).length, low.toFixed(2).length) + 1;
     const days = values.map((value, i) => {
-      // The server already sent Beijing day numbers. Never apply the browser's time zone again.
-      const date = new Date((data.today - 6 + i) * 86400000).toISOString().slice(0, 10);
-      const label = i === 6 ? '今天' : date.slice(5).replace('-', '/');
+      const date = dayDate(data.today - 6 + i);
       const height = range ? Math.abs(value) / range * 100 : 0;
       const sign = value > 0 ? 'gain' : value < 0 ? 'loss' : 'flat';
       const text = value && Math.abs(value) < 0.005 ? (value > 0 ? '<0.01' : '>−0.01') : value.toFixed(2);
       const title = `${date}  ${value.toFixed(6)} U`;
       return `<li class="${sign}" style="--height:${height}%" title="${title}" aria-label="${title}">
         <span class="daily-bar"><b>${escapeHtml(text)}</b></span>
-        <time datetime="${date}">${label}</time></li>`;
+        ${dayLabel(date,i===6)}</li>`;
     });
     const total = profit(data.total);
     return `<p class="daily-summary">近 7 日平仓净收益 <strong class="${total.className}" title="${total.title}">${total.text}</strong></p>
       <div class="daily-scroll"><ol class="daily-bars" style="--zero:${zero}%;--day-width:${width}ch" aria-label="每日平仓净收益，单位 U">${days.join('')}</ol></div>`;
+  }
+
+  function opportunityRows(days, today) {
+    if (!Array.isArray(days) || !days.length) return '';
+    if (!Number.isSafeInteger(today) || today < 0 || today > 100000000)
+      today = Math.floor((Date.now() + 28800000) / 86400000);
+    const fields = ['total','captured','missed','pending'];
+    const samples = new Map();
+    for (const row of days) {
+      if (Number.isSafeInteger(row?.day) && row.day >= today - 6 && row.day <= today &&
+          fields.every(k => Number.isSafeInteger(row[k]) && row[k] >= 0))
+        samples.set(row.day, row);
+    }
+    if (!samples.size) return '';
+    return Array.from({length:7}, (_, i) => {
+      const day = today - 6 + i, row = samples.get(day);
+      const cells = fields.map(k => `<td data-field="${k}"${k === 'captured' && row?.captured > 0 ? ' class="good"' : ''}>${row?.[k] ?? '—'}</td>`).join('');
+      return `<tr><th scope="row">${dayLabel(dayDate(day),day===today)}</th>${cells}</tr>`;
+    }).join('');
   }
 
   function create(profile, get = id => document.getElementById(id)) {
@@ -77,8 +109,8 @@
           {key:'entry_spread', label:'开仓价差', width:11, numeric:true, value:r => amount(r.entry_spread)},
           {key:'take_profit_contraction', label:'当前需收窄', width:12, numeric:true, value:r => ({
             text:amount(r.profit?.take_profit_contraction),
-            title:r.profit?.exit_spread_ceiling==null?'等待后台计算':`平仓价差上限 ${r.profit.exit_spread_ceiling} U；还须扣除手续费、滑点和资金费后净收益为正。`}),
-            title:'每组独立计时：从开仓价差的一半，7天线性降低至5；这是价差目标，不是现金收益'},
+            title:targetTitle(r)}),
+            title:'每组独立计算所需的价差收窄幅度，单位为 U / 份'},
           {key:'remaining_funding', label:'资金费净收支', width:14, numeric:true, value:r => profit(r.profit?.remaining_funding),
             title:'分摊给剩余持仓的已结算资金费：收入为正，支出为负'},
           {key:'estimated_exit_net', label:'预计净利润', width:14, numeric:true, value:r => profit(r.profit?.estimated_exit_net),
@@ -97,14 +129,27 @@
         <tbody id="${t.id}">${emptyRow(t,true)}</tbody></table></div></section>`).join('') +
         `<section class="card glass" data-module="daily-profit" aria-labelledby="daily-profit-heading">
           <div class="section-heading"><h2 id="daily-profit-heading"><i class="ph ph-chart-bar" aria-hidden="true"></i>每日收益</h2><span class="badge">北京时间 · U</span></div>
-          <div id="daily-profit"></div></section>`;
+          <div id="daily-profit"></div></section>` +
+        (paper ? '' : `<section id="daily-opportunities" class="card glass" data-module="daily-opportunities" aria-labelledby="opportunities-heading" hidden>
+          <div class="section-heading"><h2 id="opportunities-heading"><i class="ph ph-target" aria-hidden="true"></i>K 线机会</h2><span class="badge">北京时间 · 8 U / 份</span></div>
+          <div class="scroll"><table class="opportunity-table" aria-labelledby="opportunities-heading" title="按已收盘的 5 分钟 K 线统计。开仓价差高点到后续平仓价差低点收窄至少 8 U / 份，按收窄日计一次。盘口第一档不保证成交。已抓住指同方向实际配对平仓且净盈利，待确认不计入未抓住。">
+          <thead><tr><th scope="col">日期</th><th scope="col">机会</th><th scope="col">已抓住</th><th scope="col">未抓住</th><th scope="col">待确认</th></tr></thead>
+          <tbody id="opportunity-days"></tbody></table></div></section>`);
       renderDaily();
     }
-    let previousChart;
-    function renderDaily(data) {
+    let previousChart, previousRows;
+    function renderDaily(data, days) {
       const chart = dailyChart(data) || '<p class="daily-summary">近 7 日平仓净收益 <strong>—</strong></p>';
       if (chart !== previousChart) get('daily-profit').innerHTML = chart;
       previousChart = chart;
+      if (!paper) {
+        const rows = opportunityRows(days, data?.today);
+        if (rows !== previousRows) {
+          get('opportunity-days').innerHTML = rows;
+          get('daily-opportunities').hidden = !rows;
+          previousRows = rows;
+        }
+      }
     }
     function renderTable(table, rows) {
       get(table.id+'-count').textContent=rows.length+' '+(table.id==='accounts'?'个平台':'组');
@@ -136,9 +181,10 @@
       const accounts = ['lighter', 'entropy'].map(venue => (view.accounts || []).find(a => a.venue === venue)).filter(Boolean)
         .map(a=>common.accountForDisplay(a,now,snapshot.config?.account_max_age_ms??3000));
       const profits = new Map((view.profit_accounting?.lots || []).map(p => [p.lot_id, p]));
-      const lots = (snapshot.lots || []).map(lot => ({...lot, direction:snapshot.direction, profit:profits.get(lot.id)}));
+      const lots = (snapshot.lots || []).map(lot => ({...lot, direction:snapshot.direction,
+        movingSpread:snapshot.config?.moving_spread===true, profit:profits.get(lot.id)}));
       [accounts, lots].forEach((rows, i) => renderTable(tables[i], rows));
-      renderDaily(view.profit_accounting?.daily_profit);
+      renderDaily(view.profit_accounting?.daily_profit, view.opportunities?.days);
     }
     return {mount, render, clearDaily:() => renderDaily()};
   }

@@ -14,7 +14,7 @@ foreach ($File in @('Read-Diagnostics.ps1','DiagnosticsSqlite.cs','Run-Diagnosti
 $CheckPath=(Resolve-Path "$Package/Check-Upgrade.cmd").Path
 [IO.File]::WriteAllText($CheckPath,([IO.File]::ReadAllText($CheckPath) -replace "\r?\n","`r`n"),[Text.Encoding]::ASCII)
 Copy-Item 'docs/故障排查与处理流程.md' "$Package/故障排查与处理流程.md"
-Copy-Item 'docs/rc47同价加仓升级步骤.txt' "$Package/rc47升级说明.txt"
+Copy-Item 'docs/rc48移动开平仓升级步骤.txt' "$Package/rc48升级说明.txt"
 Copy-Item config "$Package/config-templates" -Recurse
 Copy-Item vendor/lighter-signing/licenses "$Package/licenses" -Recurse
 Copy-Item vendor/lighter-signing/LICENSE* "$Package/licenses/" -ErrorAction Stop

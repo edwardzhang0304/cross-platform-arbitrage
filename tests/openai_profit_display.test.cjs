@@ -130,6 +130,16 @@ test('group rows bind by ID, use signed funding and never subtract it again from
 });
 
 
+test('live monitor keeps its update timestamp without the read-only or MA badge',()=>{
+  const f=fixture();f.render();
+  assert.equal(f.element('mode-tag').hidden,true);
+  assert.equal(f.element('mode-tag').textContent,'');
+  assert.match(f.element('updated').textContent,/更新于/);
+  const html=fs.readFileSync(path.join(__dirname,'../frontend/openai-live-monitor.html'),'utf8');
+  assert.doesNotMatch(html,/真实账户 · 只读|MA5m|directional_means/);
+  assert.match(html,/id="comparison-chart-note"[^]*?id="comparison-direction"[^]*?id="comparison-spread-label"[^]*?id="comparison-spread"[^]*?class="chart-toolbar"/);
+});
+
 test('ANTH paper page checks market/mode and keeps five decimal quantities',()=>{
   const f=fixture({market:'anth',mode:'paper',quantityDecimals:5,api:'/api/anth-inventory',symbols:['ANTHROPIC','io:ANTH']});
   assert.throws(()=>f.render(),/不匹配/);
@@ -138,6 +148,7 @@ test('ANTH paper page checks market/mode and keeps five decimal quantities',()=>
   f.payload.view.snapshot.lots[0].units=637;
   f.render();assert.match(f.element('lots').innerHTML,/0\.00637/);
   assert.equal(f.element('mode-tag').textContent,'模拟账户 · 虚拟资金');
+  assert.equal(f.element('mode-tag').hidden,false);
   f.payload.view.snapshot.config.market='openai';assert.throws(()=>f.render(),/不匹配/);
   f.payload.view.snapshot.config.market='anth';f.payload.view.snapshot.config.mode='live';assert.throws(()=>f.render(),/不匹配/);
 });
@@ -185,6 +196,59 @@ test('daily chart handles one-sided and flat periods and clears unverified data'
   }
 });
 
+test('live K-line opportunities align with the seven Beijing profit dates and preserve pending counts',()=>{
+  const f=fixture(),view=f.payload.view,today=Date.UTC(2027,0,1)/86400000;
+  const shell=f.element('inventory-tables').innerHTML;
+  assert.match(shell,/每日收益[\s\S]*K 线机会[\s\S]*8 U \/ 份/);
+  assert.match(shell,/盘口第一档不保证成交/);
+  assert.equal(f.element('daily-opportunities').hidden,true);
+  view.profit_accounting={daily_profit:{today,values:Array(7).fill(1),total:7}};
+  const zero={total:0,captured:0,missed:0,pending:0};
+  view.opportunities={days:[
+    {day:today,total:6,captured:2,missed:3,pending:1},
+    {day:today-6,...zero},{day:today-7,...zero},{day:today+2,...zero},
+    {day:today-4,...zero,captured:'<img src=x>'}
+  ]};
+  view.books=[];
+  f.render();
+  assert.equal(f.element('daily-opportunities').hidden,false);
+  const dates=id=>Array.from(f.element(id).innerHTML.matchAll(/datetime="([^"]+)"/g),m=>m[1]);
+  assert.deepEqual(dates('daily-profit'),dates('opportunity-days'));
+  const body=f.element('opportunity-days').innerHTML;
+  const counts=Array.from(body.matchAll(/<tr>(.*?)<\/tr>/g),row=>Array.from(row[1].matchAll(/<td [^>]*>(.*?)<\/td>/g),m=>m[1]));
+  assert.equal(counts.length,7);
+  assert.deepEqual(counts[0],['0','0','0','0']);
+  assert.deepEqual(counts[1],['—','—','—','—']);
+  assert.deepEqual(counts[6],['6','2','3','1']);
+  assert.doesNotMatch(body,/<img/);
+  assert.match(body,/datetime="2027-01-01">今天</);
+  view.profit_accounting.daily_profit.today++;
+  f.render();
+  assert.match(f.element('opportunity-days').innerHTML,/datetime="2027-01-01">01\/01<.*?data-field="pending">1</);
+  assert.match(f.element('opportunity-days').innerHTML,/datetime="2027-01-02">今天<\/time><\/th><td [^>]*>—</);
+  view.opportunities.days=[];
+  f.render();
+  assert.equal(f.element('daily-opportunities').hidden,true);
+  assert.equal(f.element('opportunity-days').innerHTML,'');
+  assert.match(f.element('daily-profit').innerHTML,/7\.00 U/);
+  assert.doesNotMatch(fixture({market:'openai',mode:'paper'}).element('inventory-tables').innerHTML,/daily-opportunities/);
+});
+
+test('K-line opportunities remain independent of missing daily profit and clear after disconnection',()=>{
+  const {create}=require('../frontend/inventory-components.js');
+  const elements={},get=id=>elements[id]??={};
+  const components=create({mode:'live',quantityDecimals:4},get);
+  components.mount();
+  const day=Math.floor((Date.now()+28800000)/86400000)-1;
+  components.render({snapshot:{},opportunities:{days:[{day,total:1,captured:1,missed:0,pending:0}]}},false);
+  assert.equal(get('daily-opportunities').hidden,false);
+  assert.match(get('opportunity-days').innerHTML,/data-field="captured" class="good">1</);
+  assert.doesNotMatch(get('daily-profit').innerHTML,/daily-bars/);
+  components.clearDaily();
+  assert.equal(get('daily-opportunities').hidden,true);
+  assert.equal(get('opportunity-days').innerHTML,'');
+});
+
 test('shared account and lot components preserve each market precision and escape display values',()=>{
   for(const market of ['openai','anth'])for(const mode of ['live','paper']){
     const decimals=market==='anth'?5:4;
@@ -225,7 +289,7 @@ test('isolated entry funds distinguish valuation, transferable collateral and un
   row.entry_margin=null;f.render();assert.match(f.element('accounts').innerHTML,/>28.00 U<\/td>/);
 });
 
- test('per-lot decay targets come from backend and bind by lot ID',()=>{
+test('per-lot decay targets come from backend and bind by lot ID',()=>{
   const f=fixture();f.payload.view.profit_accounting={lots:[
     {lot_id:'b',take_profit_contraction:'15',exit_spread_ceiling:'35'},
     {lot_id:'a',take_profit_contraction:'5',exit_spread_ceiling:'2.61'}]};
@@ -233,4 +297,20 @@ test('isolated entry funds distinguish valuation, transferable collateral and un
   assert.match(rows[0],/平仓价差上限 2.61 U/);
   assert.match(rows[1],/平仓价差上限 35 U/);
   assert.match(f.element('inventory-tables').innerHTML,/当前需收窄/);
+});
+test('moving-spread lot tooltips distinguish tracking, activation and timeout',()=>{
+  const f=fixture(),v=f.payload.view;
+  v.snapshot.config.moving_spread=true;
+  v.profit_accounting={lots:[
+    {lot_id:'b',take_profit_contraction:'5',exit_spread_ceiling:'5.2',trailing_rebound_spread:'3.21'},
+    {lot_id:'a',take_profit_contraction:'7',exit_spread_ceiling:'0.61',trailing_rebound_spread:null}
+  ]};
+  f.render();
+  const rows=f.element('lots').innerHTML.split('</tr>');
+  assert.match(rows[0],/降至 0.61 U 时启动移动止盈/);
+  assert.match(rows[1],/反弹到 3.21 U 且收窄至少 5.00 U/);
+  v.profit_accounting.lots[0].trailing_rebound_spread=null;
+  f.render();
+  assert.match(f.element('lots').innerHTML,/平仓价差上限 5.2 U/);
+  assert.doesNotMatch(f.element('inventory-tables').innerHTML,/线性降低/);
 });

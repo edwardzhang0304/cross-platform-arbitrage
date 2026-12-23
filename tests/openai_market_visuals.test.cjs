@@ -29,9 +29,11 @@ function fixture({width=1300,height=245,zoom=1,left=40,top=20}={}) {
   global.document={createElementNS:(_,tag)=>new Element(tag)};
   const root=new Element('div'),status=new Element('p'),hover=new Element('p'),entry=new Element('button'),exit=new Element('button');
   const caption=new Element('p'),buttons=Object.fromEntries(Object.keys(periods).map(k=>[k,new Element('button')]));
+  const direction=new Element('span'),label=new Element('span'),spread=new Element('strong');
   Object.defineProperty(root,'clientWidth',{get:()=>viewport.width});
   Object.defineProperty(root,'clientHeight',{get:()=>viewport.height});
   const get=id=>id.startsWith('comparison-period-')?buttons[id.split('-').pop()]:({'comparison-candles':root,'comparison-chart-status':status,'comparison-chart-hover':hover,'comparison-chart-caption':caption,
+    'comparison-direction':direction,'comparison-spread-label':label,'comparison-spread':spread,
     'comparison-chart-entry':entry,'comparison-chart-exit':exit})[id];
   const start=START+48*FIVE;
   const payload={status:{started_ms:START,observed_ms:NOW},chart_points:[point(start+1000,7),point(start+150000,9),point(start+299000,8),point(NOW,10)]};
@@ -39,7 +41,7 @@ function fixture({width=1300,height=245,zoom=1,left=40,top=20}={}) {
   const cursor=()=>root.children[0].children.find(n=>n.attrs['pointer-events']==='none');
   const move=(x,y=120)=>{const {s,tx,ty}=matrix();root.dispatch('pointermove',{clientX:x*s+tx,clientY:y*s+ty});};
   const candleNodes=()=>root.children[0].children.filter(n=>n.attrs['data-candle']);
-  return {root,status,hover,entry,exit,payload,render,cursor,move,viewport,candleNodes,buttons,caption};
+  return {root,status,hover,entry,exit,payload,render,cursor,move,viewport,candleNodes,buttons,caption,direction,label,spread};
 }
 const near=(actual,expected)=>assert.ok(Math.abs(Number(actual)-expected)<1e-8,`${actual} != ${expected}`);
 
@@ -189,6 +191,58 @@ test('stale Entropy remains visible while fresh Lighter is labeled independently
   assert.equal(root.children[1].children[3].className,'quote-state quote-stale');
   assert.match(root.children[1].children[3].title,/最近盘口/);
   assert(quoteRows(payload,now,false).every(q=>!q.fresh));
+});
+
+test('the chart header follows fresh top quotes, direction and the selected spread across all periods',()=>{
+  for(const reverse of [false,true]){
+    const f=fixture();
+    f.payload.available=true;
+    f.payload.status.running=true;
+    const books=f.payload.status.books=[1525.01,1492.23].map(price=>({
+      connected:true,received_ms:NOW,bid:{price:String(price)},ask:{price:String(price+.2)}}));
+    if(reverse)books.reverse();
+    f.render();
+    for(const period of Object.keys(periods)){
+      f.buttons[period].dispatch('click');
+      assert.equal(f.direction.textContent,reverse?'空 Entropy / 多 Lighter':'空 Lighter / 多 Entropy');
+      f.entry.dispatch('click');
+      assert.equal(f.label.textContent,'开仓价差 · Bid−Ask');
+      assert.equal(f.spread.textContent,'32.5800');
+      f.exit.dispatch('click');
+      assert.equal(f.label.textContent,'平仓价差 · Ask−Bid');
+      assert.equal(f.spread.textContent,'32.9800');
+      assert(!f.root.children[0].children.some(n=>n.tag==='text'&&/空 |开仓价差|平仓价差/.test(n.textContent)));
+    }
+    books[0].connected=false;f.render();assert.equal(f.spread.textContent,'—');
+    books[0].connected=true;books[0].received_ms-=5000;
+    f.render();assert.equal(f.spread.textContent,'—');
+    books[0].received_ms=NOW;books[0].ask.price='1';
+    f.render();assert.equal(f.spread.textContent,'—');
+    f.payload.status.books=[];f.render();assert.equal(f.spread.textContent,'—');
+  }
+});
+
+test('a market crossover preserves both signed spreads for the held direction, then switches when flat',()=>{
+  for(const reverse of [false,true]){
+    const f=fixture();
+    const s=f.payload.snapshot={lots:[{units:1}],direction:reverse?'lighter_short':'lighter_long'};
+    f.payload.available=true;
+    f.payload.status.running=true;
+    const books=f.payload.status.books=[110,100].map(price=>({
+      connected:true,received_ms:NOW,bid:{price},ask:{price:price+1}}));
+    if(reverse)books.reverse();
+    f.render();
+    assert.equal(f.direction.textContent,reverse?'空 Lighter / 多 Entropy':'空 Entropy / 多 Lighter');
+    assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'shortL':'shortE');
+    assert.equal(f.spread.textContent,'-11.0000');
+    f.exit.dispatch('click');
+    assert.equal(f.spread.textContent,'-9.0000');
+    assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'closeL':'closeE');
+    s.lots=[];f.render();
+    assert.equal(f.direction.textContent,reverse?'空 Entropy / 多 Lighter':'空 Lighter / 多 Entropy');
+    assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'closeE':'closeL');
+    assert.equal(f.spread.textContent,'11.0000');
+  }
 });
 
 test('chart keeps missing latest quotes silent and still renders available history',()=>{

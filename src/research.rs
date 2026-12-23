@@ -1,6 +1,7 @@
 //! Passive OPENAI archive. The archive worker owns its own SQLite connection,
 //! clock and directory. It never submits orders, requests network data, opens
 //! a trading ledger or waits for a market-feed lock.
+mod opportunities;
 mod series;
 #[cfg(test)]
 mod tests;
@@ -207,11 +208,13 @@ impl Archive {
 #[derive(Default)]
 struct Published {
     chart: Option<Arc<Value>>,
+    opportunities: Option<Arc<opportunities::History>>,
     last_ms: u64,
     phase: &'static str,
 }
 static CACHE: RwLock<Published> = RwLock::new(Published {
     chart: None,
+    opportunities: None,
     last_ms: 0,
     phase: "idle",
 });
@@ -221,6 +224,13 @@ static PATH: OnceLock<PathBuf> = OnceLock::new();
 pub fn candles() -> Value {
     let chart = CACHE.read().ok().and_then(|c| c.chart.clone());
     chart.map(|c| (*c).clone()).unwrap_or(Value::Null)
+}
+
+/// Both inputs have already been computed independently by the archive and
+/// accounting workers. No database or market access on the status path.
+pub fn opportunities(profit: &crate::openai_inventory::accounting::NetProfitAccounting, now: u64) -> Value {
+    let history = CACHE.try_read().ok().and_then(|c| c.opportunities.clone());
+    history.map_or_else(|| json!({"days":[]}), |h| h.report(profit, now))
 }
 
 pub fn status() -> Value {
@@ -234,11 +244,16 @@ pub fn status() -> Value {
 }
 
 fn publish(phase: &'static str, snapshot: Option<(&Archive, u64)>) {
-    let update = snapshot.map(|(a, now)| (Arc::new(a.series.json(now)), a.last_ms));
+    let update = snapshot.map(|(a, now)| (
+        Arc::new(a.series.json(now)),
+        Arc::new(opportunities::History::build(&a.series, now)),
+        a.last_ms,
+    ));
     if let Ok(mut state) = CACHE.write() {
         state.phase = phase;
-        if let Some((chart, last)) = update {
+        if let Some((chart, opportunities, last)) = update {
             state.chart = Some(chart);
+            state.opportunities = Some(opportunities);
             state.last_ms = last;
         }
     }

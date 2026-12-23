@@ -8,6 +8,7 @@ const NOW:u64=20*DAY;
 
 pub(super) fn seed(market:MarketPair,scale:u32,reverse:bool,age:u64)->Snapshot {
     let mut c=crate::profiles::paper_config(market).unwrap();c.set_initial_capital(scale).unwrap();
+    c.moving_spread = false; // Legacy ledger fixture before rule migration.
     c.fee_lighter=Decimal::ZERO;c.fee_entropy=Decimal::ZERO;c.execution_slippage_bps=Decimal::ZERO;
     let mut s=Snapshot::new(c).unwrap();
     s.direction=if reverse {Direction::LighterLong}else{Direction::LighterShort};

@@ -24,6 +24,7 @@ pub mod live;
 pub mod bootstrap_diagnostics;
 pub mod live_orphan;
 pub mod model;
+pub mod moving;
 pub mod rules_upgrade;
 pub mod service;
 mod manual_recovery;

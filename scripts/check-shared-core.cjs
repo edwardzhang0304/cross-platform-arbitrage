@@ -34,6 +34,9 @@ function checkArchitecture() {
   const anth=strategyParameters(JSON.parse(read('config/strategy.anth.example.json')));
   assert.equal(openai.entry_slippage_bps,'4');
   assert.equal(anth.entry_slippage_bps??anth.execution_slippage_bps,'1');
+  assert.equal(openai.moving_spread,true);
+  assert.equal(anth.moving_spread??false,false);
+  delete openai.moving_spread;delete anth.moving_spread;
   delete openai.entry_slippage_bps;delete anth.entry_slippage_bps;
   assert.deepEqual(openai,anth);
   return coreHash();

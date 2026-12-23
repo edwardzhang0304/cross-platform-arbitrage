@@ -73,6 +73,7 @@ pub fn reference_mean_for(s: &Snapshot, now: u64, direction: Direction) -> Optio
 /// Opening rules and the monitor use exactly the same raw Bid−Ask history.
 /// Historical non-accumulation policies retain their original midpoint rules.
 pub fn entry_reference_mean_for(s: &Snapshot, now: u64, direction: Direction) -> Option<Decimal> {
+    if s.config.moving_spread { return None; }
     if s.config.accumulation.is_some() {
         s.entry_mean.mean(now, s.config.mean_window_ms, direction)
     } else {
@@ -81,6 +82,7 @@ pub fn entry_reference_mean_for(s: &Snapshot, now: u64, direction: Direction) ->
 }
 
 pub fn entry_sampling_progress(s: &Snapshot, now: u64) -> SamplingProgress {
+    if s.config.moving_spread { return moving::progress(s, now); }
     if s.config.accumulation.is_some() {
         s.entry_mean.progress(now, s.config.mean_window_ms)
     } else {
@@ -89,7 +91,9 @@ pub fn entry_sampling_progress(s: &Snapshot, now: u64) -> SamplingProgress {
 }
 
 pub fn observe_entry_mean(s: &mut Snapshot, books: &[Book; 2], now: u64) -> bool {
-    s.entry_mean.observe(books, now, s.config.book_max_age_ms, s.config.mean_window_ms)
+    let sampled = s.entry_mean.observe(books, now, s.config.book_max_age_ms, s.config.mean_window_ms);
+    if sampled && s.config.moving_spread { moving::observe(s, books, now); }
+    sampled
 }
 
 fn sample_due(s: &Snapshot, now: u64) -> bool {
@@ -321,6 +325,21 @@ pub(super) fn risk_check_at(
 fn timed_entry_candidates(s: &mut Snapshot, books: &[Book; 2], accounts: &[AccountEvidence; 2],
     now: u64, direction: Direction, mean: Decimal) -> Result<[Option<(usize, i64)>; 2]> {
     let entry = direction.top_entry(books);
+    if s.config.moving_spread {
+        if entry < s.config.entry_threshold(Decimal::ZERO) { return Ok([None; 2]); }
+        let qty = s.config.common_units(s.config.group_notional,
+            (books[0].mid().unwrap() + books[1].mid().unwrap()) / Decimal::TWO)?;
+        let quote = execution::entry_quote(s, books, direction, qty, now, true)?;
+        let Some(level) = moving::candidate(s, books, now, direction, qty, quote.spread)
+            else { return Ok([None; 2]); };
+        let original = s.direction;
+        s.direction = direction;
+        let risk = risk_check_at(s, books, accounts, now, qty, Action::Open, quote.tier);
+        s.direction = original;
+        risk?;
+        // Confirm a single winner. A change of priority also restarts the timer.
+        return Ok([Some((level,qty)), None]);
+    }
     let threshold = s.config.entry_threshold(mean);
     let armed = if direction == Direction::LighterLong { &mut s.first_armed } else { &mut s.reverse_first_armed };
     if entry < threshold { *armed = true; }
@@ -472,7 +491,8 @@ fn evaluate_inner(
     let exit_means = [mean, warm.then(|| reference_mean_for(s, now, Direction::LighterShort)).flatten()];
     let entry_progress = entry_sampling_progress(s, now);
     let means = [Direction::LighterLong, Direction::LighterShort].map(|d|
-        entry_progress.ready.then(|| entry_reference_mean_for(s, now, d)).flatten());
+        entry_progress.ready.then(|| if s.config.moving_spread { Some(Decimal::ZERO) }
+            else { entry_reference_mean_for(s, now, d) }).flatten());
     let sampled = sample_due(s, now);
     if sampled {
         s.samples.push_back((now, mid));
@@ -483,6 +503,9 @@ fn evaluate_inner(
         s.previous_reverse_signal = means[1].map(|m| (now, Direction::LighterShort.top_entry(books), m));
     }
     if s.config.decision_ms.is_some() {
+        if s.config.moving_spread && s.decision_observation.is_some_and(|(t,_)|now.saturating_sub(t)>2_000) {
+            clear_entry_confirmation(s);
+        }
         s.decision_observation = Some((now, books.each_ref().map(|b| b.received_ms)));
     }
     // A new opening MA warming up must not prevent profit-taking on existing lots.
@@ -495,10 +518,8 @@ fn evaluate_inner(
             Status::Warming
         };
         let progress = if s.config.accumulation.is_some() { entry_progress } else { progress };
-        s.reason = format!(
-            "warming trailing mean: coverage {} / {} ms",
-            progress.covered_ms, progress.required_ms
-        );
+        let reference = if s.config.moving_spread { "opening peak" } else { "trailing mean" };
+        s.reason = format!("warming {reference}: coverage {} / {} ms", progress.covered_ms, progress.required_ms);
         return Ok(None);
     }
     let mean = exit_means[s.direction.long()].unwrap_or(mid * Decimal::from(s.direction.sign()));
@@ -513,6 +534,9 @@ fn evaluate_inner(
     if held > 0 {
         if s.config.exit_policy == ExitPolicy::PerGroup && !s.close_requested {
             let previous = std::mem::take(&mut s.previous_group_exit);
+            if s.config.moving_spread {
+                trailing_exit::observe(s, books, now)?;
+            }
             if funding_ready {
                 // All price trials share one observation. A wider guard cannot
                 // count as the second confirmation of a tighter one.
@@ -537,6 +561,13 @@ fn evaluate_inner(
                         Ok(confirmed)
                     },
                 )?;
+                // If a reservation is discarded or only partially filled, the
+                // next trailing exit needs a new pair of observations.
+                if s.config.moving_spread {
+                    for allocation in &close_allocations {
+                        current.remove(&allocation.lot_id);
+                    }
+                }
                 s.previous_group_exit = current;
             }
             if let Some(first) = close_allocations.first() {
@@ -646,6 +677,10 @@ fn evaluate_inner(
     let Some((action, level, qty)) = action else {
         s.reason = if s.entry_margin_block.is_some() { entry_margin::BLOCK_MESSAGE } else if let Some(p) = s.automatic_entry_pause.as_ref().filter(|_| !s.paused) { &p.reason } else if waiting {
             &s.entry_funding_wait.as_ref().unwrap().reason
+        } else if funding_ready && s.config.moving_spread && held == 0 && now < s.moving.flat_until_ms {
+            "waiting for post-close cooldown"
+        } else if funding_ready && s.config.moving_spread && held > 0 && s.moving.trend(now,s.direction).is_none() {
+            "collecting four-hour trend for additions"
         } else if funding_ready {
             "waiting for executable spread"
         } else {
@@ -656,9 +691,13 @@ fn evaluate_inner(
     };
     let mean = means[s.direction.long()].unwrap_or(mid * Decimal::from(s.direction.sign()));
     let mut entry_slippage_bps = None;
+    let mut min_entry_spread = None;
     if action == Action::Open {
         let protected = execution::entry_quote(s, books, s.direction, qty, now, true);
-        let required = s.required_entry_spread(mean,level);
+        let required = if s.config.moving_spread {
+            moving::required(s,s.direction,now,level).ok_or_else(||anyhow::anyhow!("expired entry reference"))?
+        } else { s.required_entry_spread(mean, level) };
+        min_entry_spread = Some(required);
         match protected {
             Ok(quote) if quote.spread >= required => { entry_slippage_bps = quote.tier; }
             Ok(_) => {
@@ -698,11 +737,7 @@ fn evaluate_inner(
         } else {
             Venue::Lighter
         },
-        min_entry_spread: if action == Action::Open {
-            Some(s.required_entry_spread(mean,level))
-        } else {
-            None
-        },
+        min_entry_spread,
         unwind_hedge: None,
         unwind_hedge_terminal: false,
         quote_wait_started_ms: None,
@@ -732,12 +767,15 @@ fn evaluate_inner(
     }))
 }
 
+#[path = "trailing_exit.rs"]
+pub(super) mod trailing_exit;
+
 pub const PROFIT_DECAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Current accumulation policy: each durable lot independently relaxes its
-/// contraction target from half its entry spread to 5 over 24 elapsed hours.
-/// A backwards clock never makes a lot older; after day one the floor holds.
+/// For a moving exit the first threshold arms tracking. Legacy positions
+/// without this policy retain the age-dependent contraction target.
 pub fn group_profit_target(config: &InventoryConfig, lot: &Lot, now: u64) -> Decimal {
+    if config.moving_spread { return trailing_exit::unarmed_target(lot, now); }
     if config.accumulation.is_none() { return config.group_take_profit; }
     let floor = Decimal::from(5);
     let initial = (lot.entry_spread / Decimal::TWO).max(floor);
@@ -907,6 +945,13 @@ fn select_close_batch_at(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAll
 pub fn refresh_unsent_close_batch(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
     let Some(op) = &s.pending else { return Ok(false); };
     if op.action != Action::Close || op.first.is_some() || op.close_allocations.is_empty() { return Ok(false); }
+    // A fresh book can make a new low between the second confirmation and
+    // first dispatch. Capture it before repricing. Never mutate a sent order.
+    if s.config.moving_spread {
+        for book in books { book.validate(now, s.config.book_max_age_ms)?; }
+        trailing_exit::observe(s, books, now)?;
+    }
+    let op = s.pending.as_ref().unwrap();
     let dynamic = dynamic_profit(s) && op.profit_slippage_bps.is_some();
     let (selected, guard) = plan_profit_exit(s, books, now, dynamic, |_, _| Ok(op.close_allocations.clone()))?;
     if selected == op.close_allocations && guard == op.profit_slippage_bps { return Ok(false); }
@@ -979,10 +1024,12 @@ fn shared_profit_exit_with_funding(s: &Snapshot, lot: Option<&Lot>, books: &[Boo
         lot.map(|l| funding.slice(l,qty)).transpose()?.unwrap_or(Decimal::ZERO)
     } else { Decimal::ZERO };
     let net=opening-s.config.quantity(qty)*exit_spread-fees+settled;
-    let target_met = lot.is_none_or(|lot| {
-        let target=group_profit_target(&s.config,lot,now);
-        lot.entry_spread-exit_spread>=target
-    });
+    let target_met = match lot {
+        None => true,
+        Some(lot) if s.config.moving_spread =>
+            trailing_exit::eligible(s, lot, books, qty, exit_spread, now)?,
+        Some(lot) => lot.entry_spread-exit_spread >= group_profit_target(&s.config, lot, now),
+    };
     // Accumulation replaces the MA exit only for individual lots. A round still
     // uses its original mean/positive-net gate, including every subsequent slice.
     Ok(((lot.is_some() && s.config.accumulation.is_some()) || exit_spread<=mean)

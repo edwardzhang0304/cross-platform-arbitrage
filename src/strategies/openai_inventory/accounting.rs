@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 fn key(f: &Funding) -> String { format!("{:?}:{}", f.venue, f.id) }
 
@@ -41,13 +42,19 @@ pub struct LotNetProfit {
     pub remaining_funding: Option<Decimal>,
     /// Open-position estimate after entry costs, close fees/protection and remaining funding.
     pub estimated_exit_net: Option<Decimal>,
-    /// Required contraction for this group's age; not a cash profit amount.
+    /// Required contraction for this group's current stage, in spread units.
     pub take_profit_contraction: Option<Decimal>,
     pub exit_spread_ceiling: Option<Decimal>,
+    /// A tracked lot must also see its executable spread rebound to this value.
+    pub trailing_rebound_spread: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NetProfitAccounting {
+    /// Monitoring only. Completed profitable pairs sorted by completion time,
+    /// indexed by short venue. The server never serializes the fill index.
+    #[serde(skip)]
+    pub profitable_closes: Option<Arc<[Vec<u64>; 2]>>,
     /// Completed paired-close portions, using actual fills/fees and their settled funding.
     /// None when the ledger cannot establish the full attribution; excludes open exposure.
     pub closed_net_profit: Option<Decimal>,
@@ -132,26 +139,42 @@ impl CloseHistory {
         self.portions.entry(lot.to_owned()).or_default().entry(operation.to_owned()).or_default()
     }
 
-    fn by_day(mut self, groups: &BTreeMap<String, [Bucket; 2]>) -> Option<BTreeMap<u64, Decimal>> {
+    fn by_day(mut self, groups: &BTreeMap<String, [Bucket; 2]>)
+        -> Option<(BTreeMap<u64, Decimal>, [Vec<u64>; 2])> {
+        let mut exits = BTreeMap::<String, (usize, u64, Decimal)>::new();
         for (id, operations) in self.portions {
             let buckets = groups.get(&id)?;
             let original = Decimal::from(buckets[0].opening_units.abs());
             if original.is_zero() { return None; }
             let opening = buckets[0].opening_cash + buckets[1].opening_cash;
-            let mut portions: Vec<_> = operations.into_values().collect();
-            portions.sort_by_key(|p| p.completed_ms);
+            let short = usize::from(buckets[0].opening_units > 0);
+            let mut portions: Vec<_> = operations.into_iter().collect();
+            portions.sort_by_key(|(_, p)| p.completed_ms);
             let mut closed = 0;
             let mut allocated = Decimal::ZERO;
-            for p in portions {
+            for (operation, p) in portions {
                 if p.units[0] <= 0 || p.units[0] != p.units[1] || p.completed_ms == 0 { return None; }
                 closed += p.units[0];
                 // Use cumulative shares so rounding never charges entry costs twice.
                 let share = opening * Decimal::from(closed) / original;
-                *self.days.entry(beijing_day(p.completed_ms)).or_default() += p.cash + (share - allocated);
+                let net = p.cash + (share - allocated);
+                *self.days.entry(beijing_day(p.completed_ms)).or_default() += net;
+                // Emergency allocations have an empty operation key. One
+                // ordinary batch gets one timestamp, even if it spans slots.
+                if !operation.is_empty() {
+                    let e = exits.entry(operation).or_insert((short, 0, Decimal::ZERO));
+                    e.1 = e.1.max(p.completed_ms);
+                    e.2 += net;
+                }
                 allocated = share;
             }
         }
-        Some(self.days)
+        let mut profitable = [Vec::new(), Vec::new()];
+        for (short, completed, net) in exits.into_values() {
+            if net > Decimal::ZERO { profitable[short].push(completed); }
+        }
+        for times in &mut profitable { times.sort_unstable(); }
+        Some((self.days, profitable))
     }
 }
 
@@ -476,6 +499,7 @@ pub struct AccountingCache {
     attribution: Attribution,
     closed: Option<Decimal>,
     days: Option<BTreeMap<u64, Decimal>>,
+    profitable_closes: Option<Arc<[Vec<u64>; 2]>>,
 }
 impl AccountingCache {
     pub fn report(&mut self, s: &Snapshot, books: &[Book; 2], now: u64) -> NetProfitAccounting {
@@ -490,11 +514,13 @@ impl AccountingCache {
             self.attribution = attribute(s);
             self.closed = closed_net_profit(s, &self.attribution);
             let history = self.attribution.history.take();
-            self.days = self.closed.and_then(|_| history?.by_day(&self.attribution.groups));
+            let summary = self.closed.and_then(|_| history?.by_day(&self.attribution.groups));
+            (self.days, self.profitable_closes) = summary.map(|(days, exits)| (days, Arc::new(exits))).unzip();
             self.key = Some(key);
         }
         let a = &self.attribution;
         NetProfitAccounting {
+            profitable_closes: self.profitable_closes.clone(),
             closed_net_profit: self.closed,
             daily_profit: self.days.as_ref().map(|days| DailyProfit::window(days, now)),
             settled_funding: s.positions.iter().map(|p| p.funding).sum(),
@@ -504,10 +530,14 @@ impl AccountingCache {
                 let b = a.groups.get(&lot.id);
                 let total = a.complete.then(|| b.map_or(Decimal::ZERO, |b| b.iter().map(|x| x.total).sum()));
                 let remaining = a.complete.then(|| b.map_or(Decimal::ZERO, |b| b.iter().map(|x| x.remaining).sum()));
-                let target = (s.config.exit_policy == ExitPolicy::PerGroup).then(||
-                    strategy::group_profit_target(&s.config, lot, now));
+                let rebound = strategy::trailing_exit::rebound_spread(s, lot);
+                let target = (s.config.exit_policy == ExitPolicy::PerGroup).then(|| {
+                    if rebound.is_some() { strategy::trailing_exit::FLOOR }
+                    else { strategy::group_profit_target(&s.config, lot, now) }
+                });
                 LotNetProfit { lot_id: lot.id.clone(), settled_funding: total, remaining_funding: remaining,
                     take_profit_contraction: target, exit_spread_ceiling: target.map(|t| lot.entry_spread - t),
+                    trailing_rebound_spread: rebound,
                     estimated_exit_net: remaining.and_then(|funding| estimate_lot(s, lot, books, now, funding).ok()) }
             }).collect(),
         }

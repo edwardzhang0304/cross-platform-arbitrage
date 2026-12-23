@@ -428,6 +428,10 @@ pub struct LossStop {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub moving: super::moving::MovingState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trailing_lows: BTreeMap<String, Decimal>,
     /// Keep the old rules frozen until an inherited close has been reconciled.
     #[serde(default)]
     pub deferred_rules_recovery: bool,
@@ -615,6 +619,8 @@ impl Snapshot {
         config.validate()?;
         Ok(Self {
             live_orphan: None,
+            moving: Default::default(),
+            trailing_lows: BTreeMap::new(),
             time_adds_used: 0,
             time_add_lot_ids: Self::uses_time_slots(&config).then(BTreeSet::new),
             last_open_completed: None,
@@ -871,9 +877,12 @@ impl Snapshot {
                 opened_ms: now,
                 entry_spread: spread,
             });
+            if self.config.moving_spread { self.moving.opened(op.level); }
             if let Some(armed)=self.armed.get_mut(op.level) { *armed=false; }
             if let Some(rules) = &self.config.accumulation {
-                if op.level >= self.config.max_groups {
+                if self.config.moving_spread && super::moving::is_zone(op.level) {
+                    // Independent range fills affect the holding cap and 4h clock only.
+                } else if op.level >= self.config.max_groups {
                     self.time_adds_used += 1;
                     if Self::uses_time_slots(&self.config) {
                         self.time_add_lot_ids.get_or_insert_with(BTreeSet::new).insert(op.id);
@@ -918,6 +927,11 @@ impl Snapshot {
                 left -= take;
                 actual.push(CloseAllocation { lot_id: lot.id.clone(), units: take });
                 if lot.units == 0 && take > 0 {
+                    self.trailing_lows.remove(&lot.id);
+                    if self.config.moving_spread && super::moving::is_zone(lot.level)
+                        && !self.close_requested && self.loss_stop.is_none() {
+                        self.moving.closed(lot.entry_spread, self.config.max_groups);
+                    }
                     if lot.level >= self.config.max_groups && Self::uses_time_slots(&self.config)
                         && self.time_add_lot_ids.as_mut().is_some_and(|ids| ids.remove(&lot.id)) {
                         self.time_adds_used = self.time_adds_used.saturating_sub(1);
@@ -929,6 +943,7 @@ impl Snapshot {
                     break;
                 }
             }
+            if self.config.moving_spread && !actual.is_empty() { self.moving.reset_highs(); }
             self.closed_lot_allocations.insert(op.id.clone(), actual);
             self.lots.retain(|x| x.units > 0);
             self.previous_group_exit.retain(|id, _| self.lots.iter().any(|l| &l.id == id));
@@ -949,6 +964,8 @@ impl Snapshot {
             self.anchor = None;
             self.armed.fill(true);
             if op.action == Action::Close && op.first_filled > 0 {
+                if self.config.moving_spread { self.moving.end_round(now); }
+                self.trailing_lows.clear();
                 if self.direction == Direction::LighterLong { self.first_armed = false; }
                 else { self.reverse_first_armed = false; }
             }

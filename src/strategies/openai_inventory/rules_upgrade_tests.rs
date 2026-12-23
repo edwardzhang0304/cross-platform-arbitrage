@@ -27,6 +27,7 @@ fn legacy_rules_snapshot(market: MarketPair, reverse: bool, mode: Mode) -> Snaps
 fn half_hour_rules_snapshot(market: MarketPair, reverse: bool, mode: Mode) -> Snapshot {
     let mut s = legacy_rules_snapshot(market, reverse, mode);
     s.config = rules_upgrade::current_config(&s.config).unwrap();
+    s.config.moving_spread = false;
     s.config.accumulation.as_mut().unwrap().interval_ms = 1_800_000;
     s.config.grid_spacing = GridSpacing::Fixed;
     // A slot may already have re-armed while its older lot still exists.
@@ -44,7 +45,9 @@ fn rc36_upgrade_preserves_execution_guards_and_money_for_both_account_sizes() {
         let desired=rules_upgrade::current_config(&s.config).unwrap();
         assert_eq!(desired.entry_slippage(),d(if market==MarketPair::Openai {4}else{1}));
         assert_eq!(desired.execution_slippage_bps,s.config.execution_slippage_bps);
-        let mut expected=s.config.clone();if market==MarketPair::Openai {expected.entry_slippage_bps=Some(d(4));}
+        let mut expected=s.config.clone();if market==MarketPair::Openai {
+            expected.entry_slippage_bps=Some(d(4));expected.moving_spread=true;
+        }
         expected.grid_spacing=GridSpacing::CappedDoubling;
         expected.accumulation.as_mut().unwrap().interval_ms=CURRENT_TIME_ADD_INTERVAL_MS;
         assert_eq!(desired,expected);
@@ -58,6 +61,50 @@ fn rc36_upgrade_preserves_execution_guards_and_money_for_both_account_sizes() {
 }
 
 #[test]
+fn rc47_upgrade_preserves_open_lots_owned_quota_and_rebased_clock_without_new_fields() {
+    for mode in [Mode::Live, Mode::Paper] {
+        let mut old = half_hour_rules_snapshot(MarketPair::Openai, true, mode);
+        old.config.grid_spacing = GridSpacing::CappedDoubling;
+        old.config.accumulation.as_mut().unwrap().interval_ms = 14_400_000;
+        old.config.set_initial_capital(10).unwrap();
+        old.armed[0] = false;
+        old.entry_high_water = Some(d(65));
+        old.last_open_completed = Some((1_000_000, d(65)));
+        old.time_add_rebased_ms = Some(1_200_000);
+        old.time_adds_used = 1;
+        old.time_add_lot_ids = Some(["old-4".to_owned()].into_iter().collect());
+        old.lots[4].level = old.config.max_groups;
+        for (lot, spread) in old.lots.iter_mut().zip([10, 15, 25, 45, 45]) {
+            lot.entry_spread = d(spread);
+            lot.entry_net_spread = Some(d(spread) - Decimal::new(1, 2));
+        }
+        // An actual rc47 snapshot predates both the new config flag and observation state.
+        let mut json = serde_json::to_value(&old).unwrap();
+        json.as_object_mut().unwrap().remove("moving");
+        assert!(json["config"].get("moving_spread").is_none() && json.get("trailing_lows").is_none());
+        let mut s: Snapshot = serde_json::from_value(json).unwrap();
+        let desired = rules_upgrade::current_config(&s.config).unwrap();
+        let mut expected = old.config.clone();
+        expected.moving_spread = true;
+        assert_eq!(desired, expected);
+        assert!(rules_upgrade::migrate_snapshot(&mut s, &desired).unwrap());
+        assert_eq!(s.config, expected);
+        assert_eq!(serde_json::to_value(&s.lots).unwrap(), serde_json::to_value(&old.lots).unwrap());
+        assert_eq!(s.time_add_lot_ids, old.time_add_lot_ids);
+        assert_eq!(s.time_adds_used, 1);
+        assert_eq!(s.armed, old.armed);
+        assert_eq!(s.entry_high_water, old.entry_high_water);
+        assert_eq!(s.last_open_completed, old.last_open_completed);
+        assert!(!s.time_add_ready(1_200_000 + 14_400_000 - 1));
+        assert!(s.time_add_ready(1_200_000 + 14_400_000));
+        assert!(s.trailing_lows.is_empty());
+        assert_eq!(s.status, Status::Stopped);
+        assert_eq!(s.entry_attempts_remaining, Some(0));
+        assert!(!rules_upgrade::migrate_snapshot(&mut s, &desired).unwrap());
+    }
+}
+
+#[test]
 fn old_stage_upgrade_preserves_money_quota_and_completion_clock() {
     for market in [MarketPair::Openai, MarketPair::Anth] {
         for reverse in [false, true] { for mode in [Mode::Paper, Mode::Live] {
@@ -67,6 +114,7 @@ fn old_stage_upgrade_preserves_money_quota_and_completion_clock() {
                 let before = serde_json::to_value(&s).unwrap();
                 let desired = rules_upgrade::current_config(&s.config).unwrap();
                 let mut expected_config = s.config.clone();
+                expected_config.moving_spread = market == MarketPair::Openai;
                 expected_config.accumulation.as_mut().unwrap().interval_ms = CURRENT_TIME_ADD_INTERVAL_MS;
                 expected_config.grid_spacing = GridSpacing::CappedDoubling;
                 assert_eq!(desired, expected_config);
@@ -108,6 +156,7 @@ fn rule_upgrade_preserves_money_inventory_and_used_quota_for_both_markets_and_mo
             let before=serde_json::to_value(&s).unwrap();
             let desired=rules_upgrade::current_config(&s.config).unwrap();
             assert_eq!(desired.grid,d(5));
+            assert_eq!(desired.moving_spread,market==MarketPair::Openai);
             let r=desired.accumulation.as_ref().unwrap();
             assert_eq!((r.interval_ms,r.max_time_adds,r.quota_scope),(CURRENT_TIME_ADD_INTERVAL_MS,5,TimeAddQuotaScope::GridStage));
             assert!(rules_upgrade::migrate_snapshot(&mut s,&desired).unwrap());
@@ -156,31 +205,52 @@ fn rule_upgrade_rejects_running_unpaired_pending_and_changed_identity_without_mu
 }
 
 #[test]
-fn migrated_inventory_uses_new_grid_and_half_hourly_gate_before_granting_next_stage_quota() {
-    let now=4_000_000;
+fn migrated_inventory_uses_new_grid_and_four_hour_gate_before_granting_next_stage_quota() {
+    let now=4_200_000; // A five-minute boundary.
     let (mut s,mut a)=accumulation_fixture(now,false);
     s.status=Status::Stopped;s.stop_requested=true;s.paused=true;s.time_adds_used=4;
     s.config.accumulation.as_mut().unwrap().max_time_adds=5;
     s.last_open_completed=Some((now-900_000,d(10)));
     let desired=rules_upgrade::current_config(&s.config).unwrap();
-    rules_upgrade::migrate_snapshot(&mut s,&desired).unwrap();
+    assert_eq!(s.config.entry_confirmation_ms,Some(1_000));
+    assert!(rules_upgrade::migrate_snapshot(&mut s,&desired).unwrap());
+    assert!(s.config.moving_spread);
+    assert_eq!(s.config.entry_confirmation_ms,Some(5_000));
     s.status=Status::Running;s.stop_requested=false;s.paused=false;s.entry_attempts_remaining=None;
-    assert!(strategy::evaluate(&mut s,&books(now,12),&a,now).unwrap().is_none());
-    for x in &mut a{x.observed_ms=now+1000;}
-    assert!(strategy::evaluate(&mut s,&books(now+1000,12),&a,now+1000).unwrap().is_none(),"old 2U grid must not open");
-    // Leave room for the migrated 4 bps entry guard above the 15U grid threshold.
-    for x in &mut a{x.observed_ms=now+2000;}
-    assert!(strategy::evaluate(&mut s,&books(now+2000,16),&a,now+2000).unwrap().is_none());
-    for x in &mut a{x.observed_ms=now+3000;}
-    let mut op=strategy::evaluate(&mut s,&books(now+3000,16),&a,now+3000).unwrap().unwrap();
-    assert_eq!(op.level,1);
+    assert!(!s.time_add_ready(now),"the old 15-minute timer no longer qualifies");
+    let mut tick=|s:&mut Snapshot,at:u64,spread:i64| {
+        for x in &mut a{x.observed_ms=at;}
+        s.funding_synced_ms=at;
+        strategy::evaluate(s,&books(at,spread),&a,at).unwrap()
+    };
+    // Five hourly endpoints across four hours, with every intervening 5m bar.
+    // The rising trend allows grid adds but not a competing same-price entry.
+    for i in 0..=48 {
+        assert!(tick(&mut s,now+i*300_000,7+(5*i/48) as i64).is_none());
+    }
+    let t=now+49*300_000;
+    assert!(s.time_add_ready(t));
+    assert_eq!(s.moving.trend(t,s.direction),Some(moving::Trend::Rising));
+    assert!(tick(&mut s,t,13).is_none());
+    for i in 1..=6 {
+        assert!(tick(&mut s,t+i*1_000,12).is_none(),"old 2U grid must not open after a pullback");
+    }
+    // 17 -> 16 satisfies the pullback while retaining the 15U grid floor after costs.
+    assert!(tick(&mut s,t+7_000,17).is_none());
+    for i in 8..=12 {
+        assert!(tick(&mut s,t+i*1_000,16).is_none(),"must confirm for five fresh seconds");
+    }
+    let completed=t+13_000;
+    let mut op=tick(&mut s,completed,16).unwrap();
+    assert_eq!((op.action,op.level,op.min_entry_spread),(Action::Open,1,Some(d(15))));
+    assert_eq!(s.time_adds_used,4);
     op.first_filled=op.requested_units;op.hedge_filled=op.requested_units;
     op.first_terminal=true;op.hedge_terminal=true;
     op.first_value=d(116)*Decimal::from(op.requested_units);op.hedge_value=d(100)*Decimal::from(op.requested_units);
     for p in &mut s.positions{p.units+=p.units.signum()*op.requested_units;}
-    s.pending=Some(op);s.finish_operation(now+3000).unwrap();
+    s.pending=Some(op);s.finish_operation(completed).unwrap();
     assert_eq!(s.time_adds_used,0);
-    assert_eq!(s.last_open_completed,Some((now+3000,d(16))));
+    assert_eq!(s.last_open_completed,Some((completed,d(16))));
 }
 
 #[test]
@@ -212,10 +282,13 @@ fn rule_upgrade_transaction_is_locked_idempotent_and_recovers_between_ledger_and
         assert_eq!(paths.load().unwrap().unwrap().strategy,desired);
         paths.upgrade_rules(&mut settings).unwrap();
         let raw=rusqlite::Connection::open(&paths.database).unwrap();
-        let count:i64=raw.query_row("SELECT count(*) FROM events WHERE kind='rules_capped_grid_24h_v1'",[],|r|r.get(0)).unwrap();
+        let kind=if market==MarketPair::Openai {"rules_moving_spread_v1"}else{"rules_capped_grid_24h_v1"};
+        let count:i64=raw.query_row("SELECT count(*) FROM events WHERE kind=?1",[kind],|r|r.get(0)).unwrap();
         assert_eq!(count,1);
-        let event:String=raw.query_row("SELECT body FROM events WHERE kind='rules_capped_grid_24h_v1'",[],|r|r.get(0)).unwrap();
+        let event:String=raw.query_row("SELECT body FROM events WHERE kind=?1",[kind],|r|r.get(0)).unwrap();
         let event:serde_json::Value=serde_json::from_str(&event).unwrap();
+        assert_eq!(event["moving_spread"],market==MarketPair::Openai);
+        assert_eq!(event["profit_decay_ms"],serde_json::json!((market==MarketPair::Anth).then_some(strategy::PROFIT_DECAY_MS)));
         assert_eq!(event["from_interval_ms"],1_800_000);
         assert_eq!(event["to_interval_ms"],CURRENT_TIME_ADD_INTERVAL_MS);
         let body:String=raw.query_row("SELECT body FROM state WHERE id=1",[],|r|r.get(0)).unwrap();
@@ -234,6 +307,7 @@ fn rule_upgrade_transaction_is_locked_idempotent_and_recovers_between_ledger_and
 fn stopped_legacy_minimum_close(config: InventoryConfig) -> Snapshot {
     let mut s = execution::minimum_close_fixture(100_000);
     s.config = config;
+    s.config.moving_spread = false;
     s.config.grid_spacing = GridSpacing::Fixed;
     s.config.accumulation.as_mut().unwrap().interval_ms = 3_600_000;
     s.config.set_initial_capital(10).unwrap();
@@ -332,7 +406,7 @@ fn old_minimum_close_keeps_original_rules_through_unknown_retry_then_upgrades_on
         assert_eq!(load().unwrap(), desired);
         assert_eq!(load().unwrap(), desired);
         let db = rusqlite::Connection::open(&ledger).unwrap();
-        for name in ["rules_deferred_minimum_close_v1", "rules_capped_grid_24h_v1"] {
+        for name in ["rules_deferred_minimum_close_v1", "rules_moving_spread_v1"] {
             let count: i64 = db.query_row("SELECT count(*) FROM events WHERE kind=?1", [name], |r|r.get(0)).unwrap();
             assert_eq!(count, 1);
         }

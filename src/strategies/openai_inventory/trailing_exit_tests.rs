@@ -1,0 +1,205 @@
+use super::*;
+use crate::openai_inventory::profit_decay_tests::{accounts, books, seed};
+
+const NOW: u64 = 20 * 86_400_000;
+
+fn fixture(reverse: bool, age: u64) -> Snapshot {
+    let mut s = seed(MarketPair::Openai, 1, reverse, age);
+    s.config.moving_spread = true;
+    s.config.close_slice_notional = Decimal::from(150);
+    s
+}
+
+fn quotes(s: &Snapshot, spread: &str, now: u64) -> [Book; 2] {
+    let mut b = books(s, spread, now);
+    for book in &mut b {
+        book.bids[0].price += Decimal::from(1200);
+        book.asks[0].price += Decimal::from(1200);
+    }
+    b
+}
+
+fn tick(s: &mut Snapshot, spread: &str, offset: u64) -> Option<Operation> {
+    let now = NOW + offset * 1000;
+    let b = quotes(s, spread, now);
+    let a = accounts(s, now);
+    evaluate(s, &b, &a, now).unwrap()
+}
+
+#[test]
+fn exact_arm_new_low_rebound_and_two_observations_in_both_directions() {
+    for reverse in [false, true] {
+        let mut s = fixture(reverse, 0);
+        assert!(tick(&mut s, "43.001", 0).is_none());
+        assert!(s.trailing_lows.is_empty());
+        let mut reports = accounting::AccountingCache::default();
+        let r = reports.report(&s, &quotes(&s, "43.001", NOW), NOW);
+        assert_eq!(r.lots[0].take_profit_contraction, Some(ARM));
+        assert_eq!(r.lots[0].trailing_rebound_spread, None);
+        assert!(tick(&mut s, "43", 1).is_none());
+        assert_eq!(s.trailing_lows["lot-a"], Decimal::from(43));
+        assert!(tick(&mut s, "39", 2).is_none());
+        assert!(tick(&mut s, "39.999", 3).is_none());
+        assert!(tick(&mut s, "39.999", 4).is_none());
+        let r = reports.report(&s, &quotes(&s, "39.999", NOW + 4000), NOW + 4000);
+        assert_eq!(r.lots[0].take_profit_contraction, Some(FLOOR));
+        assert_eq!(r.lots[0].exit_spread_ceiling, Some(Decimal::from(45)));
+        assert_eq!(r.lots[0].trailing_rebound_spread, Some(Decimal::from(40)));
+        assert!(tick(&mut s, "40", 5).is_none());
+        assert!(tick(&mut s, "37", 6).is_none());
+        assert!(tick(&mut s, "38", 7).is_none());
+        let op = tick(&mut s, "38", 8).unwrap();
+        assert_eq!(op.action, Action::Close);
+        assert_eq!(op.close_lot_id.as_deref(), Some("lot-a"));
+    }
+}
+
+#[test]
+fn timeout_relaxes_only_unarmed_lots_including_after_restart() {
+    let mut s = fixture(false, TIMEOUT_MS - 1000);
+    assert!(tick(&mut s, "43", 0).is_none());
+    let mut s: Snapshot = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert!(tick(&mut s, "42", 1).is_none());
+    assert!(tick(&mut s, "41", 2).is_none());
+    assert!(tick(&mut s, "42", 3).is_none());
+    assert!(tick(&mut s, "42", 4).is_some());
+    let mut s = fixture(false, TIMEOUT_MS - 1000);
+    assert!(tick(&mut s, "45", 0).is_none());
+    assert!(tick(&mut s, "45", 1).is_none());
+    assert!(tick(&mut s, "45", 2).is_some());
+    assert!(s.trailing_lows.is_empty());
+    let mut s = fixture(true, TIMEOUT_MS);
+    assert!(tick(&mut s, "40", 0).is_none());
+    assert!(tick(&mut s, "39", 1).is_some());
+    assert!(s.trailing_lows.is_empty());
+}
+
+#[test]
+fn database_restart_keeps_the_low_but_needs_new_confirmations() {
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let dir = std::env::temp_dir().join(format!("trailing-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let dir = Temp(dir);
+    let path = dir.0.join("state.sqlite");
+    let mut s = fixture(false, 0);
+    assert!(tick(&mut s, "38", 0).is_none());
+    assert!(tick(&mut s, "39", 1).is_none());
+    assert!(!s.previous_group_exit.is_empty());
+    let (mut db, _) = store::Store::open(&path, &s.config).unwrap();
+    db.commit(&s, NOW+1000, "sample").unwrap();
+    drop(db);
+    let (_db, mut restored) = store::Store::open(&path, &s.config).unwrap();
+    assert_eq!(restored.trailing_lows, s.trailing_lows);
+    assert!(restored.previous_group_exit.is_empty());
+    service::complete_reconciled_recovery(&mut restored, &accounts(&s, NOW+2000)).unwrap();
+    assert!(tick(&mut restored, "39", 2).is_none());
+    assert!(tick(&mut restored, "39", 3).is_some());
+}
+
+#[test]
+fn widened_guard_does_not_create_a_rebound_or_arm_at_unprotected_prices() {
+    let mut s = fixture(false, 0);
+    s.config.execution_slippage_bps = Decimal::ONE;
+    // 1 bp on both legs costs about 0.26 per unit here.
+    assert!(tick(&mut s, "42.8", 0).is_none());
+    assert!(s.trailing_lows.is_empty());
+    assert!(tick(&mut s, "42.7", 1).is_none());
+    assert_eq!(s.trailing_lows["lot-a"], Decimal::new(427, 1));
+    // At 5 bps even a static quote would manufacture a >1U increase.
+    assert!(tick(&mut s, "42.7", 2).is_none());
+    assert!(tick(&mut s, "42.7", 3).is_none());
+    assert!(s.previous_group_exit.is_empty());
+    assert!(tick(&mut s, "43.7", 4).is_none());
+    let op = tick(&mut s, "43.7", 5).unwrap();
+    assert_eq!(op.profit_slippage_bps, Some(1));
+    s.pending = Some(op);
+    let b = quotes(&s, "38", NOW + 5000);
+    assert!(refresh_unsent_close_batch(&mut s, &b, NOW + 5000).unwrap());
+    assert_eq!(s.trailing_lows["lot-a"], Decimal::from(38));
+    assert!(!normal_exit_eligible(&s, &b, NOW + 5000).unwrap());
+}
+
+#[test]
+fn thin_first_level_cannot_arm_or_fake_an_executable_low() {
+    let mut s = fixture(false, 0);
+    s.config.execution_slippage_bps = Decimal::ONE;
+    let mut b = quotes(&s, "42.5", NOW);
+    // The top ask alone is far too small. Covering the actual slice needs
+    // 3 bps per leg and no longer leaves the required 7U.
+    b[0].asks[0].units = 1;
+    b[0].asks.push(Level { price: Decimal::new(13429, 1), units: 1000 });
+    let a = accounts(&s, NOW);
+    assert!(evaluate(&mut s, &b, &a, NOW).unwrap().is_none());
+    assert!(s.trailing_lows.is_empty());
+    let mut b = quotes(&s, "42", NOW + 1000);
+    b[0].asks[0].units = 1;
+    b[0].asks.push(Level { price: Decimal::new(13424, 1), units: 1000 });
+    let a = accounts(&s, NOW + 1000);
+    assert!(evaluate(&mut s, &b, &a, NOW + 1000).unwrap().is_none());
+    assert_eq!(s.trailing_lows["lot-a"], Decimal::new(423996, 4));
+    assert!(tick(&mut s, "43.1", 2).is_none());
+    assert!(tick(&mut s, "43.1", 3).is_none());
+    assert!(tick(&mut s, "43.4", 4).is_none());
+    assert!(tick(&mut s, "43.4", 5).is_some());
+}
+
+#[test]
+fn quote_staleness_funding_and_floor_never_disable_loss_protection() {
+    let mut s = fixture(false, 0);
+    let mut b = quotes(&s, "32", NOW);
+    b[0].received_ms -= s.config.book_max_age_ms + 1;
+    let a = accounts(&s, NOW);
+    assert!(evaluate(&mut s, &b, &a, NOW).is_err());
+    assert!(s.trailing_lows.is_empty());
+    assert!(tick(&mut s, "42", 1).is_none());
+    assert!(tick(&mut s, "45.01", 2).is_none());
+    assert!(tick(&mut s, "45.01", 3).is_none());
+    s.funding_synced_ms = 0;
+    assert!(tick(&mut s, "43", 4).is_none());
+    assert!(tick(&mut s, "43", 5).is_none());
+    s.funding_synced_ms = NOW;
+    accounting::record_funding(&mut s, Funding {
+        id: "expense".into(), venue: Venue::Entropy, amount: -Decimal::ONE, time_ms: NOW+2000,
+    }).unwrap();
+    assert!(tick(&mut s, "43", 6).is_none());
+    assert!(tick(&mut s, "43", 7).is_none());
+    s.config.max_loss_usdc = Decimal::ONE;
+    assert_eq!(tick(&mut s, "80", 8).unwrap().action, Action::Close);
+    assert!(s.loss_stop.is_some());
+}
+
+#[test]
+fn partial_close_retains_only_the_remaining_lots_low() {
+    let mut s = fixture(false, 0);
+    s.lots[0].units /= 2;
+    let mut second = s.lots[0].clone();
+    second.id = "lot-b".into();
+    second.entry_spread = Decimal::from(45);
+    second.entry_net_spread = Some(second.entry_spread);
+    second.level = 1;
+    s.lots.push(second);
+    assert!(tick(&mut s, "42", 0).is_none());
+    assert_eq!(s.trailing_lows.len(), 1);
+    assert!(tick(&mut s, "38", 1).is_none());
+    assert_eq!(s.trailing_lows.len(), 2);
+    assert!(tick(&mut s, "39", 2).is_none());
+    let mut op = tick(&mut s, "39", 3).unwrap();
+    assert_eq!(op.close_allocations.len(), 2);
+    op.first_terminal = true;
+    op.hedge_terminal = true;
+    op.first_filled = 700;
+    op.hedge_filled = 700;
+    for p in &mut s.positions { p.units = p.units.signum() * 300; }
+    s.pending = Some(op);
+    s.finish_operation(NOW+3000).unwrap();
+    assert_eq!(s.trailing_lows.len(), 1);
+    assert_eq!(s.trailing_lows["lot-b"], Decimal::from(38));
+    let mut s: Snapshot = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    clear_decision_confirmation(&mut s);
+    assert!(tick(&mut s, "37", 4).is_none());
+    assert!(tick(&mut s, "38", 5).is_none());
+    assert_eq!(tick(&mut s, "38", 6).unwrap().requested_units, 300);
+}

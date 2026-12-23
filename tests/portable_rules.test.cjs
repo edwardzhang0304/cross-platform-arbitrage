@@ -66,7 +66,11 @@ test('parameter text describes the loaded rules, including unchanged legacy acco
   assert.match(ctx.entryRulesText(newer),/网格间隔 5、10、20，之后固定20U；同价加仓至少 240 分钟，当前阶梯最多同时持有 5 组同价加仓/);
   assert.match(ctx.entryRulesText({...newer,market:'openai'}),/本阶梯每平完一组同价加仓可再用一个名额/);
   assert.match(ctx.entryRulesText({...newer,market:'anth'}),/每个网格阶段最多 5 次（网格双腿成交配平后重置）/);
-  assert.match(ctx.entryRulesText(newer),/在24小时内线性降低至5/);
+  assert.match(ctx.entryRulesText(legacy),/在24小时内线性降低至5/);
+  const moving=ctx.entryRulesText(newer);
+  assert.match(moving,/全部平仓后等待 15 分钟/);
+  assert.match(moving,/每 5 分钟判断最近 4 小时.*高点回落 1U.*收窄 7U 后跟踪低点.*反弹 1U.*满 8 小时仍未启动跟踪.*收窄 5U/);
+  assert.doesNotMatch(moving,/线性降低|MA5m/);
   assert.match(ctx.entryRulesText(legacy),/网格间隔 2U；同价加仓至少 15 分钟，整轮最多 5 次/);
   assert.equal(ctx.entryRulesText(null),'请先配置或导入账户');
   assert.match(ctx.entryRulesText({...newer,group_notional:'150',max_loss_usdc:'300'}),/每组每边保证金约 50U（持仓金额约 150U），逐仓 3 倍；亏损保护 300U/);

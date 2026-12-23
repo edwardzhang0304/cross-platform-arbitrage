@@ -25,6 +25,7 @@ fn books(direction: Direction, now: u64, spread: Decimal, tiers: [usize; 2]) -> 
 
 fn inventory(direction: Direction, held: bool) -> Snapshot {
     let mut config = crate::profiles::paper_config(MarketPair::Openai).unwrap();
+    config.moving_spread = false; // Legacy ledger fixture before rule migration.
     config.set_initial_capital(10).unwrap();
     let mut s = Snapshot::new(config).unwrap();
     s.direction = direction;

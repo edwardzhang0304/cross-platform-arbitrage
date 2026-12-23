@@ -19,6 +19,7 @@ try {
   }
   $EntryTemplate=Get-Content (Join-Path (Split-Path $Exe) 'config-templates/strategy.example.json') -Raw | ConvertFrom-Json
   $AnthTemplate=Get-Content (Join-Path (Split-Path $Exe) 'config-templates/strategy.anth.example.json') -Raw | ConvertFrom-Json
+  if ($EntryTemplate.moving_spread -isnot [bool] -or !$EntryTemplate.moving_spread -or $AnthTemplate.moving_spread) { throw 'Moving spread must be enabled for OPENAI only' }
   if ($EntryTemplate.entry_slippage_bps -ne 4 -or $EntryTemplate.execution_slippage_bps -ne 1 -or $AnthTemplate.execution_slippage_bps -ne 1 -or $null -ne $AnthTemplate.entry_slippage_bps) { throw 'Entry/close slippage templates are incorrect' }
   $ChartScript=(Invoke-WebRequest "$Base/assets/openai-market-visuals.js").Content
   if ($ChartScript.Contains('行情缺失或过期，价差暂停更新')) { throw 'Removed candle warning is still in the binary' }
@@ -56,7 +57,7 @@ try {
   if (!$ExtraMonitor.Contains($ExtraProfile.inventory_api) -or !$ExtraMonitor.Contains('quantityDecimals":4')) { throw 'New account monitor target or quantity scale incorrect' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc47升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc48升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
@@ -127,9 +128,11 @@ try {
   if (!$ExtraMonitor.Contains('research_candles') -or !$ChartSource.Contains('research_candles')) { throw 'Stored chart history is not wired to the monitor' }
   if ($ChartSource -notmatch 'data-candle' -or $ChartSource -notmatch 'function spreadAxis') { throw 'Packaged candle chart or automatic scale missing' }
   if (!$ChartSource.Contains('data-trade-marker')) { throw 'Spread candle trade markers missing' }
+  if (!$Monitor.Contains('id="comparison-direction"') -or !$Monitor.Contains('id="comparison-spread"') -or $Monitor.Contains('MA5m') -or $Monitor.Contains('真实账户 · 只读')) { throw 'Unexpected OPENAI monitor header' }
   $InventoryScript=(Invoke-WebRequest "$Base/assets/inventory-components.js").Content
   if (!$InventoryScript.Contains('window.InventoryComponents')) { throw 'Inventory component asset unavailable' }
   if (!$InventoryScript.Contains('daily-profit') -or $InventoryScript.Contains('最近成交')) { throw 'Daily profit chart missing or legacy fill table still present' }
+  if (!$InventoryScript.Contains('daily-opportunities') -or !$InventoryScript.Contains('view.opportunities') -or !$InventoryScript.Contains('未抓住')) { throw 'K-line opportunity counts unavailable' }
   if (!$InventoryScript.Contains('risk.estimated_total_pnl') -or !$InventoryScript.Contains('depth_complete') -or !$Monitor.Contains('quotes.every(q=>q.fresh)')) { throw 'Net profit estimate or quote freshness guard missing' }
   $ControlPage = (Invoke-WebRequest "$Base/").Content
   if ($ControlPage -notmatch '/api/portable') { throw 'Control page missing' }

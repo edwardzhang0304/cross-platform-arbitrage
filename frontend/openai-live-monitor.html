@@ -8,10 +8,15 @@
 <header class="brand-bar"><a id="monitor-brand" class="brand" href="/accounts"><img src="/assets/brand-glass.png" alt="" width="62" height="62"><span><strong>多平台套利</strong><small>Cross-Platform Arbitrage</small></span></a><div class="header-actions"><a id="account-management-link" class="button" href="/accounts"><i class="ph ph-users" aria-hidden="true"></i>账户管理</a><a id="control-link" class="button primary" href="/"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i>控制中心</a></div></header>
 <div class="page-heading"><div><h1>实盘监控</h1><p class="muted" id="monitor-account">OPENAI 实盘监控</p></div><nav id="account-tabs" class="account-tabs" aria-label="账户切换"><span class="muted">正在读取账户…</span></nav></div>
 <div id="monitor-error" class="connection-alert" role="alert" hidden></div>
-<section class="glass monitor-health" aria-label="账户状态"><div class="monitor-health-main"><span id="monitor-state" class="badge">读取中</span><span id="monitor-pair-status" class="muted">正在核对账户与持仓…</span></div><span id="mode-tag" class="badge">检查中</span><span id="updated">等待更新</span></section>
+<section class="glass monitor-health" aria-label="账户状态"><div class="monitor-health-main"><span id="monitor-state" class="badge">读取中</span><span id="monitor-pair-status" class="muted">正在核对账户与持仓…</span></div><span id="mode-tag" class="badge" hidden></span><span id="updated">等待更新</span></section>
 <section aria-label="收益概览"><div id="status-metrics"></div></section>
 <div id="comparison" class="market-layout">
-<section id="comparison-chart-panel" class="glass"><div class="section-heading"><div><h2><i class="ph ph-chart-bar" aria-hidden="true"></i>价差 K 线</h2><p class="muted" id="comparison-chart-caption">最近 8 小时 · 5 分钟 / 根 · 盘口第一档 · U / 份</p></div><span id="comparison-chart-note" class="badge"></span></div>
+<section id="comparison-chart-panel" class="glass"><div class="section-heading"><div><h2><i class="ph ph-chart-bar" aria-hidden="true"></i>价差 K 线</h2><p class="muted" id="comparison-chart-caption">最近 8 小时 · 5 分钟 / 根 · 盘口第一档 · U / 份</p></div>
+  <div id="comparison-chart-note" class="badge" hidden>
+    <span id="comparison-direction"></span>
+    <span><span id="comparison-spread-label"></span> <strong id="comparison-spread"></strong></span>
+  </div>
+</div>
 <div class="chart-toolbar">
   <div class="chart-periods" role="group" aria-label="K 线周期">
     <button id="comparison-period-5m" type="button" aria-pressed="true">5分钟</button>
@@ -37,8 +42,6 @@ const $=id=>document.getElementById(id);
 if(window.MonitorUI)window.MonitorUI.mount(profile,window.InventoryProfiles||[]);
 const components=window.InventoryComponents.create(profile,$);
 components.mount();
-const n=value=>Number(value);
-const money=value=>Number.isFinite(n(value))?n(value).toFixed(2):'—';
 function marketPayload(view){
   const books=(view.books||[]).map(b=>({bid:b.bids?.[0]?{price:b.bids[0].price}:null,ask:b.asks?.[0]?{price:b.asks[0].price}:null,connected:b.connected,received_ms:b.received_ms}));
   return {symbols:profile.symbols,available:true,snapshot:view.snapshot,status:{books,market_transport:view.market_transport,running:true,started_ms:view.snapshot.created_ms,observed_ms:Date.now()},rules:{book_max_age_ms:view.snapshot.config.book_max_age_ms},chart_points:view.chart_points||[],research_candles:view.research_candles};
@@ -49,19 +52,19 @@ function render(payload){
   if(profile.id&&payload.profile?.id!==profile.id){throw new Error('页面与账户不匹配')}
   const v=payload.view;
   const b=payload.build;$('build-identity').textContent=b?`程序 ${b.version} · 核心 ${b.strategy_core_sha256.slice(0,12)} · 参数 ${(payload.rules_fingerprint||'未加载').slice(0,12)}${b.dirty?' · 开发版本':''}`:'核心版本：旧版未提供';
-  $('mode-tag').textContent=profile.mode==='paper'?'模拟账户 · 虚拟资金':'真实账户 · 只读';$('mode-tag').className='badge';$('updated').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
+  $('mode-tag').hidden=profile.mode!=='paper';
+  $('mode-tag').textContent=profile.mode==='paper'?'模拟账户 · 虚拟资金':'';
+  $('mode-tag').className='badge';$('updated').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
   $('status-line').textContent=`5 秒双次确认 · 逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
   const market=marketPayload(v),visuals=window.OpenaiMarketVisuals;
   const quotes=visuals.quoteRows(market,Date.now(),true);
   components.render(v,quotes.length===2&&quotes.every(q=>q.fresh));
   if(window.MonitorUI)window.MonitorUI.render(payload);
   visuals.renderCharts(market,$);
-  const direction=visuals.displayDirection(market);
-  const mean=v.directional_means?.[direction==='shortL'?1:0];
-  $('comparison-chart-note').textContent=`开仓 MA5m ${mean==null?'—':money(mean)+' U'}`;
-  visuals.renderQuoteCards(quotes,direction,$);
+  $('comparison-chart-note').hidden=false;
+  visuals.renderQuoteCards(quotes,visuals.displayDirection(market),$);
 }
-async function refresh(){try{const r=await fetch(profile.api,{cache:'no-store'});const response=await r.json();render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error})}catch(error){components.clearDaily();if(window.MonitorUI)window.MonitorUI.disconnected(error.message);$('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn'}}
+async function refresh(){try{const r=await fetch(profile.api,{cache:'no-store'});const response=await r.json();render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error})}catch(error){components.clearDaily();if(window.MonitorUI)window.MonitorUI.disconnected(error.message);$('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';$('comparison-chart-note').hidden=true;$('mode-tag').hidden=false;$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn'}}
 refresh();setInterval(refresh,2000);
 </script>
 

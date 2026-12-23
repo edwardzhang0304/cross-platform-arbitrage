@@ -216,6 +216,11 @@ fn paper_and_live_share_the_same_decision_trace() {
         assert_eq!(serde_json::to_value(&action).unwrap(),serde_json::to_value(decision(&live)).unwrap());
         trace.push(serde_json::json!({"minimum_bridge":case,"request":action}));
     }
+    for dir in [Direction::LighterLong, Direction::LighterShort] {
+        let paper = super::moving::tests::trace(Mode::Paper,dir);
+        assert_eq!(paper,super::moving::tests::trace(Mode::Live,dir));
+        trace.extend(paper);
+    }
     if let Some(path) = std::env::var_os("STRATEGY_PARITY_REPORT") {
         let mut report = crate::build_info::current();
         report["trace_sha256"] = format!("{:x}", Sha256::digest(serde_json::to_vec(&trace).unwrap())).into();

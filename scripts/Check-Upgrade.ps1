@@ -7,8 +7,8 @@ function Assert-CpaCheck([bool]$Valid,[string]$Message) {
     if (!$Valid) { $script:CpaBlocker=$Message; throw 'Upgrade check failed' }
 }
 function Test-CpaInteger($Value) { return ($Value -is [int] -or $Value -is [long]) }
-function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46') }
-function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46') }
+function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47') }
+function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47') }
 function Read-CpaLocal([string]$Route) {
     $req=[Net.HttpWebRequest]::Create("http://127.0.0.1:$Port$Route")
     $req.Method='GET'; $req.Proxy=$null; $req.AllowAutoRedirect=$false
@@ -420,9 +420,14 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc46 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc47 的正式 Windows 实盘包。'
         $singleHost=Test-CpaSingleHost $health.version
+        if ($health.version -ceq '0.2.0-rc.47') {
+            Assert-CpaCheck ($health.build.source_commit -is [string] -and
+                $health.build.source_commit -ceq '3297dd390f695e1fc5656ccd5dd2bb504d2aa897' -and
+                $health.build.target -is [string] -and $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc47 原版 Windows 构建。'
+        }
         if ($health.version -ceq '0.2.0-rc.46') {
             Assert-CpaCheck ($health.build.source_commit -is [string] -and
                 $health.build.source_commit -ceq 'bc9b3c32f7beaae38daa5dcdb8a400fe0a0ade9f' -and

@@ -696,6 +696,11 @@ pub(super) async fn advance_with_hedge_evidence(
         return Ok(());
     }
     let unsent_entry = reserved_entry(s);
+    if unsent_entry && s.config.moving_spread {
+        // Refresh the observation after an account check using the same fresh
+        // books that will be validated below, before rechecking the pullback.
+        strategy::observe_entry_mean(s, books, now);
+    }
     // No attempt marker means no request could have been sent. A transient
     // stale quote must discard this intention, not strand a flat live worker.
     // Never apply this to a submitted/unknown order or to a protective close.
@@ -707,7 +712,7 @@ pub(super) async fn advance_with_hedge_evidence(
         s.risk_valuation(books, now)?;
         // The loss latch below must run even when the new valuation breaches it.
         let op = s.pending.as_ref().unwrap();
-        if op.level >= s.config.max_groups && s.remaining_time_floor().is_some() {
+        if !s.config.moving_spread && op.level >= s.config.max_groups && s.remaining_time_floor().is_some() {
             ensure!(s.time_add_ready(now), "time addition is no longer eligible");
         }
         ensure!(
@@ -718,9 +723,14 @@ pub(super) async fn advance_with_hedge_evidence(
             strategy::entry_sampling_progress(s, now).ready,
             "mean history no longer ready"
         );
-        let mean = strategy::entry_reference_mean_for(s, now, s.direction)
-            .ok_or_else(|| anyhow::anyhow!("missing reference mean"))?;
-        let mut threshold = s.required_entry_spread(mean,op.level);
+        let mut threshold = if s.config.moving_spread {
+            ensure!(op.entry_slippage_bps.is_some(), "missing protected entry tier");
+            moving::required(s,s.direction,now,op.level).context("expired entry reference")?
+        } else {
+            let mean = strategy::entry_reference_mean_for(s, now, s.direction)
+                .ok_or_else(|| anyhow::anyhow!("missing reference mean"))?;
+            s.required_entry_spread(mean,op.level)
+        };
         if op.entry_slippage_bps.is_some() {
             ensure!(strategy::funding_is_current(s, now), "funding reconciliation required before entry");
             // Never give up the confirmed spread while refreshing a reservation.
@@ -731,6 +741,10 @@ pub(super) async fn advance_with_hedge_evidence(
         let quote = entry_quote(s, books, s.direction, op.requested_units, now, op.entry_slippage_bps.is_some())?;
         ensure!(quote.spread >= threshold,
             "paired protected limits no longer meet entry threshold");
+        if s.config.moving_spread {
+            ensure!(moving::candidate(s,books,now,s.direction,op.requested_units,quote.spread)==Some(op.level),
+                "direction, high, inventory or range changed before dispatch");
+        }
         Ok((quote.tier, threshold))
     };
     let refreshed = (unsent_entry && s.loss_stop.is_none()).then(entry_ready);

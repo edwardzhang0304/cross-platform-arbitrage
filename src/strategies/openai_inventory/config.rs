@@ -64,6 +64,9 @@ pub struct AccumulationRules {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InventoryConfig {
+    /// Omitted on old ledgers until a stopped-account upgrade.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub moving_spread: bool,
     /// Omitted only for the original OPENAI ledger format.
     #[serde(skip_serializing_if = "super::MarketPair::is_openai")]
     pub market: super::MarketPair,
@@ -126,6 +129,7 @@ pub struct InventoryConfig {
 impl Default for InventoryConfig {
     fn default() -> Self {
         Self {
+            moving_spread: false,
             market: super::MarketPair::Openai,
             lighter_address: None,
             shared_exit_conditions: false,
@@ -229,6 +233,9 @@ impl InventoryConfig {
         Ok(())
     }
     pub fn entry_threshold(&self, mean: Decimal) -> Decimal {
+        if self.moving_spread {
+            return self.accumulation.as_ref().map_or(Decimal::from(5), |a| a.entry_floor.max(Decimal::from(5)));
+        }
         let raw = mean + self.entry_offset;
         if let Some(rules)=&self.accumulation { return raw.max(rules.entry_floor); }
         self.entry_threshold_cap.map_or(raw, |cap| raw.min(cap)).max(Decimal::ZERO)
@@ -241,6 +248,10 @@ impl InventoryConfig {
         self.sample_ms * 2
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(!self.moving_spread || (self.market == super::MarketPair::Openai
+            && self.accumulation.is_some() && self.exit_policy == ExitPolicy::PerGroup
+            && self.shared_exit_conditions && self.entry_confirmation_ms == Some(5000)),
+            "moving spread requires paired per-group OPENAI execution");
         ensure!(self.grid_spacing != GridSpacing::CappedDoubling
             || (self.grid == Decimal::from(5) && self.accumulation.is_some()),
             "capped grid requires the approved 5/10/20 accumulation schedule");

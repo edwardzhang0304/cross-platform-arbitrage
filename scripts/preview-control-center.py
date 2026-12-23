@@ -14,6 +14,9 @@ states={'openai':'paused_entries',extra:'running','anth':None};enabled={'openai'
 def payload(p):
  now=int(time.time()*1000);idx=p['id'];scale=p['capital_multiplier'];loaded=states[idx] is not None;groups=19 if idx=='openai' else 9;units=1580 if idx=='openai' else 8430
  c=dict(mode='live',market=p['market'],group_notional=str(15*scale),leverage='3',max_loss_usdc=str(30*scale),grid='5',max_groups=20,book_max_age_ms=1500,account_max_age_ms=3000,accumulation=dict(interval_ms=1800000,max_time_adds=5,quota_scope='grid_stage'))
+ if p['market']=='openai':
+  c.update(moving_spread=True,grid_spacing='capped_doubling')
+  c['accumulation']['interval_ms']=14400000
  snap=dict(created_ms=now-86400000,direction='lighter_short',reason='waiting for executable spread',config=c,status=states[idx],lots=[{}]*groups,closed_groups=28,consecutive_rollbacks=2 if idx=='openai' else 0,entry_margin_block={'rejection':'synthetic_preview'} if idx=='openai' else None,stop_requested=states[idx]=='stopped',positions=[dict(units=-units),dict(units=units)],pending=None,orphan=None)
  accounts=[dict(venue=v,equity=str(e),free_margin=str(f),position_units=u,authenticated=True,observed_ms=now,isolated=True,leverage='3') for v,e,f,u in [('lighter',1120 if scale==10 else 112.40,640 if scale==10 else 28.60,-units),('entropy',1095 if scale==10 else 108.80,625 if scale==10 else 31.20,units)]]
  if idx=='openai':accounts[0]['entry_margin']=dict(isolated_only=True,collateral='0.10',reported_available='28.60')
@@ -49,9 +52,10 @@ class Handler(BaseHTTPRequestHandler):
       pair(lot,now-opened*60000,sizes[0],True)
       pair(op,now-closed*60000,sizes[0],False)
      daily=dict(today=(now+28800000)//86400000,values=['1.36','-0.85','2.18','0','-1.29','1.92','0.94'],total='4.26')
+     view['opportunities']=dict(days=[dict(day=daily['today']-ago,total=hit+miss+pending,captured=hit,missed=miss,pending=pending)
+         for ago,hit,miss,pending in [(5,1,2,0),(4,2,1,0),(3,0,0,0),(2,2,0,0),(1,1,3,0),(0,1,1,1)]])
      view['net_pnl']='12.48';view['profit_accounting']=dict(closed_net_profit='4.26',daily_profit=daily,lots=[dict(lot_id='example-'+str(i),remaining_funding=str(round(.01*i,4)),estimated_exit_net=str(round(-.15+i*.05,4))) for i in range(count)])
      view['books']=[dict(venue=v,connected=True,received_ms=now,bids=[dict(price=str(price),units=50000)],asks=[dict(price=str(price+.2),units=50000)]) for v,price in [('lighter',base),('entropy',base-spread)]]
-     view['directional_means']=[str(-spread-.2),str(spread-.2)]
      view['chart_points']=[dict(time_ms=now-(28800-i)*1000,lighter_bid=str(base+math.sin(i/80)*2),lighter_ask=str(base+math.sin(i/80)*2+.2),entropy_bid=str(base-spread+math.cos(i/100)),entropy_ask=str(base-spread+math.cos(i/100)+.2)) for i in range(28801)]
     return self.send(result)
    if path==p['control_path']:
@@ -65,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
     return self.send(html,'text/html; charset=utf-8')
    if path==p['monitor_path']:
     html=(ROOT/'frontend/openai-live-monitor.html').read_text().replace('/*PROFILE_CONFIG*/','window.InventoryProfile='+json.dumps(dict(id=p['id'],label=p['label'],control_path=p['control_path'],market=p['market'],mode='live',api=p['inventory_api'],quantityDecimals=5 if p['market']=='anth' else 4,symbols=['ANTHROPIC','io:ANTH'] if p['market']=='anth' else ['OPENAI','io:OAI']))+';window.InventoryProfiles='+json.dumps(profiles,ensure_ascii=False)+';')
-    html=html.replace('真实账户 · 只读','示例数据 · 只读').replace('OPENAI 实盘监控',p['label']+' 实盘监控')
+    html=html.replace('<h1>实盘监控</h1>','<h1>模拟预览</h1>').replace('OPENAI 实盘监控',p['label']+' 模拟预览')
     return self.send(html,'text/html; charset=utf-8')
   if path=='/accounts':return self.send((ROOT/'frontend/accounts.html').read_text(),'text/html; charset=utf-8')
   if path.startswith('/assets/'):

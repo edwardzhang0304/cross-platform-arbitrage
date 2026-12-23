@@ -10,7 +10,9 @@ use std::{fs::OpenOptions, path::Path};
 pub fn current_config(previous: &InventoryConfig) -> Result<InventoryConfig> {
     previous.validate()?;
     let mut next = previous.clone();
-    if next.market == MarketPair::Openai { next.entry_slippage_bps = Some(Decimal::from(4)); }
+    if next.market == MarketPair::Openai { next.entry_slippage_bps = Some(Decimal::from(4)); next.moving_spread = next.exit_policy == ExitPolicy::PerGroup;
+        if next.moving_spread { next.entry_confirmation_ms = Some(5_000); }
+    }
     let rules = next.accumulation.as_mut().context("升级需要现有同价加仓策略配置")?;
     if next.grid == Decimal::from(5) && rules.quota_scope == TimeAddQuotaScope::GridStage
         && [1_800_000, 3_600_000, CURRENT_TIME_ADD_INTERVAL_MS].contains(&rules.interval_ms) {
@@ -90,6 +92,9 @@ pub fn migrate_snapshot(state: &mut Snapshot, desired: &InventoryConfig) -> Resu
         else { format!("{}%", desired.entry_slippage()/Decimal::from(100)) };
     state.reason = format!("已升级，开仓滑点 {guard}，网格间距5/10/20U后固定20U，同价至少4小时，每档上限{}组。逐组24小时止盈衰减。原持仓和计时保留，等待账户核对后启动",
         desired.accumulation.as_ref().unwrap().max_time_adds);
+    if desired.moving_spread {
+        state.reason = "已升级，4小时趋势、回落1U开仓、逐组移动止盈。原持仓与计时保留，等待账户核对后启动".into();
+    }
     Ok(true)
 }
 
@@ -203,13 +208,14 @@ fn prepare_ledger(path: &Path, desired: &InventoryConfig, source: Option<&Invent
     tx.execute("UPDATE state SET body=?1 WHERE id=1", [&after])?;
     let event = serde_json::json!({"from_grid":old_grid,"to_grid":desired.grid,
         "from_grid_spacing":old_spacing,"to_grid_spacing":desired.grid_spacing,
-        "profit_decay_ms":strategy::PROFIT_DECAY_MS,"entry_high_water":state.entry_high_water,
+        "moving_spread":desired.moving_spread,"profit_decay_ms":(!desired.moving_spread).then_some(strategy::PROFIT_DECAY_MS),"entry_high_water":state.entry_high_water,
         "from_entry_slippage_bps":old_entry_slippage,"to_entry_slippage_bps":desired.entry_slippage(),
         "from_interval_ms":old_interval,"to_interval_ms":CURRENT_TIME_ADD_INTERVAL_MS,
         "quota_scope":"grid_stage","time_adds_used":state.time_adds_used,
         "groups":state.lots.len(),"kept_positions":true});
-    tx.execute("INSERT INTO events(at_ms,kind,body) VALUES(?1,'rules_capped_grid_24h_v1',?2)",
-        params![crate::domain::now_ms(),event.to_string()])?;
+    let kind = if desired.moving_spread { "rules_moving_spread_v1" } else { "rules_capped_grid_24h_v1" };
+    tx.execute("INSERT INTO events(at_ms,kind,body) VALUES(?1,?2,?3)",
+        params![crate::domain::now_ms(),kind,event.to_string()])?;
     tx.commit()?;
     Ok(Preparation::Migrated)
 }

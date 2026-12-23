@@ -6,6 +6,8 @@
     "src/strategies/openai_inventory/market.rs",
     "src/strategies/openai_inventory/model.rs",
     "src/strategies/openai_inventory/strategy.rs",
+    "src/strategies/openai_inventory/moving.rs",
+    "src/strategies/openai_inventory/trailing_exit.rs",
     "src/strategies/openai_inventory/execution.rs",
     "src/strategies/openai_inventory/minimum_close.rs",
     "src/strategies/openai_inventory/minimum_recovery.rs",
@@ -25,6 +27,8 @@
   ],
   "mode_agnostic": [
     "src/strategies/openai_inventory/strategy.rs",
+    "src/strategies/openai_inventory/moving.rs",
+    "src/strategies/openai_inventory/trailing_exit.rs",
     "src/strategies/openai_inventory/model.rs",
     "src/strategies/openai_inventory/execution.rs",
     "src/strategies/openai_inventory/minimum_close.rs",

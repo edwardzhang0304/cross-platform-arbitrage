@@ -1,5 +1,5 @@
 {
-  "mode":"live", "lighter_account":"my_lighter_rh", "lighter_account_index":null,
+  "mode":"live", "moving_spread":true, "lighter_account":"my_lighter_rh", "lighter_account_index":null,
   "entropy_account":"my_entropy", "entropy_address":"",
   "sample_ms":15000, "decision_ms":1000, "entry_confirmation_ms":5000,
   "mean_window_ms":300000, "entry_offset":"0", "grid":"5", "grid_spacing":"capped_doubling",

@@ -141,6 +141,13 @@
     return {rows,candles,start,end,now,candleMs};
   }
   function displayDirection(payload,model) {
+    // Until both legs close, a crossing spread must keep the sign of the
+    // position, even if opening in the other direction would now quote higher.
+    const account=payload?.snapshot;
+    if(account?.lots?.some(lot=>lot.units>0)){
+      if(account.direction==='lighter_short')return 'shortL';
+      if(account.direction==='lighter_long')return 'shortE';
+    }
     const b=payload?.status?.books||[],n=x=>Number(x);
     const values=[b[0]?.bid?.price,b[0]?.ask?.price,b[1]?.bid?.price,b[1]?.ask?.price];
     if(values.every(x=>x!=null&&Number.isFinite(n(x))&&n(x)>0)&&n(values[0])<=n(values[1])&&n(values[2])<=n(values[3]))
@@ -325,6 +332,22 @@
     if(period==='5m')return hour;
     return compact||period==='1d'?day:`${day} ${hour}`;
   }
+  // The header follows the selected chart series, using the same live book
+  // snapshot as the quote cards. Never present an archived candle as a quote.
+  function renderSpreadHeader(payload,get,selected,series,label){
+    const shortL=selected==='shortL',entry=series==='entry';
+    get('comparison-direction').textContent=shortL?'空 Lighter / 多 Entropy':'空 Entropy / 多 Lighter';
+    get('comparison-spread-label').textContent=label;
+    let spread='—';
+    if(quoteRows(payload,payload?.status?.observed_ms,true).every(q=>q.fresh)){
+      const books=payload.status.books,short=books[shortL?0:1],long=books[shortL?1:0];
+      if(Number(short.bid.price)<=Number(short.ask.price)&&Number(long.bid.price)<=Number(long.ask.price)){
+        const price=entry ? short.bid.price-long.ask.price : short.ask.price-long.bid.price;
+        spread=price.toFixed(4);
+      }
+    }
+    get('comparison-spread').textContent=spread;
+  }
   function renderCharts(payload,get) {
     const root=get('comparison-candles'),status=get('comparison-chart-status'),hover=get('comparison-chart-hover');
     if(!root||!status||!document.createElementNS)return;
@@ -344,6 +367,9 @@
     if(caption)caption.textContent=`最近 ${period.span} · ${period.label} / 根 · 盘口第一档 · U / 份`;
     root.replaceChildren();status.textContent='';if(hover)hover.textContent='';
     const model=chartModel(payload?.chart_points,payload?.status?.observed_ms,pointer.period,payload?.research_candles);
+    const selected=displayDirection(payload,model);
+    const label=pointer.series==='entry'?'开仓价差 · Bid−Ask':'平仓价差 · Ask−Bid';
+    renderSpreadHeader(payload,get,selected,pointer.series,label);
     if(!model){status.textContent='等待有效行情';return;}
     const node=(tag,attrs={},text)=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);
       for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));if(text!=null)n.textContent=text;return n;};
@@ -351,24 +377,20 @@
     // Keep axis labels readable in CSS pixels even when SVG meet-scaling adds
     // letterboxing. A nominal 12px SVG font used to shrink below 10px here.
     const scale=Math.min((root.clientWidth||1000)/(compact?480:1000),(root.clientHeight||255)/255);
-    const axisFont=14/scale,captionFont=compact?Math.min(19,13/scale):13/scale;
-    const label=pointer.series==='entry'?'开仓价差 · Bid−Ask':'平仓价差 · Ask−Bid';
+    const axisFont=14/scale;
     const svg=node('svg',{viewBox:`0 0 ${compact?480:1000} 255`,role:'img','aria-label':`${label} · ${period.label}蜡烛图 · 最近 ${period.span}`,style:'user-select:none;-webkit-user-select:none'});
     svg.append(node('title',{},`${label} · ${period.label} / 根 · 绿涨红跌`));
     const left=compact?62:74,width=compact?390:890,height=154,x=t=>left+(t-model.start)/(model.end-model.start)*width;
-    const selected=displayDirection(payload,model);
     const closing=selected==='shortL'?'closeL':'closeE';
     const key=pointer.series==='entry'?selected:closing;
     const range=spreadAxis(model.candles,[selected,closing]);
     markTrades(payload.snapshot,model);
     const step=width/model.candles.length;
     const layout=markerLayout(model.candles,key,range,height,step,scale);
-    const latest=model.rows.at(-1),value=v=>v==null?'—':v.toFixed(4);
-    svg.append(node('text',{x:left,y:25,fill:'#526277','font-size':captionFont},selected==='shortL'?'空 Lighter / 多 Entropy':'空 Entropy / 多 Lighter'));
+    const value=v=>v==null?'—':v.toFixed(4);
     const panels=[{top:62,range}];
     for(const panel of panels){
       const {top,range}=panel,y=v=>top+layout.y(v);
-      svg.append(node('text',{x:left,y:top-15,fill:'#526277','font-size':captionFont},`${label}  ${value(latest?.[key])}`));
       for(let i=0;i<=Math.round((range.tickMax-range.tickMin)/range.step);i++){
         const p=range.tickMin+range.step*i,yy=y(p);
         svg.append(node('line',{x1:left,x2:left+width,y1:yy,y2:yy,stroke:'#e2e8f0'}),
