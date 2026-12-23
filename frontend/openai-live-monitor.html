@@ -8,7 +8,7 @@
 <header class="brand-bar"><a id="monitor-brand" class="brand" href="/accounts"><img src="/assets/brand-glass.png" alt="" width="62" height="62"><span><strong>多平台套利</strong><small>Cross-Platform Arbitrage</small></span></a><div class="header-actions"><a id="account-management-link" class="button" href="/accounts"><i class="ph ph-users" aria-hidden="true"></i>账户管理</a><a id="control-link" class="button primary" href="/"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i>控制中心</a></div></header>
 <div class="page-heading"><div><h1>实盘监控</h1><p class="muted" id="monitor-account">OPENAI 实盘监控</p></div><nav id="account-tabs" class="account-tabs" aria-label="账户切换"><span class="muted">正在读取账户…</span></nav></div>
 <div id="monitor-error" class="connection-alert" role="alert" hidden></div>
-<section class="glass monitor-health" aria-label="账户状态"><div class="monitor-health-main"><span id="monitor-state" class="badge">读取中</span><span id="monitor-pair-status" class="muted">正在核对账户与持仓…</span></div><span id="mode-tag" class="badge" hidden></span><span id="updated">等待更新</span></section>
+<section class="glass monitor-health" aria-label="账户状态"><div class="monitor-health-main"><span id="monitor-state" class="badge">读取中</span><span id="monitor-pair-status" class="muted">正在核对账户与持仓…</span><span id="manual-status" role="status" class="muted"></span></div><span id="mode-tag" class="badge" hidden></span><span id="updated">等待更新</span></section>
 <section aria-label="收益概览"><div id="status-metrics"></div></section>
 <div id="comparison" class="market-layout">
 <section id="comparison-chart-panel" class="glass"><div class="section-heading"><h2><i class="ph ph-chart-bar" aria-hidden="true"></i>价差 K 线</h2>
@@ -19,7 +19,6 @@
   <div id="manual-panel" hidden>
     <span class="trend-pill"><span>8 小时行情</span><strong id="entry-trend">判断中</strong></span>
     <button class="primary" type="button" id="manual-entry" aria-haspopup="dialog" aria-controls="manual-dialog" disabled>手动开仓 1 组</button>
-    <p id="manual-status" role="status"></p>
   </div>
 </div>
 <div class="chart-toolbar">

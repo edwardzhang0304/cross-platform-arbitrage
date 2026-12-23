@@ -4,6 +4,8 @@
 
 源码仓库：[edwardzhang0304/cross-platform-arbitrage](https://github.com/edwardzhang0304/cross-platform-arbitrage)。原仓库名为 `openai-paired-trader`。
 
+rc.52 移除实盘监控中手动开仓或加仓按钮下方的自动提示行，保留手动操作反馈。交易策略和风控与 rc.51 一致。[从 rc.51 复制 data 升级](docs/rc52升级步骤.txt)，包内文件为「rc52升级说明.txt」。
+
 rc.51 保留 rc.50 的自动策略，实盘监控新增 OPENAI 每边保证金 50 U 账户的手动开仓和加仓。两边成交配平后，价差 K 线用蓝色 B 标记手动成交。[从 rc.49 直接复制 data 升级](docs/rc51手动开仓升级步骤.txt)，包内文件为「rc51升级说明.txt」。
 
 rc.50 的 OPENAI 首仓采用最近 8 小时价差区间的 80% 位置，振幅至少 8 U。只保留阶梯和同价加仓。每组收窄 5 U 后启动移动止盈，按最大收窄幅度计算反弹门槛。[从 rc.49 复制 data 升级](docs/rc50开平仓升级步骤.txt)，包内文件为「rc50升级说明.txt」。
@@ -54,7 +56,7 @@ rc.26 统一控制中心、账户管理和实盘监控的毛玻璃界面与共�
 
 1. 从本仓库成功的 GitHub Actions 运行中下载 `verified-windows`，使用其中的 `Cross-Platform-Arbitrage-Windows-x64.zip`。目前只交付 Windows 包；发布前验证 Windows live/paper 的同一核心、参数和决策轨迹。
 2. **解压整个文件夹**到本机，例如 `D:\Cross-Platform-Arbitrage`。不要在压缩包内直接运行。
-3. 从 rc.49 可直接升级，无需先装 rc.50。请按 [rc.51 升级步骤](docs/rc51手动开仓升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
+3. 从 rc.51、rc.50 或 rc.49 升级时，请按 [rc.52 升级步骤](docs/rc52升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
 4. 核对账户管理中的「OPENAI 账户」和原账本。若升级后出现未配置的默认账户，先核对目录，切勿新建账本。全新安装才需要填写公开账户信息和**交易 API 私钥**。
 5. 解锁 → 只读检查 → 确认旧电脑程序已关闭 → 加载账户和账本 → 查看实盘监控 → 本人点击启动实盘策略。
 

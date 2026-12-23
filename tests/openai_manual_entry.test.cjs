@@ -71,11 +71,33 @@ test('only the supported live OPENAI profile exposes the panel, with both URLs b
   const header=html.slice(html.indexOf('id="comparison-chart-panel"'),html.indexOf('class="chart-toolbar"'));
   assert.match(header,/id="entry-trend"/);
   assert.match(header,/id="manual-entry"/);
+  assert.doesNotMatch(header,/manual-status/);
   assert.doesNotMatch(html+script,/entry-(high|low|spread|threshold)/);
   assert.doesNotMatch(header,/comparison-chart-caption|盘口第一档|8 小时最高|8 小时最低|当前整组价差|自动首仓门槛/);
   assert.equal(f.button.disabled,false);
   f.payload.view.manual_entry=null;f.render();
   assert(f.$('manual-panel').hidden);await f.preview();assert.equal(f.posts.length,0);
+});
+
+test('manual entry silently disables and recovers across passive quote and account changes',async()=>{
+  for(const adding of [false,true]){
+    const f=fixture(adding),label=f.button.textContent;
+    const check=disabled=>{
+      assert.equal(f.button.disabled,disabled);
+      assert.equal(f.button.textContent,label);
+      assert.equal(f.status.textContent,'');
+    };
+    check(false);
+    f.info.allowed=false;f.info.reason='等待两边有效报价';f.render(false);check(true);
+    f.info.allowed=true;f.info.reason='';f.render(false);check(true);
+    await f.preview();assert.equal(f.posts.length,0);
+    f.render();check(false);
+    f.accounts[0].position_units++;f.render();check(true);
+    f.accounts[0].position_units--;f.render();check(false);
+    f.tick(4500);check(true);
+    f.window.MonitorUI.disconnected('network');check(true);
+    f.accounts.forEach(a=>a.observed_ms+=4500);f.render();check(false);
+  }
 });
 
 test('preview is not a trade and only explicit confirmation posts one scoped ticket',async()=>{
@@ -140,7 +162,7 @@ test('rejects inconsistent quotes and previews arriving after the ledger changed
 
 test('blocked admission never posts and ambiguous submission never retries',async()=>{
   const f=fixture();f.info.allowed=false;f.info.reason='持仓已满';f.render();
-  assert(f.button.disabled);assert.equal(f.status.textContent,'持仓已满');
+  assert(f.button.disabled);assert.equal(f.status.textContent,'');
   await f.preview();assert.equal(f.posts.length,0);
   f.info.allowed=true;f.info.reason='';f.render();
   f.mock.submit=()=>{throw new Error('连接中断')};

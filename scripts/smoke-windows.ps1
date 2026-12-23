@@ -59,9 +59,11 @@ try {
   # Inspect the selected profile, not just the list of available accounts.
   $Selected=[regex]::Match($ExtraMonitor,'window\.InventoryProfile=(\{.*?\});').Groups[1].Value | ConvertFrom-Json
   if ($Selected.id -cne $ExtraProfile.id -or $Selected.control_api -cne $ExtraProfile.control_api) { throw 'Manual entry control API targets wrong account' }
-  foreach ($Control in @('entry-trend','manual-entry','manual-dialog','manual-price','manual-confirm')) {
+  foreach ($Control in @('entry-trend','manual-entry','manual-status','manual-dialog','manual-price','manual-confirm')) {
     if (!$ExtraMonitor.Contains(('id="'+$Control+'"'))) { throw "Missing manual entry control $Control" }
   }
+  $ChartHeading=[regex]::Match($ExtraMonitor,'(?s)<section id="comparison-chart-panel".*?<div class="chart-toolbar">').Value
+  if (!$ChartHeading.Contains('id="manual-entry"') -or $ChartHeading.Contains('id="manual-status"')) { throw 'Unexpected feedback row in the chart header' }
   if ($ExtraMonitor -match 'id="entry-(high|low|spread|threshold)"') { throw 'Removed manual entry figures still visible' }
   $MonitorScript=(Invoke-WebRequest "$Base/assets/monitor-shell.js").Content
   if (!$MonitorScript.Contains('manual_preview') -or !$MonitorScript.Contains('manual_entry')) { throw 'Manual quote preview or confirmation missing' }
@@ -71,7 +73,7 @@ try {
   if ($PreviewReply.ok -ne $false -or $PreviewReply.data.ticket) { throw 'Unloaded account received a manual trade quote' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc51升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc52升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'

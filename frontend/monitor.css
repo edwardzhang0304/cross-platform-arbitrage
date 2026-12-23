@@ -101,7 +101,7 @@
 #entry-trend[data-trend="falling"]{color:var(--danger)}
 #entry-trend[data-trend="sideways"]{color:var(--blue)}
 #manual-entry{grid-area:action;justify-self:end;white-space:nowrap;font-size:14px;padding:10px 16px;border-radius:13px;min-height:42px}
-#comparison-chart-panel #manual-status{grid-column:1/-1;font-size:12px;line-height:1.5;text-align:right;color:var(--muted);overflow-wrap:anywhere}
+#manual-status{overflow-wrap:anywhere}
 #manual-status:empty{display:none}
 #manual-status[data-tone="warn"]{color:var(--amber)}
 @container (max-width:640px){

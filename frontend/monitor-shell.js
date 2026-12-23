@@ -43,14 +43,14 @@
       button.disabled=!!request||!ready()||waiting;
       button.textContent=request?.sending?'提交中…':waiting?'确认中…':request?'正在预览…':'手动'+action(m.adding)+' 1 组';
       if(notice&&now>=notice.until)notice=null;
-      const message=notice?.message||m.outcome||state.reason||(!ready()?'等待账户与行情更新':'');
+      const message=notice?.message||m.outcome||'';
       if(status.textContent!==message)status.textContent=message;
       status.dataset.tone=notice?.warn?'warn':'';
     }
     function disconnected(){
       cancel();state=null;button.disabled=true;
       $('entry-trend').textContent='等待更新';$('entry-trend').dataset.trend='';
-      status.textContent=panel.hidden?'':'等待账户与行情更新';
+      status.textContent='';
     }
     function render(payload,quotesFresh,paired){
       const v=payload.view,s=v.snapshot,m=v.manual_entry,p=payload.profile;
@@ -66,8 +66,7 @@
         typeof payload.csrf==='string'&&!!payload.csrf&&typeof root.crypto?.randomUUID==='function'&&
         directions.has(m.direction)&&numeric(m.spread)&&Number(m.spread)>=5&&
         m.adding===(s.lots?.length>0)&&s.lots?.length<20;
-      state={key,info:m,time:Date.now(),allowed,csrf:payload.csrf,reason:m.reason||
-        (!paired?'等待双边持仓核对':!quotesFresh?'等待两边有效报价':'')};
+      state={key,info:m,time:Date.now(),allowed,csrf:payload.csrf};
       if(m.confirming||m.outcome&&notice?.accepted&&m.outcome!==notice.previous){
         waitUntil=0;notice=null;
       }
