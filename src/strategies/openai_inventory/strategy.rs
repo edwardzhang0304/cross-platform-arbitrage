@@ -742,6 +742,7 @@ fn evaluate_inner(
     let id = format!("openai-{}-{}", s.instance_id, s.sequence);
     if manual.is_some() { s.manual.reserved(&id, now); }
     Ok(Some(Operation {
+        parallel_close: None,
         entry_hedge_retry: (action == Action::Open).then(Default::default),
         close_allocations,
         profit_slippage_bps,

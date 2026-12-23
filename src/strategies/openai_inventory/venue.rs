@@ -19,14 +19,35 @@ pub struct LookupEvidence {
     pub market: MarketPair,
     pub position_units: i64,
     pub known_fills: Vec<Fill>,
+    /// Only a journaled, unresolved normal parallel reduction may use the
+    /// non-flat RH absence proof. Bind that opt-in to the ledger's account.
+    pub parallel_lighter_account: Option<i64>,
 }
 impl LookupEvidence {
     pub fn from_snapshot(s: &Snapshot, r: &OrderRequest) -> Self {
+        let parallel = r.venue == Venue::Lighter && r.reduce_only && !emergency_exit::active(s)
+            && s.liquidation_protection.is_none() && s.live_orphan.is_none()
+            && s.pending.as_ref().is_some_and(|op| {
+                let same = |saved: &OrderRequest| saved.id == r.id && saved.venue == r.venue
+                    && saved.reduce_only && saved.side == r.side && saved.units == r.units
+                    && saved.limit == r.limit && saved.created_ms == r.created_ms
+                    && saved.expires_ms == r.expires_ms && saved.signed_expires_ms == r.signed_expires_ms;
+                op.parallel_close.is_some() && op.action == Action::Close
+                    && op.minimum_recovery.is_none() && op.first_venue == Venue::Lighter
+                    && r.side == s.direction.side(Venue::Lighter, Action::Close)
+                    && ((!op.first_terminal && op.first.as_ref().is_some_and(same)
+                            && r.id == format!("{}-v2-first", op.id))
+                        || (op.first_terminal && op.hedge_terminal && !op.align_close_terminal
+                            && op.repair_attempt > 0 && op.align_close.as_ref().is_some_and(same)
+                            && r.id == format!("{}-v2-align-close-{}", op.id, op.repair_attempt)))
+            });
         Self {
             request_id: r.id.clone(), market: s.config.market,
             position_units: s.positions[r.venue.index()].units,
             known_fills: s.fills.values().filter(|f| f.venue == r.venue
-                && f.time_ms >= r.created_ms.saturating_sub(300_000)).cloned().collect(),
+                && (f.time_ms >= r.created_ms.saturating_sub(300_000)
+                    || (parallel && f.order_id == r.id))).cloned().collect(),
+            parallel_lighter_account: s.config.lighter_account_index.filter(|_| parallel),
         }
     }
 }
@@ -132,10 +153,11 @@ impl AccountWorker {
                         let _ = reply.send(label_request(venue,"submit",result));
                     }
                     Message::Lookup(r, evidence, reply) => {
-                        // Entropy absence reconciliation performs orderStatus followed by
-                        // chain, open-order and fill queries. This is read-only;
-                        // submission expiry and its deadline above stay unchanged.
-                        let deadline = if venue == Venue::Entropy {
+                        // Absence reconciliation can require multiple read-only
+                        // order, account and trade queries. Submission deadlines
+                        // stay unchanged.
+                        let deadline = if venue == Venue::Entropy || evidence.as_ref()
+                            .is_some_and(|e| e.parallel_lighter_account.is_some()) {
                             10_000
                         } else {
                             3000

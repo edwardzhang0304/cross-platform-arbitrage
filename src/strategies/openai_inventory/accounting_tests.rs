@@ -55,6 +55,112 @@ fn assert_daily(r: &NetProfitAccounting, today: u64, values: [&str; 7]) {
 const JAN_1_BEIJING: u64 = 1_767_196_800_000; // 2026-01-01 00:00 UTC+8
 const DAY_MS: u64 = 86_400_000;
 
+fn parallel_partial(lighter: i64, entropy: i64) -> Snapshot {
+    let t = JAN_1_BEIJING;
+    let mut s = snapshot();
+    open(&mut s, "held", 1000, t - 10_000);
+    record_funding(&mut s, funding("before", Venue::Entropy, t - 5000, "-0.02")).unwrap();
+    let mut op: Operation = serde_json::from_value(serde_json::json!({
+        "id":"exit", "action":"close", "level":0, "requested_units":1000,
+        "close_allocations":[{"lot_id":"held","units":1000}], "created_ms":t-1000,
+        "first":null, "hedge":null, "repair":null, "failed":false,
+        "first_terminal":true, "hedge_terminal":true, "repair_terminal":false,
+        "first_filled":lighter, "hedge_filled":entropy, "repair_filled":0,
+        "first_value":(lighter*105).to_string(), "hedge_value":(entropy*100).to_string()
+    })).unwrap();
+    op.parallel_close = Some(Default::default());
+    for (venue, leg, units, price) in [(Venue::Entropy, "hedge", entropy, 100),
+        (Venue::Lighter, "first", lighter, 105)] {
+        let r = OrderRequest { id: format!("exit-v2-{leg}"), venue,
+            side: s.direction.side(venue, Action::Close), units: 1000,
+            limit: Decimal::from(price), arrival_mid: None, reduce_only: true,
+            created_ms: t-1000, expires_ms: t+3000, signed_expires_ms: None };
+        let f = Fill { id: leg.into(), order_id: r.id.clone(), venue, side: r.side, units,
+            price: r.limit, fee: d("0.001"), time_ms: t-100 };
+        s.record_fill(&f, None).unwrap();
+        if venue == Venue::Lighter { op.first = Some(r); } else { op.hedge = Some(r); }
+    }
+    s.pending = Some(op);
+    s
+}
+
+#[test]
+fn parallel_close_credits_only_matched_units_and_last_fill_day_after_restart() {
+    for venue in [Venue::Lighter, Venue::Entropy] {
+        let lighter = venue == Venue::Lighter;
+        let mut s = if lighter { parallel_partial(300,500) } else { parallel_partial(500,300) };
+        verify_parallel_close_receipts(&s, s.pending.as_ref().unwrap()).unwrap();
+        assert!(s.finish_operation(JAN_1_BEIJING).is_err());
+        assert_eq!(s.paired_units(), 1000);
+        assert!(s.closed_lot_allocations.is_empty());
+        let suffix = if lighter { "align-close" } else { "repair" };
+        for attempt in 1..=2 {
+            let f = Fill { id: format!("gap-{attempt}"), venue, side: s.direction.side(venue, Action::Close),
+                order_id: format!("exit-v2-{suffix}-{attempt}"), units: 100,
+                price: Decimal::from(if lighter { 106 } else { 99 }), fee: d("0.0005"),
+                time_ms: if attempt == 1 { JAN_1_BEIJING-1 } else { JAN_1_BEIJING+1 } };
+            s.record_fill(&f, None).unwrap();
+            let op = s.pending.as_mut().unwrap();
+            op.repair_attempt = attempt;
+            if lighter {
+                op.align_close_filled += 100;
+                op.first_filled += 100;
+                op.first_value += d("10600");
+            } else { op.repair_filled += 100; }
+            s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert!(!s.record_fill(&f, None).unwrap());
+            verify_parallel_close_receipts(&s, s.pending.as_ref().unwrap()).unwrap();
+            if attempt == 1 { assert!(s.finish_operation(JAN_1_BEIJING).is_err()); }
+        }
+        s.finish_operation(JAN_1_BEIJING+2).unwrap();
+        assert!(s.finish_operation(JAN_1_BEIJING+3).is_err());
+        assert_eq!(s.paired_units(), 500);
+        assert_eq!(s.closed_lot_allocations["exit"][0].units, 500);
+        let r = AccountingCache::default().report(&s, &books(JAN_1_BEIJING+4), JAN_1_BEIJING+4);
+        // 0.03 * 7 + 0.02 * 6, less 0.003 in fees and half of prior funding.
+        assert_eq!(r.closed_net_profit, Some(d("0.317")));
+        assert_eq!(r.lots[0].remaining_funding, Some(d("-0.01")));
+        assert_eq!(r.daily_profit.unwrap().values[6], d("0.317"));
+    }
+}
+
+#[test]
+fn parallel_close_counts_only_original_deficit_after_entropy_minimum_recovery() {
+    let mut s = parallel_partial(500,450);
+    for (name, side, units, fee, offset) in [("min-add-1", Side::Buy, 1000, "0.0019", 1),
+        ("min-exit-1", Side::Sell, 1050, "0.0021", 2)] {
+        s.record_fill(&Fill { id: name.into(), order_id: format!("exit-v2-{name}"),
+            venue: Venue::Entropy, side, units, price: d("100"), fee: d(fee),
+            time_ms: JAN_1_BEIJING + offset }, None).unwrap();
+    }
+    let op = s.pending.as_mut().unwrap();
+    op.minimum_recovery = Some(MinimumRecovery { original_units: 50, added_units: 1000,
+        exited_units: 1050, add_attempts: 1, exit_attempts: 1, ..Default::default() });
+    op.repair_filled = 50;
+    s.finish_operation(JAN_1_BEIJING+3).unwrap();
+    assert_eq!(s.paired_units(), 500);
+    let r = AccountingCache::default().report(&s, &books(JAN_1_BEIJING+4), JAN_1_BEIJING+4);
+    assert_eq!(r.closed_net_profit, Some(d("0.334")));
+    assert_eq!(r.daily_profit.unwrap().values[6], d("0.334"));
+}
+
+#[test]
+fn parallel_close_blocks_missing_or_misassigned_receipts_despite_balanced_positions() {
+    for case in 0..5 {
+        let mut s = parallel_partial(500,500);
+        match case {
+            0 => { s.fills.remove("Entropy:hedge").unwrap(); }
+            1 => s.fills.get_mut("Lighter:first").unwrap().order_id = "another-v2-first".into(),
+            2 => s.pending.as_mut().unwrap().hedge_value += Decimal::ONE,
+            3 => s.pending.as_mut().unwrap().hedge_terminal = false,
+            _ => s.fills.get_mut("Entropy:hedge").unwrap().order_id = "exit-v2-repair-7".into(),
+        }
+        assert!(s.finish_operation(JAN_1_BEIJING).is_err());
+        assert!(s.pending.is_some() && s.closed_lot_allocations.is_empty());
+        assert_eq!(s.paired_units(), 1000);
+    }
+}
+
 #[test]
 fn daily_profit_uses_last_leg_at_beijing_midnight_and_rolls_without_new_fills() {
     let mut s = snapshot();

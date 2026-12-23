@@ -3,6 +3,8 @@ use super::{store::Store, venue::AccountWorker, *};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 
+#[path = "parallel_close.rs"]
+pub(super) mod parallel_close;
 #[path = "entry_hedge_retry.rs"]
 pub(super) mod entry_hedge_retry;
 #[path = "minimum_close.rs"]
@@ -28,6 +30,7 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "initial_slippage_bps":RECOVERY_INITIAL_SLIPPAGE_BPS,
         "step_slippage_bps":1,"max_slippage_bps":RECOVERY_MAX_SLIPPAGE_BPS,
         "unknown_order_action":"lookup_only",
+        "openai_trailing_exit":{"dispatch":"parallel_ioc","repair":"verified_position_gap_only"},
         "close_alignment":"remaining_original_close_budget",
         "minimum_order_failure":"verified_single_topup_then_reduce",
         "entry_guard_bps":if dynamic_entry(config) { (1..=ENTRY_MAX_BPS).map(Decimal::from).collect::<Vec<_>>() }
@@ -87,7 +90,7 @@ fn price_unavailable(e:&anyhow::Error)->bool {matches!(e.to_string().as_str(),
 // A terminal failure can be retried; an unknown request must only be looked up.
 fn recovery_phase(s: &Snapshot) -> Option<RecoveryPhase> {
     let p = s.pending.as_ref()?;
-    if p.minimum_recovery.is_some() || !p.first_terminal { return None; }
+    if p.parallel_close.is_some() || p.minimum_recovery.is_some() || !p.first_terminal { return None; }
     if s.reason == RESIDUAL_HALT && p.hedge_terminal && p.repair_terminal
         && p.align_close.as_ref().is_none_or(|_| p.align_close_terminal)
         && p.unwind_hedge.as_ref().is_none_or(|_| p.unwind_hedge_terminal
@@ -142,6 +145,7 @@ pub fn resume_terminal_repair(
             && p.unwind_hedge.as_ref().is_none_or(|_| p.unwind_hedge_terminal),
         "paired legs are not terminal"
     );
+    ensure!(p.parallel_close.is_none(), "parallel close owns recovery");
     ensure!(p.minimum_recovery.is_none(), "minimum close owns recovery");
     ensure!(p.repair_terminal, "repair outcome is not terminal");
     let residual = p.first_filled - p.paired_filled() - p.repair_filled;
@@ -457,9 +461,8 @@ fn request_with_slippage(s:&Snapshot,books:&[Book;2],venue:Venue,side:Side,qty:i
         qty > 0 && (venue == Venue::Lighter || qty % s.config.common_step() == 0),
         "unrepresentable hedge quantity"
     );
-    // Both current markets open Entropy first and close Lighter first, so
-    // their residual repair reduces Entropy. Preserve Lighter minimum-order
-    // handling and the full-depth admission checks for ordinary entry/hedge.
+    // Entropy repair may use a smaller slice. Parallel Lighter reductions
+    // are sized separately against the confirmed imbalance.
     let available=if reduce && suffix=="repair" && venue==Venue::Entropy {
         protected_repair_units(s,b,venue,side,qty,slippage)?
     }else{qty};
@@ -576,11 +579,21 @@ fn apply(s: &mut Snapshot, which: usize, req: &OrderRequest, result: OrderResult
         qty <= req.units,
         "venue overfill or inconsistent duplicate history"
     );
-    ensure!(op.repair_filled <= op.first_filled - op.paired_filled(),
-        "repair exceeds remaining owned exposure");
-    ensure!(op.first_filled <= op.requested_units && op.hedge_filled <= op.first_filled
-        && op.unwind_hedge_filled <= op.hedge_filled,
-        "recovery exceeds original operation quantity");
+    if op.parallel_close.is_some() {
+        // Either primary IOC may fill first. A repair may only shrink the gap.
+        ensure!(op.action == Action::Close && req.reduce_only
+            && op.first_filled <= op.requested_units
+            && op.hedge_filled + op.repair_filled <= op.requested_units
+            && (which != 2 || op.hedge_filled + op.repair_filled <= op.first_filled)
+            && (which != 4 || op.first_filled <= op.hedge_filled + op.repair_filled),
+            "parallel close exceeds owned quantity");
+    } else {
+        ensure!(op.repair_filled <= op.first_filled - op.paired_filled(),
+            "repair exceeds remaining owned exposure");
+        ensure!(op.first_filled <= op.requested_units && op.hedge_filled <= op.first_filled
+            && op.unwind_hedge_filled <= op.hedge_filled,
+            "recovery exceeds original operation quantity");
+    }
     match which {
         0 => op.first_terminal = result.terminal,
         1 => op.hedge_terminal = result.terminal,
@@ -808,6 +821,9 @@ pub(super) async fn advance_with_hedge_evidence(
             op.min_entry_spread = Some(floor);
         }
     }
+    if parallel_close::active(s) {
+        return parallel_close::advance(s, store, workers, books, now, None).await;
+    }
     if s.pending
         .as_ref()
         .is_some_and(|p| p.action == Action::Close && p.first.is_none())
@@ -830,6 +846,11 @@ pub(super) async fn advance_with_hedge_evidence(
             s.reason = "unsent profit exit no longer eligible; waiting".into();
             store.commit(s, now, "unsent_profit_exit_discarded")?;
             return Ok(());
+        }
+        if s.config.moving_spread && s.config.market == MarketPair::Openai
+            && !emergency_exit::active(s) && s.liquidation_protection.is_none()
+            && !s.deferred_rules_recovery {
+            return parallel_close::start(s, store, workers, books, now).await;
         }
     }
     if (s.entry_margin_block.is_some() || s.entry_funding_wait.is_some()) && s.pending.as_ref().is_some_and(|p|
@@ -1142,6 +1163,7 @@ pub async fn recheck_timed_out(
     workers: &[AccountWorker; 2],
     now: u64,
 ) -> Result<String> {
+    ensure!(!parallel_close::active(s), "parallel close owns lookup");
     ensure!(
         s.status == Status::NeedsAttention
             && s.reason

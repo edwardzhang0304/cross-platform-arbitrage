@@ -405,8 +405,9 @@ async fn both_reducing_requests_use_the_repriced_tier_across_a_restart() {
             venue::AccountWorker::spawn_replay(venue, paper, clock.clone()).unwrap()
         });
         let (mut db, _) = store::Store::offline_replay(&s.config).unwrap();
+        execution::advance(&mut s, &mut db, &workers, &b, NOW).await.unwrap();
+        assert!(s.pending.as_ref().unwrap().parallel_close.is_some());
         for venue in [Venue::Lighter, Venue::Entropy] {
-            execution::advance(&mut s, &mut db, &workers, &b, NOW).await.unwrap();
             s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
             let deep = quotes(&s, 14150, 100);
             assert!(!refresh_unsent_close_batch(&mut s, &deep, NOW).unwrap());

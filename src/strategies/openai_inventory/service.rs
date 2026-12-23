@@ -22,7 +22,8 @@ mod activation_evidence_tests;
 pub struct InventoryView {
     pub manual_entry: Option<manual_entry::Panel>,
     pub entry_first_venue: Venue,
-    pub close_first_venue: Venue,
+    /// None when normal profit exits dispatch both legs together.
+    pub close_first_venue: Option<Venue>,
     pub snapshot: Snapshot,
     pub books: [Book; 2],
     pub market_transport: [crate::crossvenue_a::MarketStreamHealth; 2],
@@ -187,7 +188,7 @@ impl InventoryService {
         store.commit(&state, crate::domain::now_ms(), "service_started")?;
         let mut accounting_cache=accounting::AccountingCache::default();
         let profit_accounting=accounting_cache.report(&state,&books.read().unwrap(),crate::domain::now_ms());
-        let view=Arc::new(RwLock::new(InventoryView{manual_entry:None,entry_first_venue:Venue::Entropy,close_first_venue:Venue::Lighter,snapshot:state.clone(),books:books.read().unwrap().clone(),market_transport:transport.read().unwrap().clone(),chart_points:state.entry_mean.points.clone(),marks:marks.read().unwrap().clone(),accounts:None,mean:None,directional_means:[None,None],net_pnl:None,estimated_exit_net:None,risk_valuation:None,profit_accounting,cumulative_fees:state.cumulative_fees(),cumulative_execution_cost:state.execution_cost,execution_cost_started_ms:state.execution_cost_started_ms,execution_cost_tracked_fills:state.execution_cost_tracked_fills,execution_cost_untracked_fills:state.untracked_execution_fills(),
+        let view=Arc::new(RwLock::new(InventoryView{manual_entry:None,entry_first_venue:Venue::Entropy,close_first_venue:(!(config.moving_spread && config.market == MarketPair::Openai)).then_some(Venue::Lighter),snapshot:state.clone(),books:books.read().unwrap().clone(),market_transport:transport.read().unwrap().clone(),chart_points:state.entry_mean.points.clone(),marks:marks.read().unwrap().clone(),accounts:None,mean:None,directional_means:[None,None],net_pnl:None,estimated_exit_net:None,risk_valuation:None,profit_accounting,cumulative_fees:state.cumulative_fees(),cumulative_execution_cost:state.execution_cost,execution_cost_started_ms:state.execution_cost_started_ms,execution_cost_tracked_fills:state.execution_cost_tracked_fills,execution_cost_untracked_fills:state.untracked_execution_fills(),
             submission_enabled:false,transient_warning:String::new(),order_lookup_note:String::new(),sampling:strategy::entry_sampling_progress(&state,crate::domain::now_ms()),funding_note:if config.mode==Mode::Paper {"虚拟成交；手续费按配置扣除；资金费为模拟估算，并非真实账户结算".into()} else {"Settled funding synchronized from venue history; pending payments are not yet realized".into()}}));
         let (commands, mut rx) = mpsc::channel::<Command>(16);
         let notifications=crate::notifications::NotificationHandle::default();
@@ -337,6 +338,7 @@ impl InventoryService {
                             }
                             let operation=state.pending.as_ref().map(|p|p.id.as_str()).unwrap_or_default();
                             if operation!=timeout_operation {timeout_operation=operation.to_string();timeout_lookup=ReadBackoff::default();}
+                            let parallel=execution::parallel_close::active(&state);
                             let minimum=execution::minimum_recovery::active(&state)
                                 || execution::minimum_recovery::candidate(&state,&current,now);
                             let unresolved_minimum=state.pending.as_ref().and_then(|p|p.minimum_recovery.as_ref())
@@ -351,7 +353,11 @@ impl InventoryService {
                                     }
                                     if progress {last_accounts=0;}
                                 }
-                            } else if !minimum && state.pending.is_some() && state.status==Status::NeedsAttention
+                            } else if !minimum && parallel && execution::parallel_close::due(&state,now) {
+                                execution::parallel_close::advance(&mut state,&mut store,&workers,
+                                    &current,now,Some(&books)).await?;
+                                last_accounts=0;
+                            } else if !minimum && !parallel && state.pending.is_some() && state.status==Status::NeedsAttention
                                 && state.reason.starts_with("order unresolved past execution deadline")
                                 && timeout_lookup.due(now) {
                                 let fill_count=state.fills.len();
@@ -392,7 +398,7 @@ impl InventoryService {
                                         order_lookup_note=format!("entry hedge retry account check: {error:#}");
                                     }
                                 }
-                            } else if !minimum && state.pending.is_some() && state.status!=Status::NeedsAttention {
+                            } else if !minimum && !parallel && state.pending.is_some() && state.status!=Status::NeedsAttention {
                                 execution::advance(&mut state,&mut store,&workers,&current,now).await?;
                                 last_accounts=0;
                             } else if now.saturating_sub(last_repair_check)>=execution::REPAIR_RETRY_DELAY_MS
@@ -446,9 +452,9 @@ impl InventoryService {
                                         funding_warning.clear();next.funding_synced_ms=now;store.commit(&next,now,"funding_reconciled")?;state=next;
                                     }else {funding_warning="资金费同步暂不可用，等待重新核验".into();}
                                 }
-                                // During a terminal minimum wait, keep funds, funding and loss
-                                // valuation current, without activating the ordinary strategy.
-                                if minimum {return Ok(());}
+                                // Refresh accounts and funding during a retry delay, but never
+                                // evaluate a new strategy operation over an unfinished close.
+                                if minimum || parallel {return Ok(());}
                                 let mismatch=accounts.as_ref().is_some_and(|a|state.assert_reconciled(a).is_err());
                                 let recovery_due=state.recovery_after_ms.is_some_and(|t|now>=t);
                                 let mut fresh_recovery_evidence=false;

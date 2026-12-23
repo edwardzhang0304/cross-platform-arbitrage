@@ -144,6 +144,29 @@ fn prospective(s:&Snapshot)->Result<MinimumRecovery>{
         original_units:p.first_filled-p.paired_filled()-p.repair_filled,..Default::default()}))
 }
 
+/// Reuse the existing one-time Entropy dust recovery only when both original
+/// orders have settled and the independently verified gap is itself too small.
+/// Never top up for a depth shortage, a rounded price or an unknown order.
+pub(super) fn adopt_parallel(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
+    let m = prospective(s)?;
+    let p = s.pending.as_ref().context("missing parallel close")?;
+    ensure!(p.parallel_close.is_some() && p.minimum_recovery.is_none()
+        && p.first_terminal && p.hedge_terminal && p.repair.is_none() && p.align_close.is_none()
+        && m.original_units > 0, "parallel close still outstanding");
+    if s.loss_stop.is_some() || s.close_requested || s.stop_after_close || s.entry_margin_block.is_some()
+        || books.iter().any(|b| b.validate(now, s.config.book_max_age_ms).is_err())
+        || legal_reduction(s, E, direction(s,true), m.original_units, price(s, &books[1], direction(s,true), 0)?)? {
+        return Ok(false);
+    }
+    let p = s.pending.as_mut().unwrap();
+    p.failed = true;
+    p.repair_terminal = true;
+    check(s, &m)?;
+    s.pending.as_mut().unwrap().minimum_recovery = Some(m);
+    annotate(s, WAIT, false);
+    Ok(true)
+}
+
 pub(crate) fn plan(s:&Snapshot, books:&[Book;2], now:u64)->Result<OrderRequest>{
     let m=prospective(s)?;
     let left=check(s,&m)?;

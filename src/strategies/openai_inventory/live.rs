@@ -482,7 +482,9 @@ struct LighterLive {
     clock_evidence: Option<(u64, u64, u64)>,
 }
 impl LighterLive {
-    async fn inspect(&self, r: &OrderRequest) -> Result<OrderResult> {
+    async fn inspect(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>) -> Result<OrderResult> {
+        let started = crate::domain::now_ms();
+        let parallel = evidence.filter(|e| e.parallel_lighter_account.is_some());
         let auth = self.credential.auth_token(600)?;
         let cid = client_id(r);
         let active = self
@@ -490,6 +492,7 @@ impl LighterLive {
             .account_active_orders(&auth, self.credential.account_index, self.market.market_id)
             .await?;
         let mut order = bound_lighter_order(&active, &self.config, self.credential.account_index, r)?;
+        let mut inactive = Vec::new();
         let mut cursor = None;
         for _ in 0..32 {
             if order.is_some() {
@@ -510,6 +513,7 @@ impl LighterLive {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if parallel.is_some() { inactive.push(page); }
             if cursor.is_none() {
                 break;
             }
@@ -528,18 +532,26 @@ impl LighterLive {
                         None,
                     )
                     .await?;
-                let (server_ms, account) = self
-                    .client
-                    .inventory_dated_account(self.credential.account_index)
-                    .await?;
-                if expired_lighter_absence_for(
-                    r,
-                    server_ms,
-                    &account,
-                    &history,
-                    self.credential.account_index,
-                    self.market.market_id,
-                )? {
+                let mut trades = vec![history];
+                if parallel.is_some() {
+                    while trades.len() < 32 {
+                        let Some(next) = trades.last().and_then(|page| page["next_cursor"].as_str())
+                            .filter(|v| !v.is_empty()).map(str::to_owned) else { break };
+                        trades.push(self.client.inventory_history_page(&auth, self.credential.account_index,
+                            self.market.market_id, true, Some(next)).await?);
+                    }
+                }
+                let (server_ms, account) = self.client.inventory_dated_account(self.credential.account_index).await?;
+                let absent = if let Some(proof) = parallel {
+                    ensure!(self.config.market.lighter_market_id() == self.market.market_id, "RH lookup market changed");
+                    verify_parallel_lighter_absence(&self.config, r, proof, self.credential.account_index,
+                        &active, &inactive, &trades, &account, started, server_ms, crate::domain::now_ms())?;
+                    true
+                } else {
+                    expired_lighter_absence_for(r, server_ms, &account, &trades[0],
+                        self.credential.account_index, self.market.market_id)?
+                };
+                if absent {
                     return Ok(rejected(
                         "signed RH request expired; fresh account and trade history confirm no execution",
                     ));
@@ -787,11 +799,14 @@ impl VenueBackend for LighterLive {
                     return Err(e.context("RH submission uncertain; reconcile client id"));
                 }
             }
-            self.inspect(&r).await
+            self.inspect(&r, None).await
         })
     }
     fn lookup(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
-        Box::pin(async move { self.inspect(&r).await })
+        Box::pin(async move { self.inspect(&r, None).await })
+    }
+    fn lookup_reconciled(&mut self, r: OrderRequest, evidence: venue::LookupEvidence) -> BoxFuture<'_, OrderResult> {
+        Box::pin(async move { self.inspect(&r, Some(&evidence)).await })
     }
     fn account(&mut self) -> BoxFuture<'_, AccountEvidence> {
         Box::pin(async move {
@@ -870,6 +885,133 @@ impl VenueBackend for LighterLive {
             })
         })
     }
+}
+
+// Absence is a stronger assertion than finding a positive order match. Every
+// available representation of an identifier must agree, including string IDs.
+fn rh_identity(row: &Value, aliases: &[&str]) -> Result<i64> {
+    let mut ids = aliases.iter().filter_map(|&name| row.get(name));
+    let id = ids.next().and_then(integer).context("missing RH identity")?;
+    ensure!(ids.all(|v| integer(v) == Some(id)), "conflicting RH identities");
+    Ok(id)
+}
+
+fn complete_rh_rows<'a>(pages: &'a [Value], field: &str) -> Result<Vec<&'a Value>> {
+    let mut rows = Vec::new();
+    let mut cursors = std::collections::BTreeSet::new();
+    ensure!(!pages.is_empty(), "missing RH history");
+    for (i, page) in pages.iter().enumerate() {
+        ensure!(integer(&page["code"]) == Some(200), "RH history rejected");
+        let part = page[field].as_array().context("missing RH history rows")?;
+        let more = i+1 < pages.len();
+        let cursor = match page.get("next_cursor") {
+            None | Some(Value::Null) => "",
+            Some(v) => v.as_str().context("invalid RH cursor")?,
+        };
+        // inventory_history_page requests 100 rows. A full last page without
+        // continuation or an orphan cursor is not proof of the end of history.
+        ensure!((i == 0 || !part.is_empty()) && part.len() <= 100 && if more {
+            !part.is_empty() && !cursor.trim().is_empty() && cursors.insert(cursor)
+        } else { cursor.is_empty() && part.len() < 100 }, "incomplete RH history");
+        ensure!(page.get("has_more").is_none_or(|v| v.as_bool() == Some(more)), "RH page conflict");
+        rows.extend(part);
+    }
+    Ok(rows)
+}
+
+/// A missing client order ID alone is inconclusive. This read-only proof is
+/// available solely on recovery of a journaled parallel normal close.
+fn verify_parallel_lighter_absence(config: &InventoryConfig, r: &OrderRequest,
+    proof: &venue::LookupEvidence, account: i64, active: &Value, inactive: &[Value], trades: &[Value],
+    dated: &Value, started: u64, server_ms: u64, now: u64) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let market = i64::from(config.market.lighter_market_id());
+    ensure!(r.venue == Venue::Lighter && r.reduce_only && !r.id.is_empty() && r.units > 0
+        && r.limit > Decimal::ZERO && r.created_ms > 0 && r.expires_ms >= r.created_ms
+        && r.signed_expires_ms.is_some_and(|end| end == r.created_ms.saturating_add(599_000)
+            && r.expires_ms <= end)
+        && config.market == MarketPair::Openai && proof.request_id == r.id && proof.market == config.market
+        && account >= 0 && proof.parallel_lighter_account == Some(account)
+        && config.lighter_account_index == Some(account), "unbound RH close evidence");
+    let elapsed = now.checked_sub(started).context("RH lookup clock moved backwards")?;
+    let after = r.signed_expiry().saturating_add(30_000);
+    ensure!(elapsed <= 10_000 && started > after && server_ms.abs_diff(now) <= 15_000
+        && server_ms.saturating_sub(elapsed) > after, "RH server time does not prove expiry");
+    ensure!(complete_rh_rows(std::slice::from_ref(active), "orders")?.is_empty(),
+        "active RH orders prevent absence proof");
+    let accounts = dated["accounts"].as_array().context("missing RH accounts")?;
+    ensure!(integer(&dated["code"]) == Some(200) && accounts.len() == 1
+        && rh_identity(&accounts[0], &["account_index","index"])? == account
+        && config.lighter_address.as_ref().is_none_or(|address|
+            accounts[0]["l1_address"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(address))),
+        "RH account binding mismatch");
+    let positions = accounts[0]["positions"].as_array().context("missing RH positions")?;
+    let mut matched = 0;
+    for p in positions {
+        let index = rh_identity(p, &["market_id","market_index"])?;
+        let symbol = p["symbol"].as_str().context("missing RH position symbol")?;
+        ensure!((index == market) == (symbol == config.market.lighter_symbol()), "RH symbol mismatch");
+        if index != market { continue; }
+        let size = config.units(decimal(&p["position"])?)?;
+        let sign = integer(&p["sign"]).context("missing RH position sign")?;
+        ensure!(size >= r.units && sign == -r.side.sign() && size * sign == proof.position_units
+            && integer(&p["open_order_count"]) == Some(0) && integer(&p["pending_order_count"]) == Some(0),
+            "RH position or order counts disagree with ledger");
+        matched += 1;
+    }
+    ensure!(matched == 1, "missing or duplicate RH position");
+
+    let from = r.created_ms.saturating_sub(300_000);
+    let cid = client_id(r);
+    let mut known = BTreeMap::new();
+    for f in &proof.known_fills {
+        ensure!(f.venue == Venue::Lighter && !f.order_id.is_empty() && f.order_id != r.id
+            && (from..=server_ms).contains(&f.time_ms) && f.units > 0 && f.price > Decimal::ZERO
+            && f.fee.is_zero() && known.insert(f.id.as_str(), f).is_none(),
+            "RH request already filled or ledger inconsistent");
+    }
+    let mut orders = BTreeMap::new();
+    for row in complete_rh_rows(inactive, "orders")? {
+        let owner = rh_identity(row, &["owner_account_index"])?;
+        let order = rh_identity(row, &["order_index","order_id"])?;
+        let client = rh_identity(row, &["client_order_index","client_order_id"])?;
+        let ask = row["is_ask"].as_bool().context("missing RH order side")?;
+        let time = timestamp(&row["created_at"])?;
+        let filled = config.units(decimal(&row["filled_base_amount"])?)?;
+        let status = row["status"].as_str().context("missing RH order status")?;
+        ensure!(owner == account && rh_identity(row, &["market_index","market_id"])? == market
+            && ((status == "filled" && filled > 0) || status.starts_with("canceled") || status == "cancelled")
+            && order > 0 && client >= 0 && client != cid && time <= server_ms && filled >= 0
+            && orders.insert(order, (client, ask, time, filled, 0i64)).is_none(),
+            "unverified RH inactive order");
+    }
+    let mut seen = BTreeSet::new();
+    let mut previous = server_ms;
+    for row in complete_rh_rows(trades, "trades")? {
+        let time = timestamp(row.get("timestamp").or_else(||row.get("transaction_time"))
+            .context("missing RH trade time")?)?;
+        let tid = rh_identity(row, &["trade_id","trade_id_str"])?;
+        let ask = rh_identity(row, &["ask_account_id"])? == account;
+        let bid = rh_identity(row, &["bid_account_id"])? == account;
+        ensure!(ask != bid && rh_identity(row, &["market_id","market_index"])? == market
+            && tid > 0 && time <= previous && seen.insert(tid), "ambiguous RH trade history");
+        previous = time;
+        if time < from { continue; }
+        let f = known.remove(tid.to_string().as_str()).context("unknown RH trade in lookup window")?;
+        let client = rh_identity(row, if ask { &["ask_client_id","ask_client_id_str"] }
+            else { &["bid_client_id","bid_client_id_str"] })?;
+        let oid = rh_identity(row, if ask { &["ask_id","ask_id_str"] } else { &["bid_id","bid_id_str"] })?;
+        let (owner_client, selling, _, _, recorded) = orders.get_mut(&oid).context("missing RH trade order")?;
+        let other = OrderRequest { id: f.order_id.clone(), ..r.clone() };
+        ensure!(client != cid && client == client_id(&other) && client == *owner_client && ask == *selling
+            && f.time_ms == time && (f.side == Side::Sell) == ask
+            && config.units(decimal(&row["size"])?)? == f.units && decimal(&row["price"])? == f.price
+            && integer(&row["taker_fee"]) == Some(0), "RH trade differs from ledger");
+        *recorded = recorded.checked_add(f.units).context("RH trade quantity overflow")?;
+    }
+    ensure!(known.is_empty() && orders.values().all(|&(_, _, time, filled, recorded)|
+        (time < from && recorded == 0) || filled == recorded), "incomplete RH trade evidence");
+    Ok(())
 }
 
 fn expired_lighter_absence_for(
@@ -1644,6 +1786,102 @@ mod tests {
             1788838838598
         );
     }
+    #[test]
+    fn parallel_rh_absence_requires_complete_other_fills_and_bound_signed_position() {
+        let now = 1_799_000_000_000u64;
+        let config = InventoryConfig { lighter_account_index: Some(55), ..Default::default() };
+        for align in [false, true] {
+            let request = OrderRequest {
+                id: if align { "p-v2-align-close-2" } else { "p-v2-first" }.into(),
+                venue: Venue::Lighter, side: Side::Buy, units: 100, limit: Decimal::from(1500),
+                arrival_mid: None, reduce_only: true, created_ms: now-640_000,
+                expires_ms: now-635_000, signed_expires_ms: Some(now-41_000),
+            };
+            let mut s = Snapshot::new(config.clone()).unwrap();
+            s.direction = Direction::LighterShort;
+            let mut op: Operation = serde_json::from_value(json!({
+                "id":"p","action":"close","level":0,"requested_units":100,"created_ms":request.created_ms,
+                "first":null,"hedge":null,"repair":null,"first_terminal":align,"hedge_terminal":align,
+                "repair_terminal":false,"first_filled":0,"hedge_filled":0,"repair_filled":0,
+                "first_value":"0","hedge_value":"0","failed":false,"repair_attempt":2
+            })).unwrap();
+            if align { op.align_close = Some(request.clone()); } else { op.first = Some(request.clone()); }
+            s.pending = Some(op);
+            assert!(venue::LookupEvidence::from_snapshot(&s,&request).parallel_lighter_account.is_none());
+            s.pending.as_mut().unwrap().parallel_close = Some(Default::default());
+            let unrelated = OrderRequest { id: "old-v2-hedge".into(), ..request.clone() };
+            assert!(venue::LookupEvidence::from_snapshot(&s,&unrelated).parallel_lighter_account.is_none());
+            let previous = client_id(&unrelated);
+            s.record_fill(&Fill { id: "432".into(), order_id: unrelated.id, venue: Venue::Lighter,
+                side: Side::Sell, units: 1000, price: Decimal::from(1499),
+                fee: Decimal::ZERO, time_ms: now-650_000 }, None).unwrap();
+            let proof = venue::LookupEvidence::from_snapshot(&s,&request);
+            assert_eq!(proof.parallel_lighter_account,Some(55));
+            for case in 0..31 {
+                let mut r = request.clone();
+                let mut e = proof.clone();
+                let mut server = now;
+                let mut active = json!({"code":200,"orders":[]});
+                let mut account = json!({"code":200,"accounts":[{"index":55,"positions":[
+                    {"market_id":42,"symbol":"OPENAI","position":"0.1000","sign":-1,
+                     "open_order_count":0,"pending_order_count":0}]}]});
+                let mut orders = vec![json!({"code":200,"orders":[{"owner_account_index":55,"market_index":42,
+                    "client_order_index":previous,"order_index":752,"created_at":now-651_000,
+                    "filled_base_amount":"0.1000","is_ask":true,"status":"filled"}]})];
+                let mut trades = vec![json!({"code":200,"trades":[{"market_id":42,"trade_id":432,
+                    "ask_account_id":55,"bid_account_id":108,"ask_id":752,"ask_client_id":previous,
+                    "size":"0.1000","price":"1499","taker_fee":0,"timestamp":now-650_000}]})];
+                match case {
+                    0 => {}
+                    1 => r.reduce_only = false,
+                    2 => e.parallel_lighter_account = None,
+                    3 => e.parallel_lighter_account = Some(777),
+                    4 => account["accounts"][0]["index"] = json!(999),
+                    5 => account["accounts"][0]["positions"][0]["sign"] = json!(1),
+                    6 => account["accounts"][0]["positions"][0]["position"] = json!("0"),
+                    7 => account["accounts"][0]["positions"][0]["symbol"] = json!("ANTHROPIC"),
+                    8 => account["accounts"][0]["positions"][0]["pending_order_count"] = json!(1),
+                    9 => active["orders"] = json!([{}]),
+                    10 => orders[0]["next_cursor"] = json!("missing"),
+                    11 => trades[0]["next_cursor"] = json!("missing"),
+                    12 => e.known_fills[0].order_id = r.id.clone(),
+                    13 => e.known_fills.clear(),
+                    14 => trades[0]["trades"] = json!([]),
+                    15 => trades[0]["trades"][0]["price"] = json!("1498"),
+                    16 => trades[0]["trades"][0]["bid_account_id"] = json!(55),
+                    17 => trades[0]["trades"][0]["ask_client_id"] = json!(client_id(&r)),
+                    18 => trades[0]["trades"][0]["ask_id"] = json!(800),
+                    19 => trades[0]["trades"][0]["trade_id_str"] = json!("999"),
+                    20 => orders[0]["orders"][0]["client_order_index"] = json!(client_id(&r)),
+                    21 => orders[0]["orders"][0]["filled_base_amount"] = json!("0.2000"),
+                    22 => server = r.signed_expiry()+30_000,
+                    23 => server = now+16_000,
+                    24 => r.signed_expires_ms = None,
+                    25 => e.position_units = -999,
+                    26 => trades[0]["trades"][0]["taker_fee"] = json!(1),
+                    27 => trades[0]["trades"][0]["size"] = json!("0.1001"),
+                    28 => e.market = MarketPair::Anth,
+                    29 => trades[0]["trades"][0]["timestamp"] = json!(now-650_001),
+                    _ => { e.known_fills.clear(); trades[0]["trades"] = json!([]); }
+                }
+                let result = verify_parallel_lighter_absence(&config,&r,&e,55,&active,&orders,&trades,
+                    &account,now-100,server,now);
+                assert_eq!(result.is_ok(), case == 0, "align={align} case={case}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rh_parallel_history_rejects_full_terminal_pages_and_cursor_gaps() {
+        let page = json!({"code":200,"trades":vec![json!({});100]});
+        assert!(complete_rh_rows(&[page.clone()], "trades").is_err());
+        let mut first = page;
+        first["next_cursor"] = json!("another");
+        let last = json!({"code":200,"trades":[{}]});
+        assert!(complete_rh_rows(&[first.clone(),last.clone()], "trades").is_ok());
+        assert!(complete_rh_rows(&[first.clone(),first,last], "trades").is_err());
+    }
+
     #[test]
     fn rh_expired_absence_requires_fresh_time_flat_account_and_complete_history() {
         let now = crate::domain::now_ms();

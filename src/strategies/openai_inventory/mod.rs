@@ -40,6 +40,8 @@ pub use service::*;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod parallel_close_tests;
+#[cfg(test)]
 mod liquidation_tests;
 #[cfg(test)]
 mod live_limits_tests;

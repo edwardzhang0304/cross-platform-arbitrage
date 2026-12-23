@@ -1,6 +1,6 @@
 //! Settlement-time funding attribution shared by reporting and normal profit exits.
 use super::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -192,6 +192,84 @@ struct MinimumExposure {
 
 fn owns(order: &str, operation: &str) -> bool {
     order == operation || order.starts_with(&format!("{operation}-v2-"))
+}
+
+/// Rebuild the two close totals from deduplicated executions, including retries
+/// whose request slots have already been cleared. The totals may still differ
+/// while repairing. Never infer a fill from an account balance or an order ack.
+pub(super) fn verify_parallel_close_receipts(s: &Snapshot, op: &Operation) -> Result<()> {
+    use Venue::{Entropy, Lighter};
+    ensure!(op.parallel_close.is_some() && op.action == Action::Close && !op.id.is_empty()
+        && op.first_venue == Lighter && op.unwind_hedge.is_none() && op.unwind_hedge_filled == 0
+        && op.requested_units > 0 && op.requested_units % s.config.common_step() == 0
+        && !s.closed_lot_allocations.contains_key(&op.id), "invalid parallel close reservation");
+    let prefix = format!("{}-v2-", op.id);
+    let first = op.first.as_ref().context("missing parallel Lighter request")?;
+    let hedge = op.hedge.as_ref().context("missing parallel Entropy request")?;
+    for (r, v, name) in [(first, Lighter, "first"), (hedge, Entropy, "hedge")] {
+        ensure!(r.id == format!("{prefix}{name}") && r.venue == v && r.reduce_only
+            && r.units == op.requested_units && r.side == s.direction.side(v, Action::Close)
+            && r.limit > Decimal::ZERO, "invalid parallel close request");
+    }
+    let numbered = |id: &str, kind: &str, last: u32| id.strip_prefix(kind)
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n > 0 && n <= last && id == format!("{kind}{n}"));
+    let minimum = op.minimum_recovery.as_ref();
+    let mut closed = [0i64; 2];
+    let mut values = [Decimal::ZERO; 2];
+    let (mut aligned, mut repaired, mut added, mut exited) = (0i64, 0i64, 0i64, 0i64);
+    for (key, f) in &s.fills {
+        let Some(id) = f.order_id.strip_prefix(&prefix) else {
+            ensure!(f.order_id != op.id, "unidentified parallel close fill");
+            continue;
+        };
+        let (v, request, counter) = match id {
+            "first" => (Lighter, Some(first), None),
+            "hedge" => (Entropy, Some(hedge), None),
+            x if numbered(x, "align-close-", op.repair_attempt) => (Lighter, None, Some(&mut aligned)),
+            x if numbered(x, "repair-", op.repair_attempt) => (Entropy, None, Some(&mut repaired)),
+            x if minimum.is_some_and(|m| m.add_attempts > 0 && x == format!("min-add-{}", m.add_attempts))
+                => (Entropy, None, Some(&mut added)),
+            x if minimum.is_some_and(|m| numbered(x, "min-exit-", m.exit_attempts))
+                => (Entropy, None, Some(&mut exited)),
+            _ => anyhow::bail!("unrecognized parallel close fill"),
+        };
+        let opening = id.starts_with("min-add-");
+        ensure!(f.venue == v && !f.id.is_empty() && *key == format!("{v:?}:{}", f.id)
+            && s.fill_opening.get(key) == Some(&opening)
+            && f.side == s.direction.side(v, if opening { Action::Open } else { Action::Close })
+            && f.units > 0 && f.units % s.config.market.venue_step(v) == 0 && f.price > Decimal::ZERO
+            && request.is_none_or(|r| if r.side == Side::Buy { f.price <= r.limit } else { f.price >= r.limit }),
+            "invalid parallel close execution");
+        if let Some(n) = counter {
+            *n = n.checked_add(f.units).context("parallel close quantity overflow")?;
+        }
+        if id.starts_with("min-") { continue; }
+        let i = v.index();
+        closed[i] = closed[i].checked_add(f.units).context("parallel close quantity overflow")?;
+        // Lighter alignments extend first_value. Entropy repairs, unlike the
+        // original hedge order, only affect realized cash and repair_filled.
+        if v == Lighter || request.is_some() {
+            values[i] = f.price.checked_mul(Decimal::from(f.units))
+                .and_then(|cost| values[i].checked_add(cost)).context("parallel close value overflow")?;
+        }
+    }
+    ensure!(closed.iter().all(|&n| n <= op.requested_units)
+        && closed[0] == op.first_filled && aligned == op.align_close_filled
+        && closed[1] - repaired == op.hedge_filled && values == [op.first_value, op.hedge_value],
+        "parallel close receipts disagree");
+    if let Some(m) = minimum {
+        ensure!(added == m.added_units && exited == m.exited_units && m.original_units > 0
+            && closed[0] - closed[1] == m.original_units,
+            "parallel minimum recovery receipts disagree");
+        // minimum_recovery::finish credits the original deficit exactly once
+        // after all temporary exposure has also been sold.
+        if m.current.is_none() && exited - added == m.original_units && op.repair_filled != repaired {
+            repaired += m.original_units;
+        }
+    }
+    ensure!(repaired == op.repair_filled, "parallel repair receipts disagree");
+    Ok(())
 }
 
 /// Replay settlement-time exposure, not the current group's size or fetch time.

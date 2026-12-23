@@ -335,8 +335,21 @@ pub struct MinimumRecovery {
     pub reason: String,
 }
 
+/// Present only after both normal close intents have been journaled together.
+/// Legacy in-flight operations keep their original serial reconciliation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParallelClose {
+    /// A fresh account read must follow the latest order observation.
+    pub observed_ms: u64,
+    /// Do not keep resubmitting a venue-rejected minimum at the same notional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_minimum: Option<(Venue, Decimal)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Operation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_close: Option<ParallelClose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_recovery: Option<MinimumRecovery>,
     /// Only new entries opt in. Never reinterpret an older in-flight repair.
@@ -836,6 +849,12 @@ impl Snapshot {
             || (op.align_close.is_some() && !op.align_close_terminal)
         {
             bail!("operation has unresolved order");
+        }
+        if op.parallel_close.is_some() {
+            super::accounting::verify_parallel_close_receipts(self, &op)?;
+            ensure!(op.hedge_terminal && op.first_filled % self.config.common_step() == 0
+                && op.hedge_filled.checked_add(op.repair_filled) == Some(op.first_filled),
+                "parallel close has unmatched executions");
         }
         let paired = op.paired_filled();
         ensure!(
