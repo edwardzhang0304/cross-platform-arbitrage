@@ -129,8 +129,13 @@ try {
   $Monitor = (Invoke-WebRequest "$Base/openai-inventory").Content
   if ($Monitor -notmatch '/assets/openai-market-visuals.js') { throw 'Chart asset missing' }
   if ($Monitor -notmatch '/assets/inventory-components.js') { throw 'Inventory components missing' }
-  if ($Monitor -notmatch '最近 8 小时' -or $Monitor -notmatch '/assets/monitor-shell.js') { throw 'Eight-hour glass monitor missing' }
-  if ($Monitor -notmatch '5 分钟 / 根' -or $Monitor -notmatch 'comparison-chart-entry' -or $Monitor -notmatch 'comparison-chart-exit') { throw 'Five-minute candle controls missing' }
+  # The caption was removed. Check the shipped interval definition and controls directly.
+  if (!$Monitor.Contains('/assets/monitor-shell.js') -or !$Monitor.Contains('id="entry-trend"') -or !$Monitor.Contains('8 小时行情')) { throw 'Eight-hour glass monitor missing' }
+  if (!$ChartScript.Contains("'5m':{ms:300000,slots:96,label:'5 分钟',span:'8 小时'}")) { throw 'Five-minute chart must cover eight hours' }
+  if (!$Monitor.Contains('id="comparison-period-5m"') -or !$Monitor.Contains('id="comparison-chart-entry"') -or !$Monitor.Contains('id="comparison-chart-exit"')) { throw 'Five-minute candle controls missing' }
+  foreach ($Source in @($Monitor,$ExtraMonitor,$ChartScript)) {
+    if ($Source.Contains('comparison-chart-caption') -or $Source.Contains('盘口第一档 · U / 份')) { throw 'Removed K-line subtitle still present' }
+  }
   foreach ($Asset in @('glass-ui.js','control-center.js','control-center.css','monitor-shell.js','monitor.css','brand-glass.png','glass-background.webp','phosphor/style.css','phosphor/Phosphor.woff2')) {
     $AssetResponse=Invoke-WebRequest "$Base/assets/$Asset"
     if ($AssetResponse.StatusCode -ne 200 -or $AssetResponse.RawContentLength -le 0) { throw "Packaged UI asset unavailable: $Asset" }
