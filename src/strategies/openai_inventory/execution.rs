@@ -698,7 +698,7 @@ pub(super) async fn advance_with_hedge_evidence(
     let unsent_entry = reserved_entry(s);
     if unsent_entry && s.config.moving_spread {
         // Refresh the observation after an account check using the same fresh
-        // books that will be validated below, before rechecking the pullback.
+        // books that will be validated below, before rechecking the range and direction.
         strategy::observe_entry_mean(s, books, now);
     }
     // No attempt marker means no request could have been sent. A transient
@@ -721,7 +721,7 @@ pub(super) async fn advance_with_hedge_evidence(
         );
         ensure!(
             strategy::entry_sampling_progress(s, now).ready,
-            "mean history no longer ready"
+            "entry history no longer ready"
         );
         let mut threshold = if s.config.moving_spread {
             ensure!(op.entry_slippage_bps.is_some(), "missing protected entry tier");
@@ -743,7 +743,7 @@ pub(super) async fn advance_with_hedge_evidence(
             "paired protected limits no longer meet entry threshold");
         if s.config.moving_spread {
             ensure!(moving::candidate(s,books,now,s.direction,op.requested_units,quote.spread)==Some(op.level),
-                "direction, high, inventory or range changed before dispatch");
+                "direction, inventory or range changed before dispatch");
         }
         Ok((quote.tier, threshold))
     };

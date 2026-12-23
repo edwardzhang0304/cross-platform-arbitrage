@@ -877,11 +877,11 @@ impl Snapshot {
                 opened_ms: now,
                 entry_spread: spread,
             });
-            if self.config.moving_spread { self.moving.opened(op.level); }
+            if self.config.moving_spread { super::strategy::clear_entry_confirmation(self); }
             if let Some(armed)=self.armed.get_mut(op.level) { *armed=false; }
             if let Some(rules) = &self.config.accumulation {
-                if self.config.moving_spread && super::moving::is_zone(op.level) {
-                    // Independent range fills affect the holding cap and 4h clock only.
+                if self.config.moving_spread && super::moving::is_legacy_zone(op.level) {
+                    // Legacy range fills affect the holding cap and 4h clock only.
                 } else if op.level >= self.config.max_groups {
                     self.time_adds_used += 1;
                     if Self::uses_time_slots(&self.config) {
@@ -928,10 +928,6 @@ impl Snapshot {
                 actual.push(CloseAllocation { lot_id: lot.id.clone(), units: take });
                 if lot.units == 0 && take > 0 {
                     self.trailing_lows.remove(&lot.id);
-                    if self.config.moving_spread && super::moving::is_zone(lot.level)
-                        && !self.close_requested && self.loss_stop.is_none() {
-                        self.moving.closed(lot.entry_spread, self.config.max_groups);
-                    }
                     if lot.level >= self.config.max_groups && Self::uses_time_slots(&self.config)
                         && self.time_add_lot_ids.as_mut().is_some_and(|ids| ids.remove(&lot.id)) {
                         self.time_adds_used = self.time_adds_used.saturating_sub(1);
@@ -943,7 +939,7 @@ impl Snapshot {
                     break;
                 }
             }
-            if self.config.moving_spread && !actual.is_empty() { self.moving.reset_highs(); }
+            if self.config.moving_spread && !actual.is_empty() { super::strategy::clear_entry_confirmation(self); }
             self.closed_lot_allocations.insert(op.id.clone(), actual);
             self.lots.retain(|x| x.units > 0);
             self.previous_group_exit.retain(|id, _| self.lots.iter().any(|l| &l.id == id));
@@ -964,7 +960,6 @@ impl Snapshot {
             self.anchor = None;
             self.armed.fill(true);
             if op.action == Action::Close && op.first_filled > 0 {
-                if self.config.moving_spread { self.moving.end_round(now); }
                 self.trailing_lows.clear();
                 if self.direction == Direction::LighterLong { self.first_armed = false; }
                 else { self.reverse_first_armed = false; }

@@ -298,19 +298,29 @@ test('per-lot decay targets come from backend and bind by lot ID',()=>{
   assert.match(rows[1],/平仓价差上限 35 U/);
   assert.match(f.element('inventory-tables').innerHTML,/当前需收窄/);
 });
-test('moving-spread lot tooltips distinguish tracking, activation and timeout',()=>{
+test('monitor shows the loaded entry confirmation without changing legacy values',()=>{
+  const f=fixture();
+  f.render();
+  assert.doesNotMatch(f.element('status-line').textContent,/确认/);
+  for (const seconds of [3,5]) {
+    f.payload.view.snapshot.config.entry_confirmation_ms=seconds*1000;
+    f.render();
+    assert.ok(f.element('status-line').textContent.includes('开仓和加仓确认 '+seconds+' 秒'));
+  }
+});
+test('moving-spread lot tooltips distinguish activation from tracking',()=>{
   const f=fixture(),v=f.payload.view;
   v.snapshot.config.moving_spread=true;
   v.profit_accounting={lots:[
     {lot_id:'b',take_profit_contraction:'5',exit_spread_ceiling:'5.2',trailing_rebound_spread:'3.21'},
-    {lot_id:'a',take_profit_contraction:'7',exit_spread_ceiling:'0.61',trailing_rebound_spread:null}
+    {lot_id:'a',take_profit_contraction:'5',exit_spread_ceiling:'2.61',trailing_rebound_spread:null}
   ]};
   f.render();
   const rows=f.element('lots').innerHTML.split('</tr>');
-  assert.match(rows[0],/降至 0.61 U 时启动移动止盈/);
+  assert.match(rows[0],/降至 2.61 U 时启动移动止盈/);
   assert.match(rows[1],/反弹到 3.21 U 且收窄至少 5.00 U/);
   v.profit_accounting.lots[0].trailing_rebound_spread=null;
   f.render();
-  assert.match(f.element('lots').innerHTML,/平仓价差上限 5.2 U/);
+  assert.match(f.element('lots').innerHTML,/降至 5.20 U 时启动移动止盈/);
   assert.doesNotMatch(f.element('inventory-tables').innerHTML,/线性降低/);
 });

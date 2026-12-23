@@ -20,8 +20,7 @@
     if(row.movingSpread){
       if(p.trailing_rebound_spread!=null)
         return `平仓价差反弹到 ${amount(p.trailing_rebound_spread)} 且收窄至少 ${amount(p.take_profit_contraction)}，净收益为正才平仓。`;
-      if(number(p.take_profit_contraction)===7)
-        return `平仓价差降至 ${amount(p.exit_spread_ceiling)} 时启动移动止盈。`;
+      return `平仓价差降至 ${amount(p.exit_spread_ceiling)} 时启动移动止盈。`;
     }
     return `平仓价差上限 ${p.exit_spread_ceiling} U，扣除手续费、滑点和资金费后净收益须为正。`;
   }

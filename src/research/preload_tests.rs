@@ -39,7 +39,7 @@ fn startup_bounds_timestamps_preserves_gaps_and_swaps_short_to_long_order() {
     let path = Fixture::new();
     let mut a = Archive::open(&path.0, NOW).unwrap();
     let slot = bucket(NOW, FIVE);
-    for ago in (1..=51).rev() {
+    for ago in (1..=99).rev() {
         if ago == 7 { continue; }
         let t = slot - ago * FIVE;
         a.save(&sample(t, 30 * SCALE)).unwrap();
@@ -53,12 +53,13 @@ fn startup_bounds_timestamps_preserves_gaps_and_swaps_short_to_long_order() {
     a.save(&current).unwrap();
 
     let result = read_preload(&path.0, NOW).unwrap();
-    assert_eq!(result.bars.len(), 49); // 49 closed minus one gap, plus the current slot.
-    let first = slot - 49 * FIVE + 298_000;
+    assert_eq!(result.bars.len(), 97); // 97 closed minus one gap, plus the current slot.
+    let first = slot - 97 * FIVE + 298_000;
     assert_eq!(result.bars[0], (first, [Decimal::new(-4_202_500_001, 8), Decimal::new(4_197_500_001, 8)]));
     assert!(!result.bars.iter().any(|(at,_)| bucket(*at,FIVE) == slot - 7 * FIVE));
     assert_eq!(result.bars.last().unwrap(), &(NOW, [Decimal::new(4975,3), Decimal::new(-5025,3)]));
-    assert_eq!(result.seconds.first().unwrap().0, slot - 25 * FIVE + 298_000);
+    assert_eq!(result.seconds.first().unwrap().0, slot - 96 * FIVE);
+    assert_eq!(result.seconds.len(), 95 * 2 + 1);
     assert!(result.seconds.windows(2).all(|p| p[0].0 < p[1].0));
     let (at, b) = result.seconds.last().unwrap();
     assert_eq!(*at, NOW);
@@ -72,6 +73,27 @@ fn startup_bounds_timestamps_preserves_gaps_and_swaps_short_to_long_order() {
     let old = read_preload(&path.0, NOW).unwrap();
     assert_eq!(old.seconds.last().unwrap().0, NOW);
     assert!(old.bars.iter().all(|(t,_)| *t < slot));
+}
+
+#[test]
+fn eight_hour_depth_rolls_on_the_five_minute_boundary_and_keeps_the_prior_close_only_for_trend() {
+    let path = Fixture::new();
+    let mut archive = Archive::open(&path.0, NOW).unwrap();
+    let slot = bucket(NOW, FIVE);
+    let start = slot - 8 * 3_600_000;
+    for at in [start - 1000, start, start + FIVE - 1000, start + FIVE,
+        slot - 1000, slot, slot + FIVE - 1000, slot + FIVE] {
+        archive.save(&sample(at, 31 * SCALE)).unwrap();
+    }
+    let before = read_preload(&path.0, slot + FIVE - 1).unwrap();
+    assert_eq!(before.bars.first().unwrap().0, start - 1000);
+    assert_eq!(before.seconds.first().unwrap().0, start);
+    assert_eq!(before.seconds.last().unwrap().0, slot + FIVE - 1000);
+    let after = read_preload(&path.0, slot + FIVE).unwrap();
+    assert_eq!(after.bars.first().unwrap().0, start + FIVE - 1000);
+    assert_eq!(after.seconds.first().unwrap().0, start + FIVE);
+    assert_eq!(after.seconds.last().unwrap().0, slot + FIVE);
+    assert_eq!(DEPTH_LIMIT, 29_100);
 }
 
 #[test]
@@ -142,19 +164,21 @@ fn archived_closes_and_depth_restore_strategy_history_without_trading() {
 
     let path = Fixture::new();
     let mut archive = Archive::open(&path.0, NOW).unwrap();
-    let start = bucket(NOW, FIVE) - 49 * FIVE;
-    for i in 0..49 {
+    let start = bucket(NOW, FIVE) - 97 * FIVE;
+    for i in 0..97 {
         let at = start + i * FIVE + FIVE - 1000;
         let value = 30 + (i / 12) as i64 * 2;
         archive.save(&sample(at, value * SCALE)).unwrap();
     }
-    // The still-open candle must not change the trend of the 49 closed ones.
+    // The still-open candle must not change the trend of the 97 closed ones.
     archive.save(&sample(NOW - 1000, 10 * SCALE)).unwrap();
     let mut config = crate::profiles::paper_config(MarketPair::Openai).unwrap();
     config.set_initial_capital(10).unwrap();
     let mut state = Snapshot::new(config.clone()).unwrap();
     let initial = serde_json::to_value(&state).unwrap();
     let source = read_preload(&path.0, NOW).unwrap();
+    assert_eq!(source.bars.len(), 98);
+    assert_eq!(source.seconds.len(), 97);
     source.prepare(config, NOW).unwrap().apply(&mut state, NOW);
 
     assert_eq!(state.moving.trend(NOW, Direction::LighterShort), Some(Trend::Rising));
@@ -163,4 +187,14 @@ fn archived_closes_and_depth_restore_strategy_history_without_trading() {
     let mut restored = serde_json::to_value(&state).unwrap();
     restored["moving"] = initial["moving"].clone();
     assert_eq!(restored, initial);
+
+    // Keep the same best prices but leave only 200 units for either direction
+    // in a single closed slot. A valid trend cannot replace a full-size book.
+    let thin_at = start + 42 * FIVE - 1000;
+    archive.db.execute("UPDATE seconds SET e_bids=substr(e_bids,1,16),
+        e_asks=substr(e_asks,1,16) WHERE second=?1", [thin_at / 1000]).unwrap();
+    let mut thin = Snapshot::new(state.config.clone()).unwrap();
+    read_preload(&path.0, NOW).unwrap().prepare(thin.config.clone(), NOW).unwrap().apply(&mut thin, NOW);
+    assert_eq!(thin.moving.trend(NOW, Direction::LighterShort), Some(Trend::Rising));
+    assert!(!strategy::entry_sampling_progress(&thin, NOW).ready);
 }

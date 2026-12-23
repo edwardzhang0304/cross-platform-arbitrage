@@ -36,6 +36,9 @@ function checkArchitecture() {
   assert.equal(anth.entry_slippage_bps??anth.execution_slippage_bps,'1');
   assert.equal(openai.moving_spread,true);
   assert.equal(anth.moving_spread??false,false);
+  assert.equal(openai.entry_confirmation_ms,3000);
+  assert.equal(anth.entry_confirmation_ms,5000);
+  delete openai.entry_confirmation_ms;delete anth.entry_confirmation_ms;
   delete openai.moving_spread;delete anth.moving_spread;
   delete openai.entry_slippage_bps;delete anth.entry_slippage_bps;
   assert.deepEqual(openai,anth);

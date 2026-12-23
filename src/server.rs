@@ -363,7 +363,7 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
             crate::lighter_runtime::LighterApiCredential::from_hex(index,key_index,&r.lighter_key).context("Lighter API 私钥格式错误")?;
             let mut strategy: InventoryConfig = serde_json::from_str(include_str!("../config/strategy.example.json"))?;
             strategy.market=app.paths.market;
-            if strategy.market==MarketPair::Anth {strategy.entry_slippage_bps=None;strategy.moving_spread=false;}
+            if strategy.market==MarketPair::Anth {strategy.entry_slippage_bps=None;strategy.moving_spread=false;strategy.entry_confirmation_ms=Some(5_000);}
             strategy.set_initial_capital(app.paths.profile.capital_multiplier)?;
             if !app.paths.profile.is_legacy() || strategy.market==MarketPair::Anth {strategy.lighter_account=app.paths.profile.alias("lighter");strategy.entropy_account=app.paths.profile.alias("entropy");}
             strategy.entropy_address=r.entropy_address.clone(); strategy.lighter_account_index=Some(index);strategy.lighter_address=Some(r.lighter_address.clone());
@@ -581,7 +581,7 @@ mod account_host_tests {
         for (i,path) in paths.iter().enumerate() {
             let mut c:InventoryConfig=serde_json::from_str(include_str!("../config/strategy.example.json")).unwrap();
             c.market=path.market;
-            if c.market==MarketPair::Anth {c.entry_slippage_bps=None;c.moving_spread=false;}
+            if c.market==MarketPair::Anth {c.entry_slippage_bps=None;c.moving_spread=false;c.entry_confirmation_ms=Some(5_000);}
             c.set_initial_capital(path.profile.capital_multiplier).unwrap();
             c.lighter_account=path.profile.alias("lighter");c.entropy_account=path.profile.alias("entropy");
             c.lighter_account_index=Some(100+i as i64);c.lighter_address=Some(format!("0x{:040x}",11+i));

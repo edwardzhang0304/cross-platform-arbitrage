@@ -15,6 +15,12 @@ fn inventory(market: MarketPair, direction: Direction, scale: u32, lots: &[(i64,
     s.funding_synced_ms = NOW - 2_000;
     s.direction = direction;
     for (level, &(size, spread)) in lots.iter().enumerate() {
+        // The current OPENAI rules require an actual rebound even on old
+        // lots. Give the eligible lots a previous low below all test quotes
+        // so these tests exercise sizing, venue minimums and cost gates.
+        if s.config.moving_spread && spread >= 46 {
+            s.trailing_lows.insert(format!("group-{level}"), Decimal::from(19));
+        }
         s.lots.push(Lot {
             id: format!("group-{level}"),
             level,

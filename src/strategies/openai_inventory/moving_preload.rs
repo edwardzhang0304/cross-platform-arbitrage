@@ -1,4 +1,4 @@
-//! Warm only the three market observation windows. No historical observation
+//! Warm only the market observation windows. No historical observation
 //! is routed through evaluate(), the live books, or an order confirmation.
 use super::*;
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ impl Preload {
             "unexpected preload profile");
         let mut replay = Snapshot::new(config)?;
         for (ms, books) in self.seconds {
-            if ms >= at || at - ms > RANGE + BAR ||
+            if ms >= at || at / BAR - ms / BAR > WINDOW_BARS ||
                 replay.moving.sampled_ms.is_some_and(|last| ms / 1000 <= last / 1000) {
                 continue;
             }
@@ -27,25 +27,9 @@ impl Preload {
         let mut history = replay.moving;
         history.bars.clear();
         let closes = self.bars.into_iter().filter(|(ms,_)| {
-            *ms <= at && at / BAR - ms / BAR <= 49
+            *ms <= at && at / BAR - ms / BAR <= WINDOW_BARS + 1
         }).collect();
         Ok(Prepared { at, history, closes })
-    }
-}
-
-fn merge_extremes(
-    dest: &mut VecDeque<(u64, Decimal)>, source: VecDeque<(u64, Decimal)>,
-    now: u64, cutoff: u64, high: bool, covered: Option<(u64, u64)>,
-) {
-    let mut points = source.into_iter().filter(|(ms,_)| {
-        *ms > cutoff && *ms <= now &&
-            !covered.is_some_and(|(start,end)| (start / 1000..=end / 1000).contains(&(ms / 1000)))
-    }).map(|v| (v.0 / 1000, v)).collect::<BTreeMap<_,_>>();
-    // Never discard a live quote on a tie. Rebuild the monotone queue in
-    // chronological order so expiring its front still reveals the next extreme.
-    points.extend(dest.drain(..).map(|v| (v.0 / 1000, v)));
-    for (ms, price) in points.into_values() {
-        Extremes::push(dest, ms, price, high);
     }
 }
 
@@ -62,8 +46,7 @@ impl Prepared {
         }
         let old = self.history;
         let live = &mut state.moving;
-        let start = (now / BAR).saturating_sub(49);
-        let covered = live.first_ms.zip(live.sampled_ms);
+        let start = (now / BAR).saturating_sub(WINDOW_BARS + 1);
         let mut bars = live.bars.iter().copied()
             .filter(|(bucket,_)| (start..=now / BAR).contains(bucket))
             .collect::<BTreeMap<_,_>>();
@@ -80,29 +63,20 @@ impl Prepared {
         }
         live.bars = bars.into_iter().collect();
 
-        let Some(last) = old.sampled_ms else { return; };
-        // Time offline cannot fill a gap. A short history contributes only
-        // the coverage it actually has. Preserve longer uninterrupted runs.
-        let connected = now - last <= BAR && live.first_ms.is_none_or(|first| first <= last.saturating_add(BAR));
-        if connected {
-            let first = old.first_ms.unwrap_or(last);
-            let prior = covered.filter(|(_,end)| end.saturating_add(BAR) >= first);
-            if prior.is_none() { live.reset_highs(); }
-            live.first_ms = Some(prior.map_or(first, |(begin,_)| begin.min(first)));
-            live.sampled_ms = Some(last.max(live.sampled_ms.unwrap_or(0)));
-        }
-        // Opening or reducing inventory consumes the peak. Older fills and
-        // old flat rounds can never be the source of a second entry signal.
-        let consumed = state.last_action_ms.max(live.flat_until_ms.saturating_sub(FLAT_WAIT))
-            .max(state.last_open_completed.map_or(0, |(ms,_)| ms))
-            .max(state.lots.iter().map(|l| l.opened_ms).max().unwrap_or(0));
-        for (dest, src) in live.windows.iter_mut().zip(old.windows) {
-            dest.expire(now);
-            if connected {
-                let floor = now.saturating_sub(PEAK).max(consumed);
-                merge_extremes(&mut dest.highs, src.highs, now, floor, true, covered);
+        let first = (now / BAR).saturating_sub(WINDOW_BARS);
+        let mut ranges = live.ranges.iter().copied()
+            .filter(|(bucket,_)| (first..=now / BAR).contains(bucket))
+            .collect::<BTreeMap<_,_>>();
+        for (bucket, values) in old.ranges {
+            if bucket < first { continue; }
+            let row = ranges.entry(bucket).or_insert([None; 2]);
+            for (dest, src) in row.iter_mut().zip(values) {
+                if let Some(band) = src {
+                    *dest = Some(dest.map_or(band, |v| v.merge(band)));
+                }
             }
-            merge_extremes(&mut dest.lows, src.lows, now, now.saturating_sub(RANGE), false, covered);
         }
+        live.ranges = ranges.into_iter().collect();
+        live.sampled_ms = live.sampled_ms.max(old.sampled_ms);
     }
 }

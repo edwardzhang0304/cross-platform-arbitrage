@@ -11,7 +11,7 @@ pub fn current_config(previous: &InventoryConfig) -> Result<InventoryConfig> {
     previous.validate()?;
     let mut next = previous.clone();
     if next.market == MarketPair::Openai { next.entry_slippage_bps = Some(Decimal::from(4)); next.moving_spread = next.exit_policy == ExitPolicy::PerGroup;
-        if next.moving_spread { next.entry_confirmation_ms = Some(5_000); }
+        if next.moving_spread { next.entry_confirmation_ms = Some(3_000); }
     }
     let rules = next.accumulation.as_mut().context("升级需要现有同价加仓策略配置")?;
     if next.grid == Decimal::from(5) && rules.quota_scope == TimeAddQuotaScope::GridStage
@@ -93,7 +93,7 @@ pub fn migrate_snapshot(state: &mut Snapshot, desired: &InventoryConfig) -> Resu
     state.reason = format!("已升级，开仓滑点 {guard}，网格间距5/10/20U后固定20U，同价至少4小时，每档上限{}组。逐组24小时止盈衰减。原持仓和计时保留，等待账户核对后启动",
         desired.accumulation.as_ref().unwrap().max_time_adds);
     if desired.moving_spread {
-        state.reason = "已升级，4小时趋势、回落1U开仓、逐组移动止盈。原持仓与计时保留，等待账户核对后启动".into();
+        state.reason = "已升级，8小时区间首仓、3秒确认、逐组移动止盈。原持仓与计时保留，等待账户核对后启动".into();
     }
     Ok(true)
 }
@@ -124,32 +124,6 @@ fn close_identity(state: &Snapshot, p: &Operation) -> serde_json::Value {
         "operation_id": p.id, "requested_units": p.requested_units, "direction": state.direction,
         "first": p.first, "hedge": p.hedge, "allocations": p.close_allocations, "lot": p.close_lot_id,
     })
-}
-
-// Before moving windows, a cold start itself covered the flat cooldown.
-// When importing warm quotes, carry forward only a real recent final close,
-// never a later zero-fill attempt or the time of installation.
-fn legacy_flat_until(db: &Connection, state: &Snapshot, now: u64) -> Result<u64> {
-    let cutoff = now.saturating_sub(moving::FLAT_WAIT);
-    let mut flat = state.emergency_exit.as_ref().and_then(|p| p.completed_ms)
-        .into_iter().chain(state.liquidation_protection.as_ref().and_then(|p| p.completed_ms))
-        .filter(|ms| *ms > cutoff).max();
-    if state.last_action_ms > cutoff && !state.closed_lot_allocations.is_empty() {
-        let mut query = db.prepare("SELECT at_ms,body FROM events WHERE at_ms>?1
-            AND kind IN ('operation_matched','minimum_close_reconciled') ORDER BY seq DESC")?;
-        let mut rows = query.query([cutoff])?;
-        while let Some(row) = rows.next()? {
-            let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.get::<_,String>(1)?) else { continue; };
-            let Some(seq) = body["sequence"].as_u64() else { continue; };
-            let key = format!("openai-{}-{seq}", state.instance_id);
-            if body["groups"].as_u64() == Some(0) &&
-                state.closed_lot_allocations.get(&key).is_some_and(|v| v.iter().any(|a| a.units > 0)) {
-                flat = flat.max(Some(row.get(0)?));
-                break;
-            }
-        }
-    }
-    Ok(flat.map_or(0, |t| t.saturating_add(moving::FLAT_WAIT)))
 }
 
 fn prepare_ledger(path: &Path, desired: &InventoryConfig, source: Option<&InventoryConfig>) -> Result<Preparation> {
@@ -229,22 +203,19 @@ fn prepare_ledger(path: &Path, desired: &InventoryConfig, source: Option<&Invent
     let old_spacing = state.config.grid_spacing;
     let old_interval = state.config.accumulation.as_ref().map(|r| r.interval_ms);
     let old_entry_slippage = state.config.entry_slippage();
-    let legacy_flat = !state.config.moving_spread && desired.moving_spread && state.lots.is_empty();
+    let old_confirm = state.config.entry_confirmation_ms;
     if !migrate_snapshot(&mut state, desired)? { return Ok(Preparation::Unchanged); }
-    if legacy_flat {
-        state.moving.flat_until_ms = state.moving.flat_until_ms.max(
-            legacy_flat_until(&tx, &state, crate::domain::now_ms())?);
-    }
     let after = serde_json::to_string(&state)?;
     tx.execute("UPDATE state SET body=?1 WHERE id=1", [&after])?;
     let event = serde_json::json!({"from_grid":old_grid,"to_grid":desired.grid,
         "from_grid_spacing":old_spacing,"to_grid_spacing":desired.grid_spacing,
+        "from_entry_confirmation_ms":old_confirm,"to_entry_confirmation_ms":desired.entry_confirmation_ms,
         "moving_spread":desired.moving_spread,"profit_decay_ms":(!desired.moving_spread).then_some(strategy::PROFIT_DECAY_MS),"entry_high_water":state.entry_high_water,
         "from_entry_slippage_bps":old_entry_slippage,"to_entry_slippage_bps":desired.entry_slippage(),
         "from_interval_ms":old_interval,"to_interval_ms":CURRENT_TIME_ADD_INTERVAL_MS,
         "quota_scope":"grid_stage","time_adds_used":state.time_adds_used,
         "groups":state.lots.len(),"kept_positions":true});
-    let kind = if desired.moving_spread { "rules_moving_spread_v1" } else { "rules_capped_grid_24h_v1" };
+    let kind = if desired.moving_spread { "rules_range_v2" } else { "rules_capped_grid_24h_v1" };
     tx.execute("INSERT INTO events(at_ms,kind,body) VALUES(?1,?2,?3)",
         params![crate::domain::now_ms(),kind,event.to_string()])?;
     tx.commit()?;

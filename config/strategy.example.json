@@ -1,7 +1,7 @@
 {
   "mode":"live", "moving_spread":true, "lighter_account":"my_lighter_rh", "lighter_account_index":null,
   "entropy_account":"my_entropy", "entropy_address":"",
-  "sample_ms":15000, "decision_ms":1000, "entry_confirmation_ms":5000,
+  "sample_ms":15000, "decision_ms":1000, "entry_confirmation_ms":3000,
   "mean_window_ms":300000, "entry_offset":"0", "grid":"5", "grid_spacing":"capped_doubling",
   "accumulation":{"contraction_ratio":"0.5","entry_floor":"5","interval_ms":14400000,"max_time_adds":5,"quota_scope":"grid_stage"},
   "direction_policy":"both", "exit_policy":"per_group", "group_take_profit":"2", "shared_exit_conditions":true,

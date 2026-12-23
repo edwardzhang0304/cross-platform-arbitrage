@@ -55,7 +55,8 @@ function render(payload){
   $('mode-tag').hidden=profile.mode!=='paper';
   $('mode-tag').textContent=profile.mode==='paper'?'模拟账户 · 虚拟资金':'';
   $('mode-tag').className='badge';$('updated').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
-  $('status-line').textContent=`5 秒双次确认 · 逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
+  const confirmationMs=Number(v.snapshot.config.entry_confirmation_ms);
+  $('status-line').textContent=(confirmationMs>0?`开仓和加仓确认 ${confirmationMs/1000} 秒 · `:'')+`逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
   const market=marketPayload(v),visuals=window.OpenaiMarketVisuals;
   const quotes=visuals.quoteRows(market,Date.now(),true);
   components.render(v,quotes.length===2&&quotes.every(q=>q.fresh));

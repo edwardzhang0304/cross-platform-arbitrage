@@ -1074,8 +1074,8 @@ fn preload_checks_once_without_waiting_for_the_archive_reader() {
     try_preload(&mut reader,&mut s,now);
     assert!(reader.is_some());
     let mut h = moving::Preload::default();
-    for i in 1..=49 {
-        h.bars.push((now - (50-i)*300_000,[Decimal::from(30);2]));
+    for i in 1..=97 {
+        h.bars.push((now - (98-i)*300_000,[Decimal::from(30);2]));
     }
     assert!(tx.send(h.prepare(cfg,now).unwrap()).is_ok());
     try_preload(&mut reader,&mut s,now);

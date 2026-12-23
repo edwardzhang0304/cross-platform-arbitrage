@@ -8,6 +8,7 @@ const START: u64 = 1_000_000_000;
 
 fn fresh(direction: Direction) -> Snapshot {
     let mut c = crate::profiles::paper_config(MarketPair::Openai).unwrap();
+    c.entry_confirmation_ms = Some(5_000);
     c.moving_spread = false; // Legacy ledger fixture before rule migration.
     c.set_initial_capital(10).unwrap();
     let mut s = Snapshot::new(c).unwrap();

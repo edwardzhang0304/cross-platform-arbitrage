@@ -250,7 +250,7 @@ impl InventoryConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.moving_spread || (self.market == super::MarketPair::Openai
             && self.accumulation.is_some() && self.exit_policy == ExitPolicy::PerGroup
-            && self.shared_exit_conditions && self.entry_confirmation_ms == Some(5000)),
+            && self.shared_exit_conditions && matches!(self.entry_confirmation_ms, Some(3_000 | 5_000))),
             "moving spread requires paired per-group OPENAI execution");
         ensure!(self.grid_spacing != GridSpacing::CappedDoubling
             || (self.grid == Decimal::from(5) && self.accumulation.is_some()),

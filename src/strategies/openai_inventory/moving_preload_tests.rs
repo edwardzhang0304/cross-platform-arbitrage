@@ -18,25 +18,20 @@ fn fixture(dir: Direction, mode: Mode) -> Snapshot {
 
 fn source(s: &Snapshot) -> Preload {
     let mut h = Preload::default();
-    for i in 0..49 {
-        let t = NOW - (48-i)*BAR - 1000;
-        let p = [30,33,34,36,35][(i/12) as usize];
+    // The first close is the starting endpoint of the first hourly change.
+    // Only the next 96 completed buckets contribute to the entry range.
+    for i in 0..=96 {
+        let t = NOW - (96 - i) * BAR - 1000;
+        let p = if i == 96 { 40 } else { 30 + i / 12 };
         let b = books(s, &p.to_string(), t);
-        h.bars.push((t, [Direction::LighterLong, Direction::LighterShort].map(|d| d.top_entry(&b))));
-    }
-    for i in 0..=120 {
-        let t = NOW - (120-i)*60_000 - 1000;
-        h.seconds.push((t, books(s, match i { 1 => "19", 119 => "38", _ => "35" }, t)));
+        h.bars.push((t, DIRECTIONS.map(|d| d.top_entry(&b))));
+        if i > 0 { h.seconds.push((t, b)); }
     }
     h
 }
 
 fn restore(s: &mut Snapshot, h: Preload, now: u64) {
-    h.prepare(s.config.clone(), NOW).unwrap().apply(s, now);
-}
-
-fn peak(s: &Snapshot) -> Option<Decimal> {
-    Extremes::valid(&s.moving.windows[s.direction.long()].highs, NOW, PEAK)
+    h.prepare(s.config.clone(), now).unwrap().apply(s, now);
 }
 
 pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<serde_json::Value> {
@@ -45,145 +40,181 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<serde_json::Value> {
     restore(&mut s, h, NOW);
     assert_eq!(s.moving.trend(NOW, dir), Some(Trend::Rising));
     assert!(progress(&s, NOW).ready);
-    assert_eq!(peak(&s), Some(Decimal::from(38)));
-    let low = Extremes::valid(&s.moving.windows[dir.long()].lows, NOW, RANGE).unwrap();
-    assert!(low >= Decimal::from(19) && low < Decimal::from(20));
-    assert!(s.pending.is_none() && s.entry_confirmations == [None; 2]);
+    let band = s.moving.range(NOW, dir).unwrap();
+    assert_eq!(band, Band { low: Decimal::from(30), high: Decimal::from(40) });
+    let floor = required(&s, dir, NOW, 0).unwrap();
+    assert_eq!(floor, Decimal::from(38));
+    assert!(s.pending.is_none() && s.decision_observation.is_none());
+    assert_eq!(s.entry_confirmations, [None; 2]);
+    assert_eq!(s.time_entry_confirmations, [None; 2]);
     let mut result = Vec::new();
     for i in 0..=5 {
-        let t = NOW + i*1000;
+        let t = NOW + i * 1000;
         s.funding_synced_ms = t;
-        let b = books(&s, "37", t);
+        // The top quote at 38 still fails the protected limit check.
+        let b = books(&s, if i < 2 { "38" } else { "39" }, t);
         let a = accounts(&s, t);
         let op = strategy::evaluate(&mut s, &b, &a, t).unwrap();
-        assert_eq!(op.as_ref().map(|o| (o.action, o.level)), (i == 5).then_some((Action::Open, 0)));
+        assert_eq!(op.as_ref().map(|o| (o.action, o.level, o.min_entry_spread)),
+            (i == 5).then_some((Action::Open, 0, Some(floor))));
+        if i < 2 { assert_eq!(s.entry_confirmations, [None; 2]); }
+        else if i < 5 { assert_eq!(s.entry_confirmations[dir.long()], Some((NOW + 2000, 0))); }
         let decision = op.as_ref().map(|o| (o.action, o.level, o.requested_units, o.min_entry_spread));
-        result.push(serde_json::json!({"preload":dir,"tick":i,"decision":decision,"low":low}));
+        result.push(serde_json::json!({"preload":dir,"tick":i,"decision":decision,"band":band,"floor":floor}));
     }
     result
 }
 
 #[test]
 fn preloaded_quotes_do_not_count_as_live_order_confirmations() {
-    for dir in [Direction::LighterLong, Direction::LighterShort] {
+    for dir in DIRECTIONS {
         assert_eq!(trace(Mode::Paper, dir), trace(Mode::Live, dir));
     }
 }
 
 #[test]
-fn missing_candle_blocks_trend_and_short_depth_warms_only_the_remainder() {
+fn trend_requires_all_closes_but_first_entry_only_needs_executable_history() {
     let mut s = fixture(Direction::LighterShort, Mode::Paper);
     let mut h = source(&s);
-    h.bars.remove(7);
-    h.seconds.retain(|(ms,_)| *ms >= NOW - 480_000 - 1000);
+    let missing = h.bars.remove(7);
     restore(&mut s, h, NOW);
     assert_eq!(s.moving.trend(NOW, s.direction), None);
-    assert_eq!(progress(&s, NOW).covered_ms, 481_000);
-    for i in 1..=7 {
-        let t = NOW + i*60_000;
-        let b = books(&s,"35",t);
+    assert!(progress(&s, NOW).ready);
+    assert_eq!(required(&s, s.direction, NOW, 0), Some(Decimal::from(38)));
+    restore(&mut s, Preload { bars: vec![missing], ..Default::default() }, NOW);
+    assert_eq!(s.moving.trend(NOW, s.direction), Some(Trend::Rising));
+}
+
+#[test]
+fn a_missing_depth_bucket_cannot_be_filled_by_top_prices_or_time_alone() {
+    let mut s = fixture(Direction::LighterShort, Mode::Paper);
+    let mut h = source(&s);
+    h.seconds.remove(50);
+    restore(&mut s, h, NOW);
+    assert_eq!(s.moving.trend(NOW, s.direction), Some(Trend::Rising));
+    assert_eq!(progress(&s, NOW).covered_ms, 45 * BAR);
+    assert_eq!(s.moving.range(NOW, s.direction), None);
+    for i in 0..51 {
+        let t = NOW + i * BAR;
+        let b = books(&s, "35", t);
         observe(&mut s, &b, t);
-        assert_eq!(progress(&s,t).ready, i == 7);
+        assert_eq!(progress(&s, t).covered_ms, (45 + i) * BAR);
+        assert_eq!(progress(&s, t + BAR).ready, i == 50);
     }
 }
 
 #[test]
-fn discontinuity_stale_or_thin_quotes_cannot_restore_a_peak() {
+fn stale_future_and_thin_quotes_do_not_bridge_opposite_sides_of_the_book() {
     let mut s = fixture(Direction::LighterShort, Mode::Paper);
     let mut h = source(&s);
-    h.seconds.retain(|(ms,_)| *ms < NOW - 10*60_000 || *ms > NOW - 3*60_000);
-    let len = h.seconds.len();
-    h.seconds[len-2].1[0].bids[0].units = 1;
-    let mut stale = books(&s, "90", NOW - 60_000);
+    // Each direction is missing a different completed interval.
+    h.seconds[92].1[0].asks[0].units = 1;
+    h.seconds[93].1[0].bids[0].units = 1;
+    let t = h.seconds[93].0 - 10_000;
+    let mut stale = books(&s, "90", t);
     stale[1].received_ms -= 60_000;
-    h.seconds.push((NOW-500,stale));
-    h.seconds.push((NOW+1000,books(&s,"95",NOW+1000)));
+    h.seconds.insert(93, (t, stale));
+    h.seconds.push((NOW + 1000, books(&s, "95", NOW + 1000)));
+    h.bars.push((NOW + 1000, [Decimal::from(95); 2]));
     restore(&mut s, h, NOW);
-    assert!(!progress(&s,NOW).ready);
-    assert_eq!(peak(&s), Some(Decimal::from(35)));
-    let mut s = fixture(Direction::LighterShort, Mode::Paper);
+    assert_eq!(progress(&s, NOW).covered_ms, 3 * BAR);
+    assert!(!progress(&s, NOW).ready);
+    for dir in DIRECTIONS { assert_eq!(s.moving.range(NOW, dir), None); }
+    assert_eq!(s.moving.sampled_ms, Some(NOW - 1000));
+    assert_eq!(s.moving.bars.len(), 97);
     let h = source(&s);
-    restore(&mut s, h, NOW+BAR+1);
-    assert!(s.moving.bars.is_empty() && s.moving.first_ms.is_none());
+    restore(&mut s, h, NOW);
+    assert!(progress(&s, NOW).ready);
+    assert_eq!(s.moving.range(NOW, s.direction).unwrap().high, Decimal::from(40));
 }
 
 #[test]
-fn merge_keeps_live_and_consumed_state_and_never_shortens_cooldown() {
+fn a_partial_bucket_is_merged_without_affecting_finished_history_until_it_closes() {
     let mut s = fixture(Direction::LighterShort, Mode::Paper);
-    let closed = NOW-30_000;
-    s.last_action_ms = closed;
-    s.moving.end_round(closed);
-    s.moving.closed(Decimal::from(40), 20);
-    s.time_add_rebased_ms = Some(closed);
+    let mut h = source(&s);
+    let at = NOW + 30_000;
+    let old = NOW - 96 * BAR - 1000;
+    h.seconds.insert(0, (old, books(&s, "99", old)));
+    let b = books(&s, "60", at - 1000);
+    h.bars.push((at - 1000, DIRECTIONS.map(|d| d.top_entry(&b))));
+    h.seconds.push((at - 1000, b));
+    let prepared = h.prepare(s.config.clone(), at).unwrap();
+    let b = books(&s, "20", at + 1000);
+    observe(&mut s, &b, at + 1000);
+    prepared.apply(&mut s, at + 1000);
+    assert_eq!(s.moving.sampled_ms, Some(at + 1000));
+    assert_eq!(s.moving.bars.len(), 98);
+    assert_eq!(s.moving.ranges.len(), 97);
+    assert_eq!(required(&s, s.direction, at + 1000, 0), Some(Decimal::from(38)));
+    assert_eq!(s.moving.trend(at + 1000, s.direction), Some(Trend::Rising));
+    assert_eq!(s.moving.range(NOW + BAR, s.direction), Some(Band {
+        low: Decimal::from(20), high: Decimal::from(60),
+    }));
+    assert_eq!(s.moving.trend(NOW + BAR, s.direction), Some(Trend::Sideways));
+}
+
+#[test]
+fn repeated_merge_only_changes_observations_and_preserves_the_ledger() {
+    let mut s = fixture(Direction::LighterShort, Mode::Paper);
+    s.last_action_ms = NOW - 30_000;
+    s.time_add_rebased_ms = Some(s.last_action_ms);
     s.trailing_lows.insert("held".into(), Decimal::from(21));
-    let b = books(&s,"36",NOW);
+    let b = books(&s, "36", NOW);
     observe(&mut s, &b, NOW);
+    let mut expected = s.clone();
     for _ in 0..2 {
         let h = source(&s);
         restore(&mut s, h, NOW);
-        assert_eq!(s.moving.flat_until_ms, closed+FLAT_WAIT);
-        assert_eq!(s.moving.replacements, [Decimal::from(40)]);
-        assert_eq!(s.time_add_rebased_ms, Some(closed));
-        assert_eq!(s.trailing_lows["held"], Decimal::from(21));
+        expected.moving = s.moving.clone();
+        assert_eq!(serde_json::to_value(&s).unwrap(), serde_json::to_value(&expected).unwrap());
         assert_eq!(s.moving.sampled_ms, Some(NOW));
-        assert_eq!(s.moving.bars.len(), 50);
-        assert_eq!(peak(&s), Some(Decimal::from(36)));
-        assert_eq!(s.moving.trend(NOW,s.direction), Some(Trend::Rising));
+        assert_eq!(s.moving.bars.len(), 98);
+        assert_eq!(s.moving.ranges.len(), 97);
+        assert_eq!(s.moving.trend(NOW, s.direction), Some(Trend::Rising));
+        assert_eq!(required(&s, s.direction, NOW, 0), Some(Decimal::from(38)));
     }
 }
 
 #[test]
 fn newer_archived_close_completes_partial_ledger_bucket_but_live_wins_on_tie() {
-    for (ms, expected) in [(NOW-20_000,Trend::Rising),(NOW-1000,Trend::Sideways)] {
+    for (ms, expected) in [(NOW - 20_000, Trend::Rising), (NOW - 1000, Trend::Sideways)] {
         let mut s = fixture(Direction::LighterShort, Mode::Paper);
-        let b = books(&s,"33",ms);
-        observe(&mut s,&b,ms);
+        let b = books(&s, "33", ms);
+        observe(&mut s, &b, ms);
         let h = source(&s);
-        restore(&mut s,h,NOW);
-        assert_eq!(s.moving.trend(NOW,s.direction),Some(expected));
+        restore(&mut s, h, NOW);
+        assert_eq!(s.moving.trend(NOW, s.direction), Some(expected));
     }
 }
 
 #[test]
 fn late_data_does_not_interrupt_a_decision_or_order_recovery() {
-    for confirming in [false,true] {
-        let mut s = fixture(Direction::LighterShort,Mode::Paper);
-        if confirming { s.entry_confirmations[0] = Some((NOW-1000,0)); }
-        else { s.deferred_rules_recovery = true; }
+    for guard in 0..5 {
+        let mut s = fixture(Direction::LighterShort, Mode::Paper);
+        let mut now = NOW;
+        match guard {
+            0 => s.entry_confirmations[0] = Some((NOW - 1000, 0)),
+            1 => s.time_entry_confirmations[1] = Some((NOW - 1000, 21)),
+            2 => s.deferred_rules_recovery = true,
+            3 => now += BAR + 1,
+            _ => now -= 1,
+        }
         let before = serde_json::to_value(&s).unwrap();
-        let h = source(&s);
-        restore(&mut s,h,NOW);
-        assert_eq!(serde_json::to_value(&s).unwrap(),before);
+        source(&s).prepare(s.config.clone(), NOW).unwrap().apply(&mut s, now);
+        assert_eq!(serde_json::to_value(&s).unwrap(), before);
     }
 }
 
 #[test]
-fn warm_upgrade_from_rc47_preserves_only_the_remainder_of_the_actual_flat_cooldown() {
-    let root = std::env::temp_dir().join(format!("preload-flat-{}",uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("fixture.sqlite");
-    let mut s = fixture(Direction::LighterShort,Mode::Paper);
-    s.config.moving_spread = false;
-    s.status = Status::Stopped;
-    s.paused = true;
-    s.stop_requested = true;
-    s.closed_groups = 1;
-    s.opened_groups = 1;
-    let flat = crate::domain::now_ms() - 120_000;
-    s.last_action_ms = flat;
-    s.sequence = 2;
-    s.closed_lot_allocations.insert(format!("openai-{}-2",s.instance_id),
-        vec![CloseAllocation {lot_id:"first".into(),units:1000}]);
-    let (mut store,_) = store::Store::open(&path,&s.config).unwrap();
-    store.commit(&s,flat,"operation_matched").unwrap();
-    s.sequence = 3;
-    s.last_action_ms += 90_000;
-    store.commit(&s,s.last_action_ms,"operation_empty").unwrap();
-    drop(store);
-    let cfg = rules_upgrade::prepare_for_load(&path,&s.config).unwrap();
-    assert!(cfg.moving_spread);
-    let (store,loaded) = store::Store::open(&path,&cfg).unwrap();
-    assert_eq!(loaded.moving.flat_until_ms,flat+FLAT_WAIT);
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+fn old_flat_timer_and_short_windows_are_not_reused_on_upgrade() {
+    let mut s = fixture(Direction::LighterShort, Mode::Paper);
+    s.moving = serde_json::from_value(serde_json::json!({
+        "flat_until_ms": NOW + 900_000,
+        "first_ms": NOW - 8 * 3_600_000,
+        "windows": [{"highs": [[NOW - 1000, "99"]]}, {}]
+    })).unwrap();
+    assert!(!progress(&s, NOW).ready);
+    let h = source(&s);
+    restore(&mut s, h, NOW);
+    assert_eq!(required(&s, s.direction, NOW, 0), Some(Decimal::from(38)));
 }

@@ -2,23 +2,25 @@
 //! Funding, fees, order sizing and confirmations remain in the normal exit path.
 use super::*;
 
-const TIMEOUT_MS: u64 = 8 * 60 * 60 * 1_000;
-const ARM: Decimal = Decimal::from_parts(7, 0, 0, false, 0);
 pub(crate) const FLOOR: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
-const REBOUND: Decimal = Decimal::ONE;
+const REBOUND_RATE: Decimal = Decimal::from_parts(1, 0, 0, false, 1);
 
-pub(super) fn unarmed_target(lot: &Lot, now: u64) -> Decimal {
-    if now.saturating_sub(lot.opened_ms) >= TIMEOUT_MS { FLOOR } else { ARM }
+pub(super) fn unarmed_target(_lot: &Lot, _now: u64) -> Decimal {
+    FLOOR
 }
 
 pub(crate) fn rebound_spread(s: &Snapshot, lot: &Lot) -> Option<Decimal> {
     if !s.config.moving_spread { return None; }
-    s.trailing_lows.get(&lot.id).map(|low| *low + REBOUND)
+    // Derive the trigger from this lot's durable low, including after a
+    // partial close or a restart. A rebound never shrinks its own threshold.
+    let low = *s.trailing_lows.get(&lot.id)?;
+    let contraction = lot.entry_spread - low;
+    Some(low + (contraction * REBOUND_RATE).clamp(Decimal::ONE, Decimal::from(3)))
 }
 
 /// Prefer the largest protected paired slice, then the tightest guard.
 /// Track the executable VWAP, rather than using the changing guard allowance
-/// as market movement. The 7U and 5U gates both use worst-case limits.
+/// as market movement. Both arming and exit require 5U at the protected limits.
 fn observation(s: &Snapshot, books: &[Book; 2], units: i64, now: u64) -> Result<Option<(Decimal, Decimal)>> {
     let mut size = 0;
     let mut bound = Decimal::ZERO;
@@ -36,19 +38,18 @@ fn observation(s: &Snapshot, books: &[Book; 2], units: i64, now: u64) -> Result<
     Ok(Some((bound, s.direction.exit(books, size)?)))
 }
 
-/// Once armed, a lot keeps its low across restarts, reductions and the 8h
-/// boundary. A lot that has never armed switches to the 5U gate after 8h.
+/// Holding time never replaces evidence of a pullback from a tracked low.
 pub(super) fn observe(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<()> {
     let mut quotes = std::collections::BTreeMap::new();
     for lot in &s.lots {
         let armed = s.trailing_lows.contains_key(&lot.id);
-        if now < lot.opened_ms || (!armed && unarmed_target(lot, now) == FLOOR) { continue; }
+        if now < lot.opened_ms { continue; }
         let quote = match quotes.entry(lot.units) {
             std::collections::btree_map::Entry::Occupied(e) => *e.get(),
             std::collections::btree_map::Entry::Vacant(e) => *e.insert(observation(s, books, lot.units, now)?),
         };
         let Some((protected, executable)) = quote else { continue; };
-        if !armed && lot.entry_spread - protected < ARM { continue; }
+        if !armed && lot.entry_spread - protected < FLOOR { continue; }
         if s.trailing_lows.get(&lot.id).is_none_or(|low| executable < *low) {
             s.trailing_lows.insert(lot.id.clone(), executable);
             // A pre-dispatch reprice may also invalidate a previous rebound.
@@ -63,7 +64,7 @@ pub(super) fn eligible(s: &Snapshot, lot: &Lot, books: &[Book; 2], qty: i64,
     if now < lot.opened_ms || lot.entry_spread - protected < FLOOR { return Ok(false); }
     match rebound_spread(s, lot) {
         Some(trigger) => Ok(s.direction.exit(books, qty)? >= trigger),
-        None => Ok(unarmed_target(lot, now) == FLOOR),
+        None => Ok(false),
     }
 }
 

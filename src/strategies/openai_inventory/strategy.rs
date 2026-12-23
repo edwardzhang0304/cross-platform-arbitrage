@@ -518,7 +518,7 @@ fn evaluate_inner(
             Status::Warming
         };
         let progress = if s.config.accumulation.is_some() { entry_progress } else { progress };
-        let reference = if s.config.moving_spread { "opening peak" } else { "trailing mean" };
+        let reference = if s.config.moving_spread { "eight-hour opening range" } else { "trailing mean" };
         s.reason = format!("warming {reference}: coverage {} / {} ms", progress.covered_ms, progress.required_ms);
         return Ok(None);
     }
@@ -677,10 +677,8 @@ fn evaluate_inner(
     let Some((action, level, qty)) = action else {
         s.reason = if s.entry_margin_block.is_some() { entry_margin::BLOCK_MESSAGE } else if let Some(p) = s.automatic_entry_pause.as_ref().filter(|_| !s.paused) { &p.reason } else if waiting {
             &s.entry_funding_wait.as_ref().unwrap().reason
-        } else if funding_ready && s.config.moving_spread && held == 0 && now < s.moving.flat_until_ms {
-            "waiting for post-close cooldown"
         } else if funding_ready && s.config.moving_spread && held > 0 && s.moving.trend(now,s.direction).is_none() {
-            "collecting four-hour trend for additions"
+            "collecting eight-hour trend for additions"
         } else if funding_ready {
             "waiting for executable spread"
         } else {

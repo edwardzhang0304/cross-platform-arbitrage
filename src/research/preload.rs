@@ -1,16 +1,17 @@
 //! One bounded, read-only snapshot at account startup. Never open a trading
 //! ledger, call the archive writer or pass these quotes to execution workers.
 use super::*;
-use crate::openai_inventory::{Direction, moving::Preload};
+use crate::openai_inventory::{Direction, moving::{Preload, WINDOW_BARS}};
 use rusqlite::{OpenFlags, Row};
 
 #[cfg(test)]
 #[path = "preload_tests.rs"]
 mod tests;
 
-// Include the partial five-minute slot at the lower boundary of the 2h window.
-const DEPTH_MS: u64 = 2 * 3_600_000 + FIVE;
-const DEPTH_LIMIT: u64 = DEPTH_MS / 1000 + 1;
+// The eight-hour clock ends at the most recent five-minute boundary.
+// Depth also seeds the live partial slot. Trend needs one extra closing
+// quote immediately before the window for its first hourly comparison.
+const DEPTH_LIMIT: u64 = (WINDOW_BARS + 1) * FIVE / 1000;
 const DEPTH_SQL: &str = "SELECT second,at_ms,l_received_ms,e_received_ms,l_bids,l_asks,e_bids,e_asks
     FROM seconds WHERE second BETWEEN ?1 AND ?2
     AND l_valid=1 AND e_valid=1 AND l_connected=1 AND e_connected=1
@@ -22,11 +23,14 @@ pub(crate) fn preload_path() -> Option<PathBuf> {
 
 fn decode(bytes: &[u8]) -> Option<Vec<Level>> {
     if bytes.is_empty() || bytes.len() > 80 || bytes.len() % 16 != 0 { return None; }
-    bytes.chunks_exact(16).map(|chunk| {
+    let mut levels = Vec::with_capacity(bytes.len() / 16);
+    for chunk in bytes.chunks_exact(16) {
         let price = i64::from_le_bytes(chunk[..8].try_into().ok()?);
         let units = i64::from_le_bytes(chunk[8..].try_into().ok()?);
-        (price > 0 && units > 0).then(|| Level { price: Decimal::new(price, 8), units })
-    }).collect()
+        if price <= 0 || units <= 0 { return None; }
+        levels.push(Level { price: Decimal::new(price, 8), units });
+    }
+    Some(levels)
 }
 
 fn pair(row: &Row<'_>, now: u64) -> Option<(u64, [Book; 2])> {
@@ -60,9 +64,10 @@ pub(crate) fn read_preload(path: &Path, now: u64) -> Result<Preload> {
     let mut result = Preload::default();
     let mut depth = tx.prepare(DEPTH_SQL)?;
     let current = bucket(now, FIVE);
+    let lower = current.saturating_sub(WINDOW_BARS * FIVE);
     let mut bars = tx.prepare("SELECT start_ms,bar FROM bars_5m WHERE start_ms BETWEEN ?1 AND ?2
-        AND length(CAST(bar AS BLOB)) <= 1024 ORDER BY start_ms LIMIT 50")?;
-    let mut rows = bars.query(params![current.saturating_sub(49 * FIVE), current])?;
+        AND length(CAST(bar AS BLOB)) <= 1024 ORDER BY start_ms LIMIT ?3")?;
+    let mut rows = bars.query(params![lower.saturating_sub(FIVE), current, WINDOW_BARS + 2])?;
     while let Some(row) = rows.next()? {
         let start: u64 = row.get(0)?;
         let Ok(raw) = row.get_ref(1)?.as_str() else { continue; };
@@ -81,7 +86,6 @@ pub(crate) fn read_preload(path: &Path, now: u64) -> Result<Preload> {
         }
     }
 
-    let lower = now.saturating_sub(DEPTH_MS);
     let mut seconds = depth.query(params![lower / 1000, now / 1000, DEPTH_LIMIT])?;
     while let Some(row) = seconds.next()? {
         if let Some((at, books)) = pair(row, now) && at >= lower {
