@@ -9,10 +9,10 @@
   const time = value => value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '—';
   const venueName = venue => ({lighter:'Lighter RH', entropy:'Entropy'}[venue] || '—');
   function profit(value) {
-    const raw = number(value), rounded = Number.isFinite(raw) ? Number(raw.toFixed(2)) : NaN;
-    return {text:Number.isFinite(rounded) ? `${rounded.toFixed(2)} U` : '—',
-      className:rounded > 0 ? 'good' : rounded < 0 ? 'badtext' : '',
-      title:Number.isFinite(raw) ? `${raw.toFixed(6)} U` : ''};
+    const raw = number(value), valid = Number.isFinite(raw);
+    const text = valid ? common.amountNumber(raw) + ' U' : '—';
+    return {text,className:valid && raw > 0 ? 'good' : valid && raw < 0 ? 'badtext' : '',
+      title:valid ? text : ''};
   }
   function targetTitle(row) {
     const p=row.profit;
@@ -22,7 +22,7 @@
         return `平仓价差反弹到 ${amount(p.trailing_rebound_spread)} 且收窄至少 ${amount(p.take_profit_contraction)}，净收益为正才平仓。`;
       return `平仓价差降至 ${amount(p.exit_spread_ceiling)} 时启动移动止盈。`;
     }
-    return `平仓价差上限 ${p.exit_spread_ceiling} U，扣除手续费、滑点和资金费后净收益须为正。`;
+    return `平仓价差上限 ${amount(p.exit_spread_ceiling)}，扣除手续费、滑点和资金费后净收益须为正。`;
   }
   function netProfit(view, quotesFresh) {
     const {live_orphan, emergency_exit} = view.snapshot;
@@ -47,13 +47,14 @@
     const high = Math.max(0, ...values), low = Math.min(0, ...values);
     const range = high - low;
     const zero = range ? high / range * 100 : 50;
-    const width = Math.max(5, high.toFixed(2).length, low.toFixed(2).length) + 1;
+    const labels = values.map(v => common.amountNumber(v));
+    const width = Math.max(5, ...labels.map(text => text.length)) + 1;
     const days = values.map((value, i) => {
       const date = dayDate(data.today - 6 + i);
       const height = range ? Math.abs(value) / range * 100 : 0;
       const sign = value > 0 ? 'gain' : value < 0 ? 'loss' : 'flat';
-      const text = value && Math.abs(value) < 0.005 ? (value > 0 ? '<0.01' : '>−0.01') : value.toFixed(2);
-      const title = `${date}  ${value.toFixed(6)} U`;
+      const text = labels[i];
+      const title = `${date}  ${text} U`;
       return `<li class="${sign}" style="--height:${height}%" title="${title}" aria-label="${title}">
         <span class="daily-bar"><b>${escapeHtml(text)}</b></span>
         ${dayLabel(date,i===6)}</li>`;

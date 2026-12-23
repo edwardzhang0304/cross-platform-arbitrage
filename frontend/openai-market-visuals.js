@@ -1,6 +1,7 @@
 /* Read-only live chart and quotes. No strategy controls or polling. */
 (function () {
   'use strict';
+  const {amountNumber}=typeof module!=='undefined'&&module.exports?require('./glass-ui.js'):window.GlassUI;
   const HOUR=3600000,BEIJING=8*HOUR;
   const PERIODS={
     '5m':{ms:300000,slots:96,label:'5 分钟',span:'8 小时'},
@@ -11,7 +12,7 @@
   const SPREAD_KEYS=['shortL','shortE','closeL','closeE'];
   const bucket=(t,ms)=>Math.floor((t+BEIJING)/ms)*ms-BEIJING;
   const stamp = t => t ? new Date(t).toLocaleString('zh-CN', {hour12:false,timeZone:'Asia/Shanghai'}) : '—';
-  const quotePrice = n => n == null || !Number.isFinite(Number(n)) || Number(n)<=0 ? '—' : Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:4});
+  const quotePrice = n => Number(n)>0 ? amountNumber(n,true) : '—';
   function validBar(b,start,end,now) {
     return b&&[b.open,b.high,b.low,b.close].every(Number.isFinite)&&
       b.low<=Math.min(b.open,b.close)&&b.high>=Math.max(b.open,b.close)&&
@@ -276,7 +277,7 @@
     if(!high)return;
     const right=left+step*candles.length;
     for(const [p,kind,name,color] of [[high,'high','最高','#1262c8'],[low,'low','最低','#7951ba']]){
-      const t=candles[p.i].time_ms,label=name+' '+p.price.toFixed(4);
+      const t=candles[p.i].time_ms,label=name+' '+amountNumber(p.price);
       const group=node('g',{'data-extreme':kind,'data-time':t,role:'img','aria-label':label});
       const stack=compact||scale<.8;
       const x=right-(!stack&&p===high?130/scale:0),row=stack&&p===high?25:47;
@@ -346,7 +347,7 @@
       const books=payload.status.books,short=books[shortL?0:1],long=books[shortL?1:0];
       if(Number(short.bid.price)<=Number(short.ask.price)&&Number(long.bid.price)<=Number(long.ask.price)){
         const price=entry ? short.bid.price-long.ask.price : short.ask.price-long.bid.price;
-        spread=price.toFixed(4);
+        spread=amountNumber(price);
       }
     }
     get('comparison-spread').textContent=spread;
@@ -390,7 +391,7 @@
     markTrades(payload.snapshot,model);
     const step=width/model.candles.length;
     const layout=markerLayout(model.candles,key,range,height,step,scale);
-    const value=v=>v==null?'—':v.toFixed(4);
+    const value=amountNumber;
     const panels=[{top:62,range}];
     for(const panel of panels){
       const {top,range}=panel,y=v=>top+layout.y(v);

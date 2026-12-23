@@ -19,7 +19,7 @@ function fixture(adding=false,overrides={}){
     lots:adding?[{id:'lot-1',units:980}]:[],positions:[{units:adding?980:0},{units:adding?-980:0}]};
   const accounts=['lighter','entropy'].map((venue,i)=>({venue,authenticated:true,
     position_units:snapshot.positions[i].units,observed_ms:now}));
-  const info={trend:'falling',high:'42.415',low:'31.00',spread:'34.6',first_threshold:'40.1320',
+  const info={trend:'falling',spread:'34.6',
     allowed:true,adding,confirming:false,reason:'',direction,outcome:''};
   const payload={profile:{...profile},live_build:true,vault_unlocked:true,process_dry_run:false,csrf:'mock',
     view:{snapshot,accounts,manual_entry:info}};
@@ -68,12 +68,11 @@ test('only the supported live OPENAI profile exposes the panel, with both URLs b
   for(const [trend,text] of [['falling','单边下跌'],['sideways','震荡'],['rising','单边上涨'],[null,'数据积累中']]){
     f.info.trend=trend;f.render();assert.equal(f.$('entry-trend').textContent,text);
   }
-  assert.equal(f.$('entry-high').textContent,'42.415 U');
-  assert.equal(f.$('entry-low').textContent,'31.00 U');
-  assert.equal(f.$('entry-threshold').textContent,'40.132 U');
-  assert.equal(f.$('entry-spread').textContent,'34.60 U');
-  f.info.first_threshold=null;f.render();
-  assert.equal(f.$('entry-threshold').textContent,'—');
+  const header=html.slice(html.indexOf('id="comparison-chart-panel"'),html.indexOf('class="chart-toolbar"'));
+  assert.match(header,/id="entry-trend"/);
+  assert.match(header,/id="manual-entry"/);
+  assert.doesNotMatch(html+script,/entry-(high|low|spread|threshold)/);
+  assert.doesNotMatch(header,/8 小时最高|8 小时最低|当前整组价差|自动首仓门槛/);
   assert.equal(f.button.disabled,false);
   f.payload.view.manual_entry=null;f.render();
   assert(f.$('manual-panel').hidden);await f.preview();assert.equal(f.posts.length,0);
@@ -88,12 +87,12 @@ test('preview is not a trade and only explicit confirmation posts one scoped tic
     assert.equal(f.posts.length,1);
     assert.deepEqual(f.posts[0].body,{command:'manual_preview',id:'request-0'});
     assert(f.dialog.open&&f.button.disabled);
-    assert.equal(f.$('manual-size').textContent,'50 U · 3×');
+    assert.equal(f.$('manual-size').textContent,'50.00 U · 3×');
     assert.equal(f.$('manual-direction').textContent,adding?'多 Lighter / 空 Entropy':'空 Lighter / 多 Entropy');
     assert.equal(f.$('manual-quantity').textContent,'0.0970 份');
     assert.equal(f.$('manual-price').textContent,'34.60 U');
     assert.equal(f.$('manual-floor').textContent,'33.95 U');
-    assert.equal(f.$('manual-fee').textContent,'0.0135 U');
+    assert.equal(f.$('manual-fee').textContent,'0.01 U');
     assert.equal(f.$('manual-slip').textContent,'0.03%');
     await Promise.all([f.submit(),f.submit(),f.preview()]);
     assert.equal(f.posts.length,2);assert(!f.dialog.open&&f.button.disabled);

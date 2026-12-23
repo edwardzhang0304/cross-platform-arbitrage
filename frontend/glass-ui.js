@@ -3,7 +3,20 @@
   'use strict';
   const labels={running:'运行中',stopped:'已停止',warming:'行情预热中',needs_attention:'需要处理',recovering:'正在核对',recovering_exposure:'正在配平',paused:'已暂停',paused_entries:'仅平仓和止损',closing:'正在平仓'};
   const number=v=>v===null||v===undefined||v===''?NaN:Number(v);
-  const amount=v=>Number.isFinite(number(v))?number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})+' U':'—';
+  const moneyFormat=grouped=>new Intl.NumberFormat('zh-CN',{useGrouping:grouped,minimumFractionDigits:2,maximumFractionDigits:2});
+  const decimal=moneyFormat(false),withGrouping=moneyFormat(true);
+  // Never hide a nonzero fee or its sign. Trim insignificant zeros and suppress
+  // subtraction noise in tiny chart spreads. All order math uses the raw data.
+  const tiny=new Intl.NumberFormat('zh-CN',{useGrouping:false,maximumFractionDigits:8});
+  const smallest=new Intl.NumberFormat('zh-CN',{useGrouping:false,maximumSignificantDigits:4});
+  function amountNumber(value,grouped=false){
+    const n=number(value);
+    if(!Number.isFinite(n))return '—';
+    if(!n)return '0.00';
+    if(Math.abs(n)<0.01)return (Math.abs(n)<1e-8?smallest:tiny).format(n);
+    return (grouped?withGrouping:decimal).format(n);
+  }
+  const amount=v=>Number.isFinite(number(v))?amountNumber(v,true)+' U':'—';
   const escape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   function entryAvailable(a){const m=a?.entry_margin;if(!m)return {text:amount(a?.free_margin),detail:''};const known=m.isolated_only&&Number.isFinite(number(m.collateral))&&Number.isFinite(number(m.reported_available));return {text:known?amount(Math.max(0,Math.min(number(m.collateral),number(m.reported_available)))):'待核对',detail:`平台显示可用 ${amount(a.free_margin)} · 未划入逐仓 ${amount(m.collateral)}`};}
   function accountFresh(a,now,maxAge=3000){const at=number(a?.observed_ms);return !!a?.authenticated&&Number.isFinite(at)&&at>0&&at<=now&&now-at<=maxAge;}
@@ -52,7 +65,7 @@
     async function refresh(){if(busy||Date.now()-last<5000)return;busy=true;last=Date.now();try{const r=await(await fetch('/api/accounts',{cache:'no-store'})).json();if(r.ok&&Array.isArray(r.data?.profiles))render(r.data.profiles);}catch{/* Current account remains independently readable. */}finally{busy=false;}}
     return {render,refresh};
   }
-  const api={number,amount,escape,entryAvailable,accountFresh,accountForDisplay,state,automaticPause,entryPauseDescription,recoveryDescription,minimumRecoveryProgress,paired,createAccountNavigation};
+  const api={number,amount,amountNumber,escape,entryAvailable,accountFresh,accountForDisplay,state,automaticPause,entryPauseDescription,recoveryDescription,minimumRecoveryProgress,paired,createAccountNavigation};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.GlassUI=api;
 })(typeof window==='undefined'?globalThis:window);

@@ -104,7 +104,7 @@ test('closed net profit displays independently with signed colors, zero and miss
   const f=fixture();
   for(const [value,text,color] of [
     ['0.47610838','0.48 U','good'],['-0.1234','-0.12 U','badtext'],
-    ['0','0.00 U',''],['-0.001','0.00 U',''],[null,'—',''],[undefined,'—',''],['invalid','—','']
+    ['0','0.00 U',''],['-0.001','-0.001 U','badtext'],['0.00300','0.003 U','good'],['0.120','0.12 U','good'],[null,'—',''],[undefined,'—',''],['invalid','—','']
   ]){
     f.payload.view.profit_accounting={closed_net_profit:value,lots:[]};
     f.render();
@@ -122,9 +122,9 @@ test('group rows bind by ID, use signed funding and never subtract it again from
     {lot_id:'a',remaining_funding:'-0.031629',estimated_exit_net:'-0.056'}]};
   f.render();
   const rows=f.element('lots').innerHTML.split('</tr>');
-  assert.match(rows[0],/class="numeric badtext" title="-0\.031629 U">-0\.03 U/);
-  assert.match(rows[0],/class="numeric badtext" title="-0\.056000 U">-0\.06 U/);
-  assert.match(rows[1],/class="numeric good" title="0\.012000 U">0\.01 U/);
+  assert.match(rows[0],/class="numeric badtext" title="-0\.03 U">-0\.03 U/);
+  assert.match(rows[0],/class="numeric badtext" title="-0\.06 U">-0\.06 U/);
+  assert.match(rows[1],/class="numeric good" title="0\.01 U">0\.01 U/);
   assert.equal(f.element('pnl').textContent,'-0.28 U');
   assert.equal(f.element('pnl').className,'badtext');
 });
@@ -169,8 +169,8 @@ test('daily profit replaces recent fills and uses the server Beijing calendar ac
   assert.equal((chart.match(/<time /g)||[]).length,7);
   assert.match(chart,/datetime="2025-12-26">12\/26</);
   assert.match(chart,/datetime="2026-01-01">今天</);
-  assert.match(chart,/class="gain".*1\.200000 U/);
-  assert.match(chart,/class="loss".*-0\.330000 U/);
+  assert.match(chart,/class="gain".*1\.20 U/);
+  assert.match(chart,/class="loss".*-0\.33 U/);
   assert.match(chart,/class="flat"/);
   view.profit_accounting.daily_profit.today++;
   f.render();
@@ -295,7 +295,7 @@ test('per-lot decay targets come from backend and bind by lot ID',()=>{
     {lot_id:'a',take_profit_contraction:'5',exit_spread_ceiling:'2.61'}]};
   f.render();const rows=f.element('lots').innerHTML.split('</tr>');
   assert.match(rows[0],/平仓价差上限 2.61 U/);
-  assert.match(rows[1],/平仓价差上限 35 U/);
+  assert.match(rows[1],/平仓价差上限 35.00 U/);
   assert.match(f.element('inventory-tables').innerHTML,/当前需收窄/);
 });
 test('monitor shows the loaded entry confirmation without changing legacy values',()=>{
@@ -323,4 +323,20 @@ test('moving-spread lot tooltips distinguish activation from tracking',()=>{
   f.render();
   assert.match(f.element('lots').innerHTML,/降至 5.20 U 时启动移动止盈/);
   assert.doesNotMatch(f.element('inventory-tables').innerHTML,/线性降低/);
+});
+
+test('U amounts round to cents, preserve small fees and keep their sign across cards and bars',()=>{
+  const {amount,amountNumber}=require('../frontend/glass-ui.js');
+  for(const [value,label] of [[0,'0.00'],[-0,'0.00'],['0.120','0.12'],['0.126','0.13'],['0.00300','0.003'],
+    ['-0.00790','-0.0079'],['0.0000000001','0.0000000001'],[1.005,'1.01'],[1000,'1000.00']]){
+    assert.equal(amountNumber(value),label);
+  }
+  assert.equal(amount('1000.004'),'1,000.00 U');
+  assert.equal(amount('not a quote'),'—');
+  const f=fixture();
+  f.payload.view.profit_accounting={daily_profit:{today:20454,values:['0.003','-0.00102',0,0,0,'0.12','0.127'],total:'0.24898'}};
+  f.render();
+  const html=f.element('daily-profit').innerHTML;
+  for(const label of ['0.003','-0.00102','0.00','0.12','0.13'])assert.ok(html.includes('<b>'+label+'</b>'));
+  assert.match(html,/0\.25 U/);
 });

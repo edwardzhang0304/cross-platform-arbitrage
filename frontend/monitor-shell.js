@@ -14,7 +14,7 @@
     const trends=new Map([['rising','单边上涨'],['falling','单边下跌'],['sideways','震荡']]);
     let state=null,request=null,notice=null,waitUntil=0;
     const numeric=x=>(typeof x==='number'||typeof x==='string'&&x.trim()!=='')&&Number.isFinite(Number(x));
-    const price=x=>numeric(x)?Number(x).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4})+' U':'—';
+    const price=ui.amount;
     const action=adding=>adding?'加仓':'开仓';
     const online=()=>root.navigator?.onLine!==false&&!document.hidden;
     const ready=()=>online()&&state?.allowed&&Date.now()>=state.time&&Date.now()-state.time<4500;
@@ -40,7 +40,6 @@
         }
       }
       const waiting=m.confirming||now<waitUntil;
-      if(now-state.time>=4500)$('entry-spread').textContent='—';
       button.disabled=!!request||!ready()||waiting;
       button.textContent=request?.sending?'提交中…':waiting?'确认中…':request?'正在预览…':'手动'+action(m.adding)+' 1 组';
       if(notice&&now>=notice.until)notice=null;
@@ -50,7 +49,7 @@
     }
     function disconnected(){
       cancel();state=null;button.disabled=true;
-      $('entry-spread').textContent='—';
+      $('entry-trend').textContent='等待更新';$('entry-trend').dataset.trend='';
       status.textContent=panel.hidden?'':'等待账户与行情更新';
     }
     function render(payload,quotesFresh,paired){
@@ -61,10 +60,6 @@
       const trend=$('entry-trend');
       trend.textContent=trends.get(m.trend)||'数据积累中';
       trend.dataset.trend=m.trend||'';
-      $('entry-high').textContent=price(m.high);
-      $('entry-low').textContent=price(m.low);
-      $('entry-threshold').textContent=price(m.first_threshold);
-      $('entry-spread').textContent=quotesFresh?price(m.spread):'—';
       const key=JSON.stringify([payload.csrf,s.instance_id,s.sequence,m.direction,m.adding,s.lots?.map(l=>[l.id,l.units])]);
       const allowed=payload.vault_unlocked===true&&m.allowed===true&&m.confirming===false&&paired&&quotesFresh&&
         ['warming','running'].includes(s.status)&&!s.paused&&!s.stop_requested&&!s.pending&&
@@ -107,12 +102,12 @@
         $('manual-title').textContent='手动'+action(q.adding)+' 1 组';
         $('manual-account').textContent=profile.label+' · 实盘';
         $('manual-direction').textContent=directions.get(q.direction);
-        $('manual-size').textContent=Number(q.margin)+' U · '+q.leverage+'×';
+        $('manual-size').textContent=price(q.margin)+' · '+q.leverage+'×';
         $('manual-quantity').textContent=Number(q.quantity).toFixed(4)+' 份';
         $('manual-price').textContent=price(q.spread);
         $('manual-floor').textContent=price(q.protected_spread);
         $('manual-slip').textContent=(q.slippage_bps/100).toFixed(2)+'%';
-        $('manual-fee').textContent=Number(q.estimated_fee).toFixed(4)+' U';
+        $('manual-fee').textContent=price(q.estimated_fee);
         confirm.disabled=false;update();
         if(request===attempt)dialog.showModal();
       }catch(error){

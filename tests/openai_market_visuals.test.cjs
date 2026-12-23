@@ -171,7 +171,7 @@ test('period controls retain the selected series, restore historical candles, an
     assert.equal(f.buttons[period].events.click.length,1);
     assert.equal(f.candleNodes()[0].attrs['data-series'],'closeL');
     // A conflicting parent snapshot must never overwrite its available 5m data.
-    assert.ok(f.hover.textContent.includes('开 20.0000'));
+    assert.ok(f.hover.textContent.includes('开 20.00'));
     assert.match(f.hover.textContent,/2026\/12\/18 00:00:00/);
     const ticks=f.root.children[0].children.filter(n=>n.attrs['data-axis']==='x').map(n=>n.textContent);
     assert.equal(ticks.at(-1),['00:05','12/18 01:00','12/18 04:00','12/18'][i]);
@@ -193,6 +193,44 @@ test('stale Entropy remains visible while fresh Lighter is labeled independently
   assert(quoteRows(payload,now,false).every(q=>!q.fresh));
 });
 
+test('platform prices group thousands, round to cents and retain nonzero sub-cent prices',()=>{
+  const payload={available:true,status:{running:true,observed_ms:NOW,
+    books:[['1525.1234','1525.1289'],['0.00004','0.0075']].map(([bid,ask])=>({
+      connected:true,received_ms:NOW,bid:{price:bid},ask:{price:ask}}))}};
+  const quotes=quoteRows(payload,NOW,true);
+  assert.deepEqual(quotes.map(q=>[q.sell,q.buy]),[['1,525.12','1,525.13'],['0.00004','0.0075']]);
+  assert(quotes.every(q=>q.fresh));
+  payload.status.books[0].ask.price='0';
+  const invalid=quoteRows(payload,NOW,true)[0];
+  assert.equal(invalid.buy,'—');assert.equal(invalid.fresh,false);
+});
+
+test('signed sub-cent spreads survive display rounding in all periods without rounding OHLC data',()=>{
+  const f=fixture();
+  f.payload.available=true;
+  f.payload.snapshot={lots:[{units:1}],direction:'lighter_short'};
+  f.payload.status.running=true;
+  f.payload.status.books=[['99.9997','100.0012'],['100','100']].map(([bid,ask])=>({
+    connected:true,received_ms:NOW,bid:{price:bid},ask:{price:ask}}));
+  f.payload.chart_points=[{time_ms:NOW,lighter_bid:99.9997,lighter_ask:100.0012,entropy_bid:100,entropy_ask:100}];
+  f.render();
+  for(const period of Object.keys(periods)){
+    f.buttons[period].dispatch('click');
+    const latest=chartModel(f.payload.chart_points,NOW,period).candles.at(-1);
+    assert.equal(latest.shortL.close,99.9997-100);
+    assert.equal(latest.closeL.close,100.0012-100);
+    for(const [button,expected] of [[f.entry,'-0.0003'],[f.exit,'0.0012']]){
+      button.dispatch('click');f.move(961);
+      assert.equal(f.spread.textContent,expected);
+      const labels=f.root.children[0].children.filter(n=>n.attrs['data-extreme']).map(n=>n.attrs['aria-label']);
+      assert.deepEqual(labels,['最高 '+expected,'最低 '+expected]);
+      assert(f.hover.textContent.includes(['开','高','低','收'].map(label=>label+' '+expected).join('  ')));
+      assert.match(f.candleNodes()[0].children.find(n=>n.tag==='title').textContent,/ · 开 /);
+      assert(f.candleNodes()[0].children.find(n=>n.tag==='title').textContent.includes('收 '+expected));
+    }
+  }
+});
+
 test('the chart header follows fresh top quotes, direction and the selected spread across all periods',()=>{
   for(const reverse of [false,true]){
     const f=fixture();
@@ -207,10 +245,10 @@ test('the chart header follows fresh top quotes, direction and the selected spre
       assert.equal(f.direction.textContent,reverse?'空 Entropy / 多 Lighter':'空 Lighter / 多 Entropy');
       f.entry.dispatch('click');
       assert.equal(f.label.textContent,'开仓价差 · Bid−Ask');
-      assert.equal(f.spread.textContent,'32.5800');
+      assert.equal(f.spread.textContent,'32.58');
       f.exit.dispatch('click');
       assert.equal(f.label.textContent,'平仓价差 · Ask−Bid');
-      assert.equal(f.spread.textContent,'32.9800');
+      assert.equal(f.spread.textContent,'32.98');
       assert(!f.root.children[0].children.some(n=>n.tag==='text'&&/空 |开仓价差|平仓价差/.test(n.textContent)));
     }
     books[0].connected=false;f.render();assert.equal(f.spread.textContent,'—');
@@ -234,14 +272,14 @@ test('a market crossover preserves both signed spreads for the held direction, t
     f.render();
     assert.equal(f.direction.textContent,reverse?'空 Lighter / 多 Entropy':'空 Entropy / 多 Lighter');
     assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'shortL':'shortE');
-    assert.equal(f.spread.textContent,'-11.0000');
+    assert.equal(f.spread.textContent,'-11.00');
     f.exit.dispatch('click');
-    assert.equal(f.spread.textContent,'-9.0000');
+    assert.equal(f.spread.textContent,'-9.00');
     assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'closeL':'closeE');
     s.lots=[];f.render();
     assert.equal(f.direction.textContent,reverse?'空 Entropy / 多 Lighter':'空 Lighter / 多 Entropy');
     assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'closeE':'closeL');
-    assert.equal(f.spread.textContent,'11.0000');
+    assert.equal(f.spread.textContent,'11.00');
   }
 });
 
@@ -292,7 +330,7 @@ test('cursor uses SVG coordinates across wide, tall, zoomed and compact layouts'
     const scale=Math.min(f.viewport.width/(box.width<580?480:1000),f.viewport.height/255);
     for(const axis of f.root.children[0].children.filter(n=>n.attrs['data-axis']))near(Number(axis.attrs['font-size'])*scale,14);
     near(f.cursor().attrs.x1,x);assert.equal(f.cursor().attrs.visibility,'visible');
-    assert.match(f.hover.textContent,/Bid−Ask · 开 7.0000  高 9.0000  低 7.0000  收 8.0000/);
+    assert.match(f.hover.textContent,/Bid−Ask · 开 7.00  高 9.00  低 7.00  收 8.00/);
     f.move(x+1);near(f.cursor().attrs.x1,x+1);
   }
 });
@@ -309,7 +347,7 @@ test('series switch preserves direction, OHLC and selection across refreshes wit
     assert.equal(f.entry.attrs['aria-pressed'],'true');f.exit.dispatch('click');
     assert.equal(f.candleNodes()[0].attrs['data-series'],reverse?'closeE':'closeL');
     assert.equal(f.exit.attrs['aria-pressed'],'true');assert.equal(f.entry.attrs['aria-pressed'],'false');
-    assert.match(f.hover.textContent,/Ask−Bid · 开 9.0000  高 11.0000  低 9.0000  收 10.0000/);
+    assert.match(f.hover.textContent,/Ask−Bid · 开 9.00  高 11.00  低 9.00  收 10.00/);
     for(let i=0;i<10;i++)f.render();
     assert.equal(f.exit.events.click.length,1);assert.equal(f.root.events.pointermove.length,1);
     assert.equal(f.exit.attrs['aria-pressed'],'true');assert.equal(JSON.stringify(f.payload),original);
@@ -320,7 +358,7 @@ test('a stationary cursor updates OHLC after refresh without snapping to other b
   const f=fixture();f.render();f.move(519);const old=f.cursor();
   f.payload.chart_points[1].lighter_bid=110;f.render();
   assert.notEqual(f.cursor(),old);near(f.cursor().attrs.x1,519);
-  assert.match(f.hover.textContent,/高 10.0000/);
+  assert.match(f.hover.textContent,/高 10.00/);
   f.move(742);near(f.cursor().attrs.x1,742);assert.match(f.hover.textContent,/无有效报价$/);
 });
 
@@ -663,7 +701,7 @@ test('visible extremes label actual wicks, not axes or staggered trade badges, i
     s.lots=[];f.render();
     for(const k of Object.keys(periods)){
       f.buttons[k].dispatch('click');
-      for(const [button,labels] of [[f.entry,['最高 35.4000','最低 23.5000']],[f.exit,['最高 37.4000','最低 25.5000']]]){
+      for(const [button,labels] of [[f.entry,['最高 35.40','最低 23.50']],[f.exit,['最高 37.40','最低 25.50']]]){
         button.dispatch('click');
         const nodes=f.root.children[0].children;
         const pins=nodes.filter(g=>g.attrs['data-trade-marker']);

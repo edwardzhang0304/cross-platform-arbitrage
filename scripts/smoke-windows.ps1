@@ -59,9 +59,10 @@ try {
   # Inspect the selected profile, not just the list of available accounts.
   $Selected=[regex]::Match($ExtraMonitor,'window\.InventoryProfile=(\{.*?\});').Groups[1].Value | ConvertFrom-Json
   if ($Selected.id -cne $ExtraProfile.id -or $Selected.control_api -cne $ExtraProfile.control_api) { throw 'Manual entry control API targets wrong account' }
-  foreach ($Control in @('entry-trend','entry-high','entry-low','entry-spread','entry-threshold','manual-entry','manual-dialog','manual-price','manual-confirm')) {
+  foreach ($Control in @('entry-trend','manual-entry','manual-dialog','manual-price','manual-confirm')) {
     if (!$ExtraMonitor.Contains(('id="'+$Control+'"'))) { throw "Missing manual entry control $Control" }
   }
+  if ($ExtraMonitor -match 'id="entry-(high|low|spread|threshold)"') { throw 'Removed manual entry figures still visible' }
   $MonitorScript=(Invoke-WebRequest "$Base/assets/monitor-shell.js").Content
   if (!$MonitorScript.Contains('manual_preview') -or !$MonitorScript.Contains('manual_entry')) { throw 'Manual quote preview or confirmation missing' }
   # No credentials or real orders. Never use a valid ticket during a smoke test.

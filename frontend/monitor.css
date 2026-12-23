@@ -85,20 +85,42 @@
   #daily-opportunities .section-heading h2 .ph{display:none}
 }
 
-/* Whole-group figures are independent of the selected top-of-book K-line period. */
-#manual-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr)) auto;gap:12px 20px;align-items:center;padding:18px 26px;margin-bottom:20px}
-#manual-panel small{display:block;font-size:13px;color:var(--muted);margin-bottom:5px}
-#manual-panel strong{display:block;font-size:18px;letter-spacing:-.2px;overflow-wrap:anywhere}
-#entry-spread{color:var(--blue)}
-#entry-trend{display:flex!important;align-items:center;gap:8px;color:var(--muted)}
-#entry-trend::before{content:"";width:9px;height:9px;flex:none;background:currentColor;border-radius:50%;box-shadow:0 0 0 4px #ffffffad}
+/* Keep the strategy horizon distinct from the selected candle interval. */
+#comparison-chart-panel{container-type:inline-size}
+#comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])){
+  display:grid;grid-template-columns:max-content minmax(0,1fr) auto auto;
+  grid-template-areas:"title trend quote action" "caption caption quote action";
+  align-items:center;gap:2px 14px
+}
+#comparison-chart-panel .section-heading:has(#manual-panel:not([hidden]))>div:first-child,#manual-panel{display:contents}
+#comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])) h2{grid-area:title}
+#comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])) #comparison-chart-caption{grid-area:caption;margin-top:0}
+#comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])) #comparison-chart-note{grid-area:quote}
+.trend-pill{grid-area:trend;justify-self:start;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;
+  font-size:12px;font-weight:500;line-height:1.4;padding:4px 10px;background:#ffffff94;border:1px solid #ffffffd9;border-radius:18px;color:var(--muted)}
+#entry-trend{display:inline-flex;align-items:center;gap:5px;font-weight:650}
+#entry-trend::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
 #entry-trend[data-trend="rising"]{color:var(--success)}
 #entry-trend[data-trend="falling"]{color:var(--danger)}
 #entry-trend[data-trend="sideways"]{color:var(--blue)}
-#manual-entry{min-width:148px}
-#manual-status{grid-column:1/-1;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+#manual-entry{grid-area:action;justify-self:end;white-space:nowrap;font-size:14px;padding:10px 16px;border-radius:13px;min-height:42px}
+#comparison-chart-panel #manual-status{grid-column:1/-1;font-size:12px;line-height:1.5;text-align:right;color:var(--muted);overflow-wrap:anywhere}
 #manual-status:empty{display:none}
 #manual-status[data-tone="warn"]{color:var(--amber)}
+@container (max-width:640px){
+  #comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])){
+    grid-template-columns:max-content 1fr auto;grid-template-areas:"title trend action" "caption caption caption" "quote quote quote";gap:7px 10px
+  }
+  #comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])) #comparison-chart-note{justify-self:start;flex-direction:row;align-items:center;gap:12px;padding:4px 0;background:none;border:0}
+}
+@container (max-width:480px){
+  #comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])){
+    grid-template-columns:1fr auto;grid-template-areas:"title trend" "caption caption" "quote action";gap:6px
+  }
+  #comparison-chart-panel .section-heading:has(#manual-panel:not([hidden])) #comparison-chart-note{flex-direction:column;align-items:start;gap:0}
+  .trend-pill{justify-self:end;gap:5px;font-size:11px;padding:4px 7px}
+  #manual-entry{font-size:13px;padding:9px 11px}
+}
 #manual-dialog{max-height:90vh;overflow:auto}
 #manual-account{font-size:14px;overflow-wrap:anywhere;margin-top:4px}
 #manual-dialog dl{margin:16px 0;padding:4px 16px;background:#ffffffcf;border:1px solid #fff;border-radius:17px;font-size:14px}
@@ -110,15 +132,7 @@
 #manual-dialog #manual-terms{font-size:14px;line-height:1.65}
 .manual-actions{display:grid;grid-template-columns:minmax(64px,1fr) minmax(158px,2fr);gap:10px;margin-top:18px}
 .manual-actions button{padding:11px 8px}
-@media(max-width:970px){
-  #manual-panel{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;padding:18px 20px}
-  #manual-entry{min-width:0;padding:11px 4px}
-}
 @media(max-width:610px){
-  #manual-panel{grid-template-columns:repeat(2,minmax(0,1fr));padding:16px 18px;gap:14px 10px;margin-bottom:14px}
-  #manual-panel small{font-size:12px}
-  #manual-panel strong{font-size:16px}
-  #manual-entry{grid-area:1/2;font-size:14px}
   #manual-dialog{padding:20px 16px}
   #manual-dialog dl{padding:3px 10px;font-size:13px}
   #manual-dialog dl div{gap:5px}
