@@ -28,6 +28,7 @@ pub mod moving;
 pub mod rules_upgrade;
 pub mod service;
 mod manual_recovery;
+pub mod manual_entry;
 pub mod store;
 pub mod strategy;
 pub mod venue;

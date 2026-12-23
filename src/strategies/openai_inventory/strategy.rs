@@ -235,6 +235,13 @@ pub(super) fn risk_check_at(
     s: &Snapshot, books: &[Book; 2], accounts: &[AccountEvidence; 2],
     now: u64, qty: i64, action: Action, tier: Option<u32>,
 ) -> Result<()> {
+    risk_for_direction(s, books, accounts, now, qty, action, tier, s.direction)
+}
+
+pub(super) fn risk_for_direction(
+    s: &Snapshot, books: &[Book; 2], accounts: &[AccountEvidence; 2],
+    now: u64, qty: i64, action: Action, tier: Option<u32>, direction: Direction,
+) -> Result<()> {
     ensure!(qty > 0 && qty % s.config.common_step() == 0, "invalid common quantity");
     if action == Action::Open {
         ensure!(s.entry_margin_block.is_none(), "{}", entry_margin::BLOCK_MESSAGE);
@@ -278,7 +285,7 @@ pub(super) fn risk_check_at(
             a.position_units == s.positions[i].units,
             "unowned position change"
         );
-        let side = s.direction.side(a.venue, action);
+        let side = direction.side(a.venue, action);
         ensure!(a.position_units == 0 || (a.position_units.signum() == side.sign()) == (action == Action::Open),
             "order side conflicts with owned position direction");
         let (px, _) = books[i].vwap(side, qty).map_err(|e| entry_availability::classify(e, entry_availability::Obstacle::Depth))?;
@@ -332,11 +339,7 @@ fn timed_entry_candidates(s: &mut Snapshot, books: &[Book; 2], accounts: &[Accou
         let quote = execution::entry_quote(s, books, direction, qty, now, true)?;
         let Some(level) = moving::candidate(s, books, now, direction, qty, quote.spread)
             else { return Ok([None; 2]); };
-        let original = s.direction;
-        s.direction = direction;
-        let risk = risk_check_at(s, books, accounts, now, qty, Action::Open, quote.tier);
-        s.direction = original;
-        risk?;
+        risk_for_direction(s, books, accounts, now, qty, Action::Open, quote.tier, direction)?;
         // Confirm a single winner. A change of priority also restarts the timer.
         return Ok([Some((level,qty)), None]);
     }
@@ -395,7 +398,11 @@ pub fn evaluate(
     let result = evaluate_inner(s, books, accounts, now);
     // Errors can occur before candidate selection (for example while valuing
     // held positions against thin books). No entry clock may bridge that gap.
-    if result.is_err() { clear_entry_confirmation(s); entry_availability::invalidate(s); }
+    if result.is_err() {
+        manual_entry::cancel(s, now, "行情或账户核对失败，手动请求已取消");
+        clear_entry_confirmation(s);
+        entry_availability::invalidate(s);
+    }
     result
 }
 
@@ -510,7 +517,7 @@ fn evaluate_inner(
     }
     // A new opening MA warming up must not prevent profit-taking on existing lots.
     let per_group_accumulation = s.config.accumulation.is_some() && s.config.exit_policy == ExitPolicy::PerGroup;
-    if ((!warm && !per_group_accumulation) || (!entry_progress.ready && s.paired_units() == 0)) && !s.close_requested {
+    if ((!warm && !per_group_accumulation) || (!entry_progress.ready && s.paired_units() == 0 && !s.manual.confirming())) && !s.close_requested {
         clear_entry_confirmation(s);
         s.status = if s.paused || entry_availability::active(s) {
             Status::PausedEntries
@@ -619,6 +626,17 @@ fn evaluate_inner(
         }
     }
     let waiting = s.entry_funding_wait.as_ref().is_some_and(|w| now < w.retry_after_ms);
+    // Closing and protective actions always win. A manual request and an
+    // automatic signal can never reserve two groups on the same observation.
+    let manual = if action.is_some() {
+        manual_entry::cancel(s, now, "优先执行平仓，手动请求已取消");
+        None
+    } else if s.manual.confirming() {
+        let Some(quote) = manual_entry::observe(s, books, accounts, now) else { return Ok(None); };
+        s.direction = quote.direction;
+        action = Some((Action::Open, manual_entry::LEVEL, quote.units));
+        Some(quote)
+    } else { None };
     if action.is_none() && !waiting && s.automatic_entry_pause.is_none()
         && funding_ready && !s.paused && s.entry_margin_block.is_none() && !s.close_requested && !s.exit_batch_active
         && s.entry_attempts_remaining != Some(0)
@@ -692,7 +710,8 @@ fn evaluate_inner(
     let mut min_entry_spread = None;
     if action == Action::Open {
         let protected = execution::entry_quote(s, books, s.direction, qty, now, true);
-        let required = if s.config.moving_spread {
+        let required = if let Some(q) = &manual { q.protected_spread }
+        else if s.config.moving_spread {
             moving::required(s,s.direction,now,level).ok_or_else(||anyhow::anyhow!("expired entry reference"))?
         } else { s.required_entry_spread(mean, level) };
         min_entry_spread = Some(required);
@@ -721,6 +740,7 @@ fn evaluate_inner(
     s.sequence += 1;
     clear_entry_confirmation(s);
     let id = format!("openai-{}-{}", s.instance_id, s.sequence);
+    if manual.is_some() { s.manual.reserved(&id, now); }
     Ok(Some(Operation {
         entry_hedge_retry: (action == Action::Open).then(Default::default),
         close_allocations,

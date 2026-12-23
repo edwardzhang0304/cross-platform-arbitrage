@@ -10,6 +10,15 @@
 <div id="monitor-error" class="connection-alert" role="alert" hidden></div>
 <section class="glass monitor-health" aria-label="账户状态"><div class="monitor-health-main"><span id="monitor-state" class="badge">读取中</span><span id="monitor-pair-status" class="muted">正在核对账户与持仓…</span></div><span id="mode-tag" class="badge" hidden></span><span id="updated">等待更新</span></section>
 <section aria-label="收益概览"><div id="status-metrics"></div></section>
+<section id="manual-panel" class="glass" aria-label="行情与手动交易" hidden>
+  <div class="entry-trend"><small>8 小时行情</small><strong id="entry-trend">判断中</strong></div>
+  <div><small>8 小时最高</small><strong id="entry-high">—</strong></div>
+  <div><small>8 小时最低</small><strong id="entry-low">—</strong></div>
+  <div><small>当前整组价差</small><strong id="entry-spread">—</strong></div>
+  <div><small>自动首仓门槛</small><strong id="entry-threshold">—</strong></div>
+  <button class="primary" type="button" id="manual-entry" aria-haspopup="dialog" aria-controls="manual-dialog" disabled>手动开仓 1 组</button>
+  <p id="manual-status" role="status"></p>
+</section>
 <div id="comparison" class="market-layout">
 <section id="comparison-chart-panel" class="glass"><div class="section-heading"><div><h2><i class="ph ph-chart-bar" aria-hidden="true"></i>价差 K 线</h2><p class="muted" id="comparison-chart-caption">最近 8 小时 · 5 分钟 / 根 · 盘口第一档 · U / 份</p></div>
   <div id="comparison-chart-note" class="badge" hidden>
@@ -33,6 +42,24 @@
 <div id="inventory-tables"></div>
 <footer class="glass monitor-footer"><p id="status-line">正在连接实盘策略…</p><details><summary>程序版本</summary><p id="build-identity"></p></details></footer>
 </main>
+<dialog id="manual-dialog" class="confirmation-dialog" aria-labelledby="manual-title" aria-describedby="manual-terms">
+  <h2 id="manual-title"></h2>
+  <div id="manual-account" class="muted"></div>
+  <dl>
+    <div><dt>交易方向</dt><dd id="manual-direction"></dd></div>
+    <div><dt>每边保证金 · 杠杆</dt><dd id="manual-size"></dd></div>
+    <div><dt>每边数量</dt><dd id="manual-quantity"></dd></div>
+    <div><dt>整组报价</dt><dd id="manual-price"></dd></div>
+    <div><dt>最低允许价差</dt><dd id="manual-floor"></dd></div>
+    <div><dt>每边滑点上限</dt><dd id="manual-slip"></dd></div>
+    <div><dt>本次双边预估手续费</dt><dd id="manual-fee"></dd></div>
+  </dl>
+  <p id="manual-terms">确认后连续核验 3 秒，满足保护条件才会下单。自动策略会继续运行。</p>
+  <div class="manual-actions">
+    <button type="button" id="manual-cancel" autofocus>取消</button>
+    <button type="button" id="manual-confirm" class="primary" disabled>确认实盘交易</button>
+  </div>
+</dialog>
 <script src="/assets/glass-ui.js"></script><script src="/assets/monitor-shell.js"></script>
 <script src="/assets/openai-market-visuals.js"></script><script src="/assets/inventory-components.js"></script>
 <script>
@@ -59,13 +86,27 @@ function render(payload){
   $('status-line').textContent=(confirmationMs>0?`开仓和加仓确认 ${confirmationMs/1000} 秒 · `:'')+`逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
   const market=marketPayload(v),visuals=window.OpenaiMarketVisuals;
   const quotes=visuals.quoteRows(market,Date.now(),true);
-  components.render(v,quotes.length===2&&quotes.every(q=>q.fresh));
-  if(window.MonitorUI)window.MonitorUI.render(payload);
+  const fresh=quotes.length===2&&quotes.every(q=>q.fresh);
+  components.render(v,fresh);
+  if(window.MonitorUI)window.MonitorUI.render(payload,fresh);
   visuals.renderCharts(market,$);
   $('comparison-chart-note').hidden=false;
   visuals.renderQuoteCards(quotes,visuals.displayDirection(market),$);
 }
-async function refresh(){try{const r=await fetch(profile.api,{cache:'no-store'});const response=await r.json();render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error})}catch(error){components.clearDaily();if(window.MonitorUI)window.MonitorUI.disconnected(error.message);$('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';$('comparison-chart-note').hidden=true;$('mode-tag').hidden=false;$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn'}}
+let refreshing=false;
+async function refresh(){
+  if(refreshing)return;
+  refreshing=true;
+  try{
+    const r=await fetch(profile.api,{cache:'no-store',signal:window.AbortSignal?.timeout?.(6000)});
+    const response=await r.json();
+    render(response.ok?{ok:true,...response.data}:{ok:false,error:response.error});
+  }catch(error){
+    components.clearDaily();if(window.MonitorUI)window.MonitorUI.disconnected(error.message);
+    $('groups').textContent='—';$('pnl').textContent='—';$('pnl').className='';$('closed-pnl').textContent='—';$('closed-pnl').className='';
+    $('comparison-chart-note').hidden=true;$('mode-tag').hidden=false;$('mode-tag').textContent='状态待核对';$('mode-tag').className='badge warn';
+  }finally{refreshing=false;}
+}
 refresh();setInterval(refresh,2000);
 </script>
 

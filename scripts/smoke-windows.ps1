@@ -20,6 +20,7 @@ try {
   $EntryTemplate=Get-Content (Join-Path (Split-Path $Exe) 'config-templates/strategy.example.json') -Raw | ConvertFrom-Json
   $AnthTemplate=Get-Content (Join-Path (Split-Path $Exe) 'config-templates/strategy.anth.example.json') -Raw | ConvertFrom-Json
   if ($EntryTemplate.moving_spread -isnot [bool] -or !$EntryTemplate.moving_spread -or $AnthTemplate.moving_spread) { throw 'Moving spread must be enabled for OPENAI only' }
+  if ($EntryTemplate.entry_confirmation_ms -ne 3000 -or $AnthTemplate.entry_confirmation_ms -ne 5000) { throw 'Entry confirmation templates are incorrect' }
   if ($EntryTemplate.entry_slippage_bps -ne 4 -or $EntryTemplate.execution_slippage_bps -ne 1 -or $AnthTemplate.execution_slippage_bps -ne 1 -or $null -ne $AnthTemplate.entry_slippage_bps) { throw 'Entry/close slippage templates are incorrect' }
   $ChartScript=(Invoke-WebRequest "$Base/assets/openai-market-visuals.js").Content
   if ($ChartScript.Contains('行情缺失或过期，价差暂停更新')) { throw 'Removed candle warning is still in the binary' }
@@ -45,7 +46,7 @@ try {
   $Extra=(Invoke-RestMethod "$Base$($ExtraProfile.inventory_api)").data
   if ($Extra.profile.id -ne $ExtraProfile.id -or $Extra.profile.market -ne 'openai' -or $Extra.profile.capital_multiplier -ne 10 -or $Extra.configured -or $Extra.view -or $Extra.vault_unlocked -or $Extra.csrf -eq $Status.csrf) { throw 'Second OPENAI state is not isolated' }
   foreach ($Pair in @(@($Status,$Extra),@($Extra,$Status))) {
-    foreach ($Command in @('start','stop','close_all','lock','quit','confirm_rollback_recovery','resume_protected_exits','save_credentials','save_notifications')) {
+    foreach ($Command in @('start','stop','close_all','lock','quit','confirm_rollback_recovery','resume_protected_exits','save_credentials','save_notifications','manual_preview','manual_entry')) {
       $Body=@{command=$Command;id=[guid]::NewGuid().ToString();confirmation='CLOSE_ALL_POSITIONS'} | ConvertTo-Json -Compress
       $Cross=Invoke-RestMethod "$Base$($Pair[1].profile.control_api)" -Method Post -ContentType 'application/json' -Headers @{'X-Inventory-Token'=$Pair[0].csrf} -Body $Body
       if ($Cross.ok) { throw "Same-market foreign token accepted for $Command" }
@@ -55,9 +56,21 @@ try {
   if (!$ExtraPage.Contains($ExtraProfile.control_api) -or !$ExtraPage.Contains(('START_'+$ExtraProfile.id.ToUpperInvariant()+'_LIVE_STRATEGY')) -or $ExtraPage.Contains("fetch('/api/portable'")) { throw 'New account controls target wrong slot' }
   $ExtraMonitor=(Invoke-WebRequest "$Base$($ExtraProfile.monitor_path)").Content
   if (!$ExtraMonitor.Contains($ExtraProfile.inventory_api) -or !$ExtraMonitor.Contains('quantityDecimals":4')) { throw 'New account monitor target or quantity scale incorrect' }
+  # Inspect the selected profile, not just the list of available accounts.
+  $Selected=[regex]::Match($ExtraMonitor,'window\.InventoryProfile=(\{.*?\});').Groups[1].Value | ConvertFrom-Json
+  if ($Selected.id -cne $ExtraProfile.id -or $Selected.control_api -cne $ExtraProfile.control_api) { throw 'Manual entry control API targets wrong account' }
+  foreach ($Control in @('entry-trend','entry-high','entry-low','entry-spread','entry-threshold','manual-entry','manual-dialog','manual-price','manual-confirm')) {
+    if (!$ExtraMonitor.Contains(('id="'+$Control+'"'))) { throw "Missing manual entry control $Control" }
+  }
+  $MonitorScript=(Invoke-WebRequest "$Base/assets/monitor-shell.js").Content
+  if (!$MonitorScript.Contains('manual_preview') -or !$MonitorScript.Contains('manual_entry')) { throw 'Manual quote preview or confirmation missing' }
+  # No credentials or real orders. Never use a valid ticket during a smoke test.
+  $Preview=@{command='manual_preview';id=[guid]::NewGuid().ToString()} | ConvertTo-Json -Compress
+  $PreviewReply=Invoke-RestMethod "$Base$($ExtraProfile.control_api)" -Method Post -ContentType 'application/json' -Headers @{'X-Inventory-Token'=$Extra.csrf} -Body $Preview
+  if ($PreviewReply.ok -ne $false -or $PreviewReply.data.ticket) { throw 'Unloaded account received a manual trade quote' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc50升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc51升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
@@ -128,6 +141,7 @@ try {
   if (!$ExtraMonitor.Contains('research_candles') -or !$ChartSource.Contains('research_candles')) { throw 'Stored chart history is not wired to the monitor' }
   if ($ChartSource -notmatch 'data-candle' -or $ChartSource -notmatch 'function spreadAxis') { throw 'Packaged candle chart or automatic scale missing' }
   if (!$ChartSource.Contains('data-trade-marker')) { throw 'Spread candle trade markers missing' }
+  if (!$ChartSource.Contains('manual_entry_ids') -or !$ChartSource.Contains('data-manual')) { throw 'Manual candle markers missing' }
   if (!$Monitor.Contains('id="comparison-direction"') -or !$Monitor.Contains('id="comparison-spread"') -or $Monitor.Contains('MA5m') -or $Monitor.Contains('真实账户 · 只读')) { throw 'Unexpected OPENAI monitor header' }
   $InventoryScript=(Invoke-WebRequest "$Base/assets/inventory-components.js").Content
   if (!$InventoryScript.Contains('window.InventoryComponents')) { throw 'Inventory component asset unavailable' }

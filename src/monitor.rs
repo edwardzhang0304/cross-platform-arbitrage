@@ -19,6 +19,7 @@ pub fn page(market: MarketPair, mode: Mode) -> String {
 pub fn account_page(profile:&crate::account_profiles::AccountProfile,profiles:&[crate::account_profiles::AccountProfile])->String {
     let market=profile.market;
     let descriptor=serde_json::json!({"id":profile.id,"label":profile.label,"market":market,"mode":"live","control_path":profile.control_path(),
+        "control_api":profile.control_api(),"capital_multiplier":profile.capital_multiplier,
         "quantityDecimals":market.quantity_decimals(),"api":profile.inventory_api(),"symbols":[market.lighter_symbol(),market.entropy_symbol()]});
     include_str!("../frontend/openai-live-monitor.html")
         .replace("/*PROFILE_CONFIG*/",&format!("window.InventoryProfile={};window.InventoryProfiles={};",crate::account_profiles::script_json(&descriptor),crate::account_profiles::script_json(&serde_json::json!(profiles.iter().map(crate::account_profiles::AccountProfile::descriptor).collect::<Vec<_>>()))))

@@ -20,6 +20,7 @@ mod activation_evidence_tests;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InventoryView {
+    pub manual_entry: Option<manual_entry::Panel>,
     pub entry_first_venue: Venue,
     pub close_first_venue: Venue,
     pub snapshot: Snapshot,
@@ -52,6 +53,7 @@ pub struct InventoryView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
+    ManualEntry { quote: manual_entry::Quote },
     Start,
     StartOneEntry,
     StartLiveStrategy,
@@ -185,7 +187,7 @@ impl InventoryService {
         store.commit(&state, crate::domain::now_ms(), "service_started")?;
         let mut accounting_cache=accounting::AccountingCache::default();
         let profit_accounting=accounting_cache.report(&state,&books.read().unwrap(),crate::domain::now_ms());
-        let view=Arc::new(RwLock::new(InventoryView{entry_first_venue:Venue::Entropy,close_first_venue:Venue::Lighter,snapshot:state.clone(),books:books.read().unwrap().clone(),market_transport:transport.read().unwrap().clone(),chart_points:state.entry_mean.points.clone(),marks:marks.read().unwrap().clone(),accounts:None,mean:None,directional_means:[None,None],net_pnl:None,estimated_exit_net:None,risk_valuation:None,profit_accounting,cumulative_fees:state.cumulative_fees(),cumulative_execution_cost:state.execution_cost,execution_cost_started_ms:state.execution_cost_started_ms,execution_cost_tracked_fills:state.execution_cost_tracked_fills,execution_cost_untracked_fills:state.untracked_execution_fills(),
+        let view=Arc::new(RwLock::new(InventoryView{manual_entry:None,entry_first_venue:Venue::Entropy,close_first_venue:Venue::Lighter,snapshot:state.clone(),books:books.read().unwrap().clone(),market_transport:transport.read().unwrap().clone(),chart_points:state.entry_mean.points.clone(),marks:marks.read().unwrap().clone(),accounts:None,mean:None,directional_means:[None,None],net_pnl:None,estimated_exit_net:None,risk_valuation:None,profit_accounting,cumulative_fees:state.cumulative_fees(),cumulative_execution_cost:state.execution_cost,execution_cost_started_ms:state.execution_cost_started_ms,execution_cost_tracked_fills:state.execution_cost_tracked_fills,execution_cost_untracked_fills:state.untracked_execution_fills(),
             submission_enabled:false,transient_warning:String::new(),order_lookup_note:String::new(),sampling:strategy::entry_sampling_progress(&state,crate::domain::now_ms()),funding_note:if config.mode==Mode::Paper {"虚拟成交；手续费按配置扣除；资金费为模拟估算，并非真实账户结算".into()} else {"Settled funding synchronized from venue history; pending payments are not yet realized".into()}}));
         let (commands, mut rx) = mpsc::channel::<Command>(16);
         let notifications=crate::notifications::NotificationHandle::default();
@@ -255,7 +257,14 @@ impl InventoryService {
                                 "emergency incident requires manual reconciliation before strategy controls");
                             ensure!(!super::emergency_exit::active(&next) || matches!(command.control,Control::CloseAll|Control::Stop|Control::Pause), "紧急全部平仓尚未完成，不能恢复交易或取消");
                             validate_loss_stop_control(&next, &command.control)?;
+                            if !matches!(command.control,Control::ManualEntry{..}) {
+                                manual_entry::cancel(&mut next,crate::domain::now_ms(),"交易状态改变，手动请求已取消");
+                            }
                             match command.control {
+                                Control::ManualEntry{ref quote}=>{
+                                    ensure!(workers.iter().all(AccountWorker::is_alive),"账户连接不可用");
+                                    manual_entry::accept(&mut next,quote,&books.read().unwrap().clone(),accounts.as_ref(),crate::domain::now_ms())?;
+                                },
                                 Control::Start=>{start_continuous(&mut next)?;},
                                 Control::StartOneEntry=>{start_one_entry(&mut next, accounts.as_ref(), &books.read().unwrap().clone(), crate::domain::now_ms())?;},
                                 Control::StartLiveStrategy=>{start_live_strategy(&mut next, accounts.as_ref(), &books.read().unwrap().clone(), crate::domain::now_ms())?;},
@@ -284,6 +293,7 @@ impl InventoryService {
                     },
                     _=timer.tick()=>{
                         let now=crate::domain::now_ms();let current=books.read().unwrap().clone();
+                        manual_entry::expire(&mut state,now);
                         try_preload(&mut preload, &mut state, now);
                         if now.saturating_sub(last_transport_save) >= 5_000 {
                             let health=transport_output.read().unwrap().clone();
@@ -476,6 +486,7 @@ impl InventoryService {
                         }.await;
                         let mut transient_warning=funding_warning.clone();
                         if let Err(error)=result {
+                            manual_entry::cancel(&mut state,crate::domain::now_ms(),"行情或账户核对失败，手动请求已取消");
                             strategy::clear_entry_confirmation(&mut state);
                             let message=format!("{error:#}");
                             if message.contains("persistence failure") {risk_notifications.report_persistence_failure(config.market,config.mode);}
@@ -525,6 +536,7 @@ impl InventoryService {
     }
     pub fn status(&self) -> InventoryView {
         let mut view=self.view.read().unwrap().clone();
+        view.manual_entry=manual_entry::panel(&view.snapshot,&view.books,view.accounts.as_ref(),crate::domain::now_ms());
         view.market_transport=self.transport.read().unwrap().clone();
         view
     }
@@ -928,6 +940,7 @@ fn validate_loss_stop_control(s: &Snapshot, control: &Control) -> Result<()> {
             !matches!(
                 control,
                 Control::Start
+                    | Control::ManualEntry { .. }
                     | Control::StartOneEntry
                     | Control::StartLiveStrategy
                     | Control::SetEntryOffset { .. }

@@ -436,6 +436,37 @@ test('B and S coexist and count multiple completed operations across Beijing mid
   }
 });
 
+test('manual and automatic B markers stay separate after closing, in both views of every period',()=>{
+  for(const width of [360,1300]){
+    const {f,s,fill,open}=tradeChart(width);
+    f.payload.status.observed_ms=midnight+4000;
+    f.payload.chart_points=[point(midnight+1000)];
+    open('auto',midnight+1);open('one',midnight+2);open('two',midnight+3);
+    s.manual_entry_ids=['one','two','orphan','rejected','exit'];
+    fill('orphan-v2-first','entropy','buy',100,midnight+4);
+    s.lots.push({id:'orphan',units:100}); // A missing hedge must never produce a B.
+    fill('exit-v2-first','lighter','buy',100,midnight+5);
+    fill('exit-v2-hedge','entropy','sell',100,midnight+6);
+    s.closed_lot_allocations.exit=[{lot_id:'one',units:100}];
+    s.lots=s.lots.filter(l=>l.id!=='one');
+    f.render();
+    for(const period of Object.keys(periods)){
+      f.buttons[period].dispatch('click');
+      for(const button of [f.entry,f.exit]){
+        button.dispatch('click');f.render();
+        const marks=f.root.children[0].children.filter(n=>n.attrs['data-trade-marker']);
+        f.move(Number(marks[0].attrs.transform.split(' ')[0].slice(10)));
+        assert.deepEqual(marks.map(g=>[g.attrs['data-trade-marker'],g.attrs['data-manual'],
+          Number(g.attrs['data-count']),g.children.find(c=>c.tag==='rect').attrs.fill]),[
+          ['B','false',1,'#079c69'],['B','true',2,'#0868f9'],['S','false',1,'#ef365c']]);
+        assert.match(f.hover.textContent,/B 开仓\/加仓.*B 手动开仓\/加仓 ×2.*S 平仓/);
+        const ys=marks.map(g=>Number(g.attrs.transform.split(' ')[1].slice(0,-1)));
+        assert(ys[1]-ys[0]>=Number(marks[0].children.find(n=>n.tag==='rect').attrs.height));
+      }
+    }
+  }
+});
+
 test('older trades attach to restored hourly and daily bars, never to missing slots',()=>{
   for(const period of ['1h','4h','1d']){
     const {f,s,fill,open,marks}=tradeChart(),ms=periods[period],t=midnight-80*ms;

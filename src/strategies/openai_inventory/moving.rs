@@ -136,14 +136,20 @@ pub(super) fn progress(s: &Snapshot, now: u64) -> strategy::SamplingProgress {
         continuity_active: false, ready: covered == WINDOW_BARS }
 }
 
+pub(super) fn first_window(s: &Snapshot, dir: Direction, now: u64)
+    -> Option<(Decimal, Decimal, Option<Decimal>)> {
+    let band = s.moving.range(now, dir)?;
+    let width = band.high - band.low;
+    let threshold = (width >= Decimal::from(8)).then(||
+        s.config.entry_threshold(Decimal::ZERO).max(band.low + width * Decimal::new(8, 1)));
+    Some((band.low, band.high, threshold))
+}
+
 pub(super) fn required(s: &Snapshot, dir: Direction, now: u64, level: usize) -> Option<Decimal> {
     let floor = s.config.entry_threshold(Decimal::ZERO);
     if s.lots.is_empty() {
         if level != 0 { return None; }
-        let band = s.moving.range(now, dir)?;
-        let width = band.high - band.low;
-        if width < Decimal::from(8) { return None; }
-        return Some(floor.max(band.low + width * Decimal::new(8, 1)));
+        return first_window(s, dir, now)?.2;
     }
     if is_legacy_zone(level) { return None; }
     Some(s.required_entry_spread(Decimal::ZERO, level).max(floor))

@@ -719,11 +719,11 @@ pub(super) async fn advance_with_hedge_evidence(
             now.saturating_sub(op.created_ms) <= s.config.operation_timeout_ms,
             "entry intention expired"
         );
-        ensure!(
-            strategy::entry_sampling_progress(s, now).ready,
-            "entry history no longer ready"
-        );
-        let mut threshold = if s.config.moving_spread {
+        let manual = op.level == manual_entry::LEVEL;
+        ensure!(manual || strategy::entry_sampling_progress(s, now).ready, "entry history no longer ready");
+        let mut threshold = if manual {
+            manual_entry::revalidate(s, op, books, now)?
+        } else if s.config.moving_spread {
             ensure!(op.entry_slippage_bps.is_some(), "missing protected entry tier");
             moving::required(s,s.direction,now,op.level).context("expired entry reference")?
         } else {
@@ -741,7 +741,9 @@ pub(super) async fn advance_with_hedge_evidence(
         let quote = entry_quote(s, books, s.direction, op.requested_units, now, op.entry_slippage_bps.is_some())?;
         ensure!(quote.spread >= threshold,
             "paired protected limits no longer meet entry threshold");
-        if s.config.moving_spread {
+        if manual {
+            ensure!(quote.tier.is_some_and(|t| Some(t) <= op.entry_slippage_bps), "manual slippage changed");
+        } else if s.config.moving_spread {
             ensure!(moving::candidate(s,books,now,s.direction,op.requested_units,quote.spread)==Some(op.level),
                 "direction, inventory or range changed before dispatch");
         }

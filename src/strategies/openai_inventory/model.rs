@@ -428,6 +428,12 @@ pub struct LossStop {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    // A confirmation is never replayed on restart. Only a fully reconciled
+    // paired entry is annotated in the durable history (including closed lots).
+    #[serde(skip)]
+    pub(crate) manual: super::manual_entry::Session,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub manual_entry_ids: BTreeSet<String>,
     #[serde(default)]
     pub moving: super::moving::MovingState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -619,6 +625,8 @@ impl Snapshot {
         config.validate()?;
         Ok(Self {
             live_orphan: None,
+            manual: Default::default(),
+            manual_entry_ids: Default::default(),
             moving: Default::default(),
             trailing_lows: BTreeMap::new(),
             time_adds_used: 0,
@@ -869,20 +877,25 @@ impl Snapshot {
             let opening_net = operation_fills.into_iter()
                 .map(|f| -Decimal::from(f.side.sign()) * self.config.quantity(f.units) * f.price - f.fee)
                 .sum::<Decimal>() / self.config.quantity(paired);
+            let manual = op.level == super::manual_entry::LEVEL;
+            if manual { self.manual_entry_ids.insert(op.id.clone()); }
+            let level = if manual && self.lots.is_empty() { 0 } else { op.level };
             self.lots.push(Lot {
                 entry_net_spread: known.then_some(opening_net),
                 id: op.id.clone(),
-                level: op.level,
+                level,
                 units: paired,
                 opened_ms: now,
                 entry_spread: spread,
             });
             if self.config.moving_spread { super::strategy::clear_entry_confirmation(self); }
-            if let Some(armed)=self.armed.get_mut(op.level) { *armed=false; }
+            if let Some(armed)=self.armed.get_mut(level) { *armed=false; }
             if let Some(rules) = &self.config.accumulation {
-                if self.config.moving_spread && super::moving::is_legacy_zone(op.level) {
-                    // Legacy range fills affect the holding cap and 4h clock only.
-                } else if op.level >= self.config.max_groups {
+                if self.config.moving_spread && (manual || super::moving::is_legacy_zone(level)) {
+                    // Manual additions and legacy range fills own neither a
+                    // grid slot nor a timed slot. They restart the 4h clock.
+                    // Their fills still raise the high water mark for the grid.
+                } else if level >= self.config.max_groups {
                     self.time_adds_used += 1;
                     if Self::uses_time_slots(&self.config) {
                         self.time_add_lot_ids.get_or_insert_with(BTreeSet::new).insert(op.id);

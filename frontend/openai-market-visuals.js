@@ -195,15 +195,17 @@
         include(operations.get(id),fill,fill.units);
       }
     }
-    for(const op of operations.values()){
+    const manual=new Set(Array.isArray(snapshot.manual_entry_ids)?snapshot.manual_entry_ids:[]);
+    for(const [id,op] of operations){
       if(op.invalid||op.time<model.start||op.time>model.now||
          op.lighter!==-op.entropy||Math.abs(op.lighter)!==op.expected)continue;
       const candle=model.candles[Math.floor((op.time-model.start)/model.candleMs)];
-      (candle.trades??={B:[],S:[]})[op.kind].push(op.time);
+      const kind=op.kind==='B'&&manual.has(id)?'manualB':op.kind;
+      (candle.trades??={B:[],manualB:[],S:[]})[kind].push(op.time);
     }
   }
   function tradeLabel(kind,times){
-    const name=kind==='B'?'B 开仓/加仓':'S 平仓';
+    const name=kind==='manualB'?'B 手动开仓/加仓':kind==='B'?'B 开仓/加仓':'S 平仓';
     return times.length>1?`${name} ×${times.length}`:`${name} ${new Date(times[0]).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'})}`;
   }
 
@@ -215,12 +217,12 @@
     for(const [i,c] of candles.entries()){
       if(!c[key]||!c.trades)continue;
       const neighbors=candles.slice(Math.max(0,i-nearby),i+nearby+1).map(d=>d[key]).filter(Boolean);
-      for(const kind of ['B','S']){
+      for(const kind of ['B','manualB','S']){
         const times=c.trades[kind];if(!times.length)continue;
-        const buy=kind==='B',dir=buy?1:-1;
+        const buy=kind!=='S',dir=buy?1:-1;
         const edge=buy?Math.min(...neighbors.map(b=>b.low)):Math.max(...neighbors.map(b=>b.high));
         const fraction=(range.max-edge)/(range.max-range.min);
-        const adjacent=pins.filter(p=>p.kind===kind&&(i-p.i)*step<size+1);
+        const adjacent=pins.filter(p=>p.dir===dir&&(i-p.i)*step<size+1);
         pins.push({i,kind,times,dir,fraction,adjacent});
         const margin=Math.min(height*.4,gap+radius+1+adjacent.length*(size+1)),span=height-2*margin;
         if(buy)below=Math.max(below,margin-(1-fraction)*span);
@@ -250,14 +252,15 @@
     const r=layout.size/2;
     for(const {i,kind,times,dir,cy} of layout.pins){
       const c=candles[i],cx=left+(i+.5)*step;
-      const color=kind==='B'?'#079c69':'#ef365c',label=tradeLabel(kind,times);
-      const group=node('g',{'data-trade-marker':kind,'data-time':c.time_ms,'data-count':times.length,
+      const manual=kind==='manualB',letter=manual?'B':kind;
+      const color=manual?'#0868f9':kind==='B'?'#079c69':'#ef365c',label=tradeLabel(kind,times);
+      const group=node('g',{'data-trade-marker':letter,'data-manual':String(manual),'data-time':c.time_ms,'data-count':times.length,
         transform:`translate(${cx} ${top+cy})`,role:'img','aria-label':label});
       const tip=-dir*r;
       group.append(node('title',{},label),
         node('rect',{x:-r,y:-r,width:2*r,height:2*r,rx:r*.5,fill:color,stroke:'#fff','stroke-width':1}),
         node('path',{d:`M -3.5 ${tip+dir} L 0 ${tip-dir*3.5} L 3.5 ${tip+dir} Z`,fill:color}),
-        node('text',{x:0,y:r*.47,'font-size':r*1.35,'font-weight':700,fill:'#fff','text-anchor':'middle'},kind));
+        node('text',{x:0,y:r*.47,'font-size':r*1.35,'font-weight':700,fill:'#fff','text-anchor':'middle'},letter));
       svg.append(group);
     }
   }

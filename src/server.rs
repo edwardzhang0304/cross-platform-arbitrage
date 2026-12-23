@@ -9,7 +9,15 @@ use crate::{config::AppConfig, openai_inventory::{self as inventory, *}, portabl
 
 #[derive(Clone)]
 pub struct App { layout:AccountLayout, inner: Arc<Mutex<Session>>, token: Arc<String>, lease: Arc<AtomicBool>, root: Arc<PathBuf>, port: u16, paths:ProfilePaths, catalog:Arc<Mutex<()>>, notification_serial:Arc<Mutex<()>>, sessions:Arc<std::sync::RwLock<Vec<ProfileSession>>> }
-struct Session { settings: Option<Settings>, password: Option<Zeroizing<String>>, service: Option<InventoryService>, notification:Option<crate::notifications::FeishuSettings>, startup_failure:Option<StartupFailure> }
+#[derive(Default)]
+struct Session {
+    settings: Option<Settings>,
+    password: Option<Zeroizing<String>>,
+    service: Option<InventoryService>,
+    notification: Option<crate::notifications::FeishuSettings>,
+    startup_failure: Option<StartupFailure>,
+    manual_ticket: Option<ManualTicket>,
+}
 #[derive(Clone, serde::Serialize)]
 struct StartupFailure {
     at_ms:u64,
@@ -31,7 +39,7 @@ fn record_bootstrap_result<T>(s:&mut Session,operation:&'static str,result:Resul
 #[derive(Clone)]
 struct ProfileSession { paths:ProfilePaths, inner:Arc<Mutex<Session>>, token:Arc<String>, lease:Arc<AtomicBool>, notification_serial:Arc<Mutex<()>> }
 impl ProfileSession {
-    fn new(paths:ProfilePaths,settings:Option<Settings>)->Self {Self {paths,inner:Arc::new(Mutex::new(Session{settings,password:None,service:None,notification:None,startup_failure:None})),
+    fn new(paths:ProfilePaths,settings:Option<Settings>)->Self {Self {paths,inner:Arc::new(Mutex::new(Session{settings,..Default::default()})),
         token:Arc::new(uuid::Uuid::new_v4().to_string()),lease:Arc::new(AtomicBool::new(false)),notification_serial:Arc::new(Mutex::new(()))}}
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -311,10 +319,70 @@ async fn other_strategies(app:&App)->Result<Vec<InventoryConfig>> {
     }
     Ok(out)
 }
+// Only the current unlocked profile session owns this preview. The browser
+// can confirm its single-use ID, never submit its own quantity or quote.
+struct ManualTicket {
+    id: String,
+    issued_ms: u64,
+    quote: inventory::manual_entry::Quote,
+}
+impl ManualTicket {
+    fn issue(slot: &mut Option<Self>, quote: inventory::manual_entry::Quote, now: u64) -> Value {
+        let id = uuid::Uuid::new_v4().to_string();
+        let response = json!({"ticket":id,"quote":{
+            "adding":quote.adding, "direction":quote.direction, "spread":quote.spread,
+            "protected_spread":quote.protected_spread, "quantity":quote.quantity, "margin":quote.margin,
+            "leverage":quote.leverage, "estimated_fee":quote.estimated_fee,
+            "slippage_bps":quote.slippage_bps, "expires_ms":quote.expires_ms
+        }});
+        *slot = Some(Self { id, issued_ms: now, quote });
+        response
+    }
+
+    fn consume(slot: &mut Option<Self>, r: &Request, now: u64) -> Result<inventory::manual_entry::Quote> {
+        // A late confirmation from another tab must not cancel a newer quote.
+        ensure!(slot.as_ref().is_some_and(|ticket| ticket.id == r.id),
+            "手动请求已提交或失效，请核对持仓后重新预览");
+        let ticket = slot.take().context("请重新预览")?;
+        ensure!(now >= ticket.issued_ms && now < ticket.quote.expires_ms, "手动报价已过期，请重新预览");
+        let expected = if ticket.quote.adding { "MANUAL_ADD_ONE" } else { "MANUAL_OPEN_ONE" };
+        ensure!(r.confirmation == expected, "请重新预览并确认开仓或加仓一组");
+        Ok(ticket.quote)
+    }
+}
+
+async fn manual_action(app: &App, r: &Request) -> Result<Value> {
+    let profile = &app.paths.profile;
+    ensure!(profile.market == MarketPair::Openai && profile.capital_multiplier == 10 && !profile.is_legacy(),
+        "仅支持 OPENAI 每边 50 U 的实盘账户");
+    let (service, quote) = {
+        let mut session = app.inner.lock().await;
+        ensure!(session.password.is_some() && app.lease.load(Ordering::SeqCst), "请先解锁并加载当前账户");
+        let service = session.service.clone().context("账户尚未加载")?;
+        let view = service.status();
+        profile.validate_config(&view.snapshot.config)?;
+        let now = crate::domain::now_ms();
+        if r.command == "manual_preview" {
+            session.manual_ticket = None;
+            ensure!(r.confirmation.is_empty(), "请先预览，再确认");
+            let quote = inventory::manual_entry::preview(&view.snapshot, &view.books, view.accounts.as_ref(), now)?;
+            return Ok(ManualTicket::issue(&mut session.manual_ticket, quote, now));
+        }
+        (service, ManualTicket::consume(&mut session.manual_ticket, r, now)?)
+    };
+    // Consume under the session lock, then recheck in the original actor
+    // without blocking a concurrent pause or stop on its acknowledgement.
+    service.control(r.id.clone(), Control::ManualEntry { quote }).await?;
+    Ok(json!({"accepted":true,"message":"手动请求已受理，等待连续 3 秒确认和风控检查。请以双腿成交结果为准。"}))
+}
+
 async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
     local(h, app.port)?;
     ensure!(h.get("x-inventory-token").and_then(|v|v.to_str().ok()) == Some(app.token.as_str()), "请刷新页面后重试");
     ensure!(!r.id.is_empty() && r.id.len() <=128, "缺少操作编号");
+    if matches!(r.command.as_str(), "manual_preview" | "manual_entry") {
+        return manual_action(app, r).await;
+    }
     // Notification HTTP and defensive controls cannot wait for another
     // profile's bootstrap or account preflight while it holds the catalog.
     if matches!(r.command.as_str(),"save_notifications"|"test_notifications"|"disable_notifications") {
@@ -332,7 +400,11 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
                 Control::ResumeProtectedExits
             },_=>{
             ensure!(r.confirmation=="CLOSE_ALL_POSITIONS","请确认平掉全部持仓");Control::CloseAll}};
-        let service=app.inner.lock().await.service.clone().context("账户尚未加载")?;
+        let service = {
+            let mut s = app.inner.lock().await;
+            s.manual_ticket = None;
+            s.service.clone().context("账户尚未加载")?
+        };
         service.control(r.id.clone(),command).await?;
         if r.command=="confirm_rollback_recovery" {
             return Ok(json!({"accepted":true,"message":"人工确认已记录；请核对开仓保护已解除、策略仍为已停止，再单独启动实盘策略。"}));
@@ -350,6 +422,7 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
     }
     let _catalog=app.catalog.lock().await;
     let mut s = app.inner.lock().await;
+    s.manual_ticket = None;
     match r.command.as_str() {
         "save_credentials" => {
             ensure!(app.layout==AccountLayout::Multiple, "迁移的账户必须使用原配置，不可新建或覆盖");
@@ -449,7 +522,7 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
                 for other in slots.iter().filter(|x|!Arc::ptr_eq(&x.inner,&app.inner)) {
                     let mut session=other.inner.lock().await;
                     if let Some(service)=&session.service {service.control(format!("{}-{}",r.id,other.paths.profile.id),Control::Shutdown).await?;}
-                    other.lease.store(false,Ordering::SeqCst);session.service=None;session.password=None;session.notification=None;
+                    other.lease.store(false,Ordering::SeqCst);session.manual_ticket=None;session.service=None;session.password=None;session.notification=None;
                 }
             }
             if let Some(service)=&s.service {service.control(r.id.clone(),Control::Shutdown).await?;}
@@ -511,7 +584,7 @@ mod tests {
     }
     #[tokio::test]
     async fn control_without_session_token_cannot_create_files_or_launch() {
-        let app=App{layout:AccountLayout::Multiple,inner:Arc::new(Mutex::new(Session{settings:None,password:None,service:None,notification:None,startup_failure:None})),token:Arc::new("secret-test-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),MarketPair::Openai),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
+        let app=App{layout:AccountLayout::Multiple,inner:Arc::new(Mutex::new(Session::default())),token:Arc::new("secret-test-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),MarketPair::Openai),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
         let mut h=HeaderMap::new();h.insert("host","127.0.0.1:18794".parse().unwrap());
         let mut r=Request::default();r.command="launch".into();r.id="test".into();
         assert!(handle(&app,&h,&r).await.is_err());assert!(!app.lease.load(Ordering::SeqCst));
@@ -536,7 +609,7 @@ mod tests {
     #[tokio::test]
     async fn manual_recovery_requires_profile_confirmation_token_and_loaded_service() {
         for market in [MarketPair::Openai,MarketPair::Anth] {
-            let app=App{layout:AccountLayout::Multiple,inner:Arc::new(Mutex::new(Session{settings:None,password:None,service:None,notification:None,startup_failure:None})),token:Arc::new("synthetic-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),market),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
+            let app=App{layout:AccountLayout::Multiple,inner:Arc::new(Mutex::new(Session::default())),token:Arc::new("synthetic-token".into()),lease:Arc::new(AtomicBool::new(false)),root:Arc::new(PathBuf::new()),port:18794,paths:ProfilePaths::new(std::path::Path::new(""),market),catalog:Arc::new(Mutex::new(())),notification_serial:Arc::new(Mutex::new(())),sessions:Arc::new(std::sync::RwLock::new(vec![]))};
             let mut h=HeaderMap::new();h.insert("host","127.0.0.1:18794".parse().unwrap());
             for (command, confirmation) in [
                 ("confirm_rollback_recovery", app.paths.profile.recovery_confirmation()),
@@ -738,6 +811,108 @@ mod account_host_tests {
         assert!(router(host.root.as_ref().clone(),18794).is_ok());
         assert!(host.app("../openai").is_err());std::fs::remove_dir_all(host.root.as_ref()).unwrap();
     }
+    fn synthetic_manual_quote(now: u64) -> inventory::manual_entry::Quote {
+        let mut config: InventoryConfig = serde_json::from_str(include_str!("../config/strategy.example.json")).unwrap();
+        config.set_initial_capital(10).unwrap();
+        config.lighter_account_index = Some(123);
+        config.lighter_address = Some(format!("0x{:040x}", 11));
+        config.entropy_address = format!("0x{:040x}", 21);
+        let mut s = Snapshot::new(config).unwrap();
+        s.status = Status::Running;
+        s.funding_synced_ms = now;
+        let books = [1530, 1500].map(|price| {
+            let l = Level { price: Decimal::from(price), units: 100_000 };
+            Book { bids: vec![l.clone()], asks: vec![l], connected: true, received_ms: now }
+        });
+        let accounts = [Venue::Lighter, Venue::Entropy].map(|venue| AccountEvidence {
+            venue, account: if venue == Venue::Lighter { s.config.lighter_account.clone() } else { s.config.entropy_account.clone() },
+            observed_ms: now, position_units: 0, free_margin: Decimal::from(5000), equity: Decimal::from(5000),
+            leverage: 3, isolated: true, open_orders: 0, authenticated: true, liquidation_price: None, entry_margin: None,
+        });
+        inventory::manual_entry::preview(&s, &books, Some(&accounts), now).unwrap()
+    }
+
+    #[test]
+    fn manual_ticket_expires_and_cannot_be_replayed_or_change_action() {
+        let now = crate::domain::now_ms();
+        let mut quote = synthetic_manual_quote(now);
+        let mut slot = None;
+        let mut r = Request::default();
+        r.command = "manual_entry".into();
+        for (adding, correct, wrong) in [(false, "MANUAL_OPEN_ONE", "MANUAL_ADD_ONE"), (true, "MANUAL_ADD_ONE", "MANUAL_OPEN_ONE")] {
+            quote.adding = adding;
+            let issue = |slot: &mut Option<ManualTicket>| {
+                let response = ManualTicket::issue(slot, quote.clone(), now);
+                assert_eq!(response["quote"]["adding"], adding);
+                assert_eq!(response["quote"]["quantity"], json!(quote.quantity));
+                assert!(response["quote"].get("instance_id").is_none());
+                response["ticket"].as_str().unwrap().to_owned()
+            };
+            r.confirmation = correct.into();
+            for stale in [now - 1, quote.expires_ms] {
+                r.id = issue(&mut slot);
+                assert!(ManualTicket::consume(&mut slot, &r, stale).is_err());
+                assert!(slot.is_none());
+            }
+            r.id = issue(&mut slot);
+            r.confirmation = wrong.into();
+            assert!(ManualTicket::consume(&mut slot, &r, now).is_err());
+            assert!(slot.is_none());
+            r.confirmation = correct.into();
+            r.id = issue(&mut slot);
+            let latest = issue(&mut slot);
+            assert_ne!(latest, r.id);
+            assert!(ManualTicket::consume(&mut slot, &r, now).is_err());
+            r.id = latest;
+            assert_eq!(ManualTicket::consume(&mut slot, &r, now).unwrap().adding, adding);
+            assert!(ManualTicket::consume(&mut slot, &r, now).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_preview_and_confirmation_require_local_unlocked_live_account() {
+        let h = host();
+        let mut add = request(&uuid::Uuid::new_v4().to_string(), "manual");
+        add.capital_multiplier = 10;
+        let result = add_account(State(h.clone()), headers(&h.token), Json(add)).await.0;
+        let app = h.app(result["data"]["profile"]["id"].as_str().unwrap()).unwrap();
+        let profile = &app.paths.profile;
+        let page = crate::monitor::account_page(profile, &h.profiles());
+        let descriptor = page.split_once("window.InventoryProfile=").unwrap().1.split_once(';').unwrap().0;
+        let descriptor: Value = serde_json::from_str(descriptor).unwrap();
+        assert_eq!(descriptor["control_api"], profile.control_api());
+        assert_eq!(descriptor["capital_multiplier"], 10);
+        for command in ["manual_preview", "manual_entry"] {
+            let mut r = Request::default();
+            r.id = uuid::Uuid::new_v4().to_string();
+            r.command = command.into();
+            let mut foreign = headers(&app.token);
+            foreign.insert("origin", "https://foreign.example".parse().unwrap());
+            assert!(handle(&app, &foreign, &r).await.unwrap_err().to_string().contains("跨站"));
+            assert!(handle(&app, &headers(&h.token), &r).await.unwrap_err().to_string().contains("刷新页面"));
+            assert!(handle(&app, &headers(&app.token), &r).await.unwrap_err().to_string().contains("解锁并加载"));
+            for id in ["openai", "anth"] {
+                let other = h.app(id).unwrap();
+                assert!(handle(&other, &headers(&other.token), &r).await.unwrap_err().to_string().contains("50 U"));
+            }
+            assert!(serde_json::from_value::<Request>(json!({"command":command,"id":r.id,"quote":{"quantity":999}})).is_err());
+        }
+        assert!(app.inner.lock().await.manual_ticket.is_none());
+        assert!(!app.lease.load(Ordering::SeqCst));
+        let now = crate::domain::now_ms();
+        let mut r = Request::default();
+        r.id = uuid::Uuid::new_v4().to_string();
+        r.command = "lock".into();
+        {
+            let mut session = app.inner.lock().await;
+            session.password = Some(Zeroizing::new("synthetic".to_string()));
+            ManualTicket::issue(&mut session.manual_ticket, synthetic_manual_quote(now), now);
+        }
+        handle(&app, &headers(&app.token), &r).await.unwrap();
+        assert!(app.inner.lock().await.manual_ticket.is_none());
+        std::fs::remove_dir_all(h.root.as_ref()).unwrap();
+    }
+
     #[tokio::test]
     async fn same_market_controls_tokens_vaults_confirmations_and_views_are_account_scoped() {
         let host=host();let id=uuid::Uuid::new_v4().to_string();
@@ -746,7 +921,7 @@ mod account_host_tests {
         assert!(!Arc::ptr_eq(&first.inner,&second.inner));assert!(!Arc::ptr_eq(&first.lease,&second.lease));assert_ne!(notification_path(&first),notification_path(&second));
         first.inner.lock().await.password=Some(Zeroizing::new("synthetic-private-password".into()));
         for (target,source) in [(&first,&second),(&second,&first)] {
-            for command in ["start","stop","close_all","launch","lock","quit","save_credentials","save_notifications","confirm_rollback_recovery","resume_protected_exits"] {
+            for command in ["start","stop","close_all","launch","lock","quit","save_credentials","save_notifications","confirm_rollback_recovery","resume_protected_exits","manual_preview","manual_entry"] {
                 let mut r=Request::default();r.command=command.into();r.id="test".into();
                 assert!(handle(target,&headers(&source.token),&r).await.unwrap_err().to_string().contains("刷新页面"));
             }

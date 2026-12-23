@@ -84,3 +84,43 @@
   .opportunity-table th,.opportunity-table td{font-size:11px}
   #daily-opportunities .section-heading h2 .ph{display:none}
 }
+
+/* Whole-group figures are independent of the selected top-of-book K-line period. */
+#manual-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr)) auto;gap:12px 20px;align-items:center;padding:18px 26px;margin-bottom:20px}
+#manual-panel small{display:block;font-size:13px;color:var(--muted);margin-bottom:5px}
+#manual-panel strong{display:block;font-size:18px;letter-spacing:-.2px;overflow-wrap:anywhere}
+#entry-spread{color:var(--blue)}
+#entry-trend{display:flex!important;align-items:center;gap:8px;color:var(--muted)}
+#entry-trend::before{content:"";width:9px;height:9px;flex:none;background:currentColor;border-radius:50%;box-shadow:0 0 0 4px #ffffffad}
+#entry-trend[data-trend="rising"]{color:var(--success)}
+#entry-trend[data-trend="falling"]{color:var(--danger)}
+#entry-trend[data-trend="sideways"]{color:var(--blue)}
+#manual-entry{min-width:148px}
+#manual-status{grid-column:1/-1;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+#manual-status:empty{display:none}
+#manual-status[data-tone="warn"]{color:var(--amber)}
+#manual-dialog{max-height:90vh;overflow:auto}
+#manual-account{font-size:14px;overflow-wrap:anywhere;margin-top:4px}
+#manual-dialog dl{margin:16px 0;padding:4px 16px;background:#ffffffcf;border:1px solid #fff;border-radius:17px;font-size:14px}
+#manual-dialog dl div{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0}
+#manual-dialog dl div+div{border-top:1px solid #d8e3f27a}
+#manual-dialog dt{color:var(--muted);flex-shrink:0}
+#manual-dialog dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
+#manual-floor{color:var(--blue)}
+#manual-dialog #manual-terms{font-size:14px;line-height:1.65}
+.manual-actions{display:grid;grid-template-columns:minmax(64px,1fr) minmax(158px,2fr);gap:10px;margin-top:18px}
+.manual-actions button{padding:11px 8px}
+@media(max-width:970px){
+  #manual-panel{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;padding:18px 20px}
+  #manual-entry{min-width:0;padding:11px 4px}
+}
+@media(max-width:610px){
+  #manual-panel{grid-template-columns:repeat(2,minmax(0,1fr));padding:16px 18px;gap:14px 10px;margin-bottom:14px}
+  #manual-panel small{font-size:12px}
+  #manual-panel strong{font-size:16px}
+  #manual-entry{grid-area:1/2;font-size:14px}
+  #manual-dialog{padding:20px 16px}
+  #manual-dialog dl{padding:3px 10px;font-size:13px}
+  #manual-dialog dl div{gap:5px}
+  .manual-actions button{font-size:14px}
+}
