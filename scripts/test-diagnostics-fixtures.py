@@ -38,6 +38,30 @@ if len(sys.argv)>2 and sys.argv[2]=='--serve':
                 if profile['id']=='anth':
                     value['data']['view']=None
                     value['data']['startup_failure']=dict(at_ms=stamp,operation='launch',issue=dict(stage='entropy_contract',code='margin_mode_unsupported',message='Entropy margin mode unsupported https://private.invalid/?key=synthetic-credential-NOT-FOR-EXPORT',unexpected_secret='synthetic-credential-NOT-FOR-EXPORT'),unexpected_secret='synthetic-credential-NOT-FOR-EXPORT')
+                if profile['id']==extra_id:
+                    secret='synthetic-credential-NOT-FOR-EXPORT'
+                    sample=dict(at_ms=stamp,direction='lighter_short',trend='sideways',high_8h='46.01',
+                        peak='46.01',peak_at_ms=stamp-7000,last_filled_peak='41',next_peak_min='46',
+                        spread='44.88888888888888888888888888',protected_spread='44.58',
+                        pullback='1.12111111111111111111111112',required_pullback='1',
+                        confirmation_started_ms=stamp-1500,confirmed_ms=1500,required_ms=3000,
+                        reason_code='confirming',reason='回落达标，正在连续确认',unexpected_secret=secret)
+                    interruption=dict(sample,at_ms=stamp-2500,confirmation_started_ms=stamp-4500,
+                        confirmed_ms=2000,spread=None,protected_spread=None,pullback=None,
+                        reason_code='depth',reason='本组可成交深度不足')
+                    confirmed=dict(sample,at_ms=stamp-15000,peak='41',peak_at_ms=stamp-22000,
+                        high_8h='41',last_filled_peak=None,next_peak_min=None,spread='40',
+                        protected_spread='39.80',pullback='1',confirmation_started_ms=stamp-18000,
+                        confirmed_ms=3000,reason_code='confirmed',reason='已完成确认')
+                    if (root/'single-profile').exists():
+                        # Reject arbitrary nested or malformed input, even under known field names.
+                        sample.update(peak=None,peak_at_ms=None,pullback={'secret':secret},
+                            confirmation_started_ms=None,confirmed_ms=0,spread=secret,
+                            protected_spread=None,reason_code='waiting_for_new_eight_hour_high',
+                            reason='等待新高',direction=secret,trend=secret)
+                        interruption=confirmed=None
+                    value['data']['view']['pullback_diagnostics']=dict(current=sample,
+                        last_interruption=interruption,last_confirmed=confirmed,unexpected_secret=secret)
             data=json.dumps(value).encode()
             self.send_response(200)
             self.send_header('Content-Type','application/json')

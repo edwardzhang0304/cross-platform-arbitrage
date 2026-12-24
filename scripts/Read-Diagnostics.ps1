@@ -46,6 +46,50 @@ function Book-View($book) {
     ask_units=($book.asks | Measure-Object -Property units -Sum).Sum
   }
 }
+function Pullback-Sample($sample) {
+  if ($null -eq $sample -or $sample -isnot [PSCustomObject]) { return $null }
+  # Keep the decision clock from the strategy, never estimate it from the
+  # five-second collector interval or the age of a quote.
+  $out=[ordered]@{}
+  foreach ($key in @('at_ms','peak_at_ms','confirmation_started_ms','confirmed_ms','required_ms')) {
+    $n=$sample.$key
+    $out[$key]=if (($n -is [int] -or $n -is [long]) -and $n -ge 0 -and $n -lt 253402272000000) { $n }
+  }
+  foreach ($key in @('high_8h','peak','last_filled_peak','next_peak_min','spread','protected_spread','pullback','required_pullback')) {
+    $v=$sample.$key
+    $out[$key]=if ($v -is [string] -and $v -cmatch '\A-?[0-9]{1,29}(?:\.[0-9]{1,28})?\z') { $v }
+  }
+  $out.direction=if ($sample.direction -is [string] -and $sample.direction -cin @('lighter_short','lighter_long')) { $sample.direction }
+  $out.trend=if ($sample.trend -is [string] -and $sample.trend -cin @('rising','falling','sideways')) { $sample.trend }
+  $out.reason_code=if ($sample.reason_code -is [string] -and $sample.reason_code -cmatch '\A[a-z][a-z0-9_]{0,63}\z') { $sample.reason_code }
+  $out.reason=if ($sample.reason -is [string] -and $sample.reason -match '[一-龥]') { (SafeText $sample.reason) -replace '[\r\n]+',' ' }
+  return $out
+}
+function Pullback-View($details) {
+  if ($null -eq $details -or $details -isnot [PSCustomObject]) { return $null }
+  return [ordered]@{
+    current=(Pullback-Sample $details.current)
+    last_interruption=(Pullback-Sample $details.last_interruption)
+    last_confirmed=(Pullback-Sample $details.last_confirmed)
+  }
+}
+function Pullback-Amount($value) {
+  $amount=[decimal]0
+  $culture=[Globalization.CultureInfo]::InvariantCulture
+  if ($null -eq $value -or ![decimal]::TryParse($value,[Globalization.NumberStyles]::Number,$culture,[ref]$amount)) { return '—' }
+  $format=if ($amount -ne 0 -and [Math]::Abs($amount) -lt 0.01) { '0.00##########################' } else { '0.00' }
+  return $amount.ToString($format,$culture)+' U'
+}
+function Pullback-Text($sample) {
+  $at=if ($null -ne $sample.at_ms) { [DateTimeOffset]::FromUnixTimeMilliseconds($sample.at_ms).ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm:ss') } else { '时间未知' }
+  $peak=Pullback-Amount $sample.peak
+  $drop=Pullback-Amount $sample.pullback
+  $progress=if ($null -ne $sample.confirmed_ms -and $null -ne $sample.required_ms) {
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture,'{0:0.###}/{1:0.###} 秒',($sample.confirmed_ms/1000.0),($sample.required_ms/1000.0))
+  } else { '—' }
+  $reason=if ($sample.reason) { $sample.reason } elseif ($sample.reason_code) { $sample.reason_code } else { '原因未知' }
+  return '{0}  峰值 {1}，回落 {2}，确认 {3}，{4}' -f $at,$peak,$drop,$progress,$reason
+}
 function Request-View($r) {
   if ($null -eq $r) { return $null }
   return [ordered]@{
@@ -181,6 +225,7 @@ function Capture-Market($Profile) {
       profile_id=$ProfileId; profile_label=(SafeText $Profile.label); market=$Market; captured_ms=$at; available=$true; loaded=($null -ne $s); flags=$flags.ToArray()
       startup_failure=$(if ($null -ne $d.startup_failure) { [ordered]@{at_ms=$d.startup_failure.at_ms; operation=(SafeText $d.startup_failure.operation); issue=[ordered]@{stage=(SafeText $d.startup_failure.issue.stage); code=(SafeText $d.startup_failure.issue.code); message=(SafeText $d.startup_failure.issue.message)}} })
       snapshot=(Snapshot-View $s)
+      pullback_diagnostics=(Pullback-View $v.pullback_diagnostics)
       recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}})
       accounts=@($v.accounts | Select-Object venue,position_units,open_orders,authenticated,observed_ms,equity,free_margin,isolated,leverage,@{Name='entry_margin';Expression={$_.entry_margin | Select-Object reported_available,collateral,allocated_margin,unrealized_pnl,position_value,initial_margin_fraction,mark_price,isolated_only}})
       books=@($v.books | Where-Object { $null -ne $_ } | ForEach-Object { Book-View $_ })
@@ -194,7 +239,7 @@ function Capture-Market($Profile) {
     }
   } catch {
     $script:Problems.Add("API unavailable: $ProfileId ($($_.Exception.GetType().Name))")
-    return [ordered]@{profile_id=$ProfileId; profile_label=(SafeText $Profile.label); market=$Market; captured_ms=$at; available=$false; loaded=$null}
+    return [ordered]@{profile_id=$ProfileId; profile_label=(SafeText $Profile.label); market=$Market; captured_ms=$at; available=$false; loaded=$null; pullback_diagnostics=$null}
   }
 }
 function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1) {
@@ -347,7 +392,7 @@ if (!$SkipNetwork) { $clock.public_references=@((Public-Clock 'https://api.hyper
 $space=$null
 try { $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($root)); $space=[ordered]@{available_bytes=$drive.AvailableFreeSpace; total_bytes=$drive.TotalSize} } catch {}
 $report=[ordered]@{
-  schema=1; tool_version='rc48'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
+  schema=1; tool_version='rc58'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
   health=$health; requested_data_dir=$DataDirectory; active_data_dir=$root; processes=$processes
   profiles=$profiles; observations=$captured.ToArray(); ledgers=$disk; clock=$clock; disk_space=$space; collection_problems=$script:Problems.ToArray()
   limits='Separate readonly observations, not one atomic exchange snapshot. Event queries cap at 120 rows / 2 seconds; fills cap at 120. Null means unavailable, never zero. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
@@ -362,6 +407,14 @@ try {
   [IO.File]::WriteAllText((Join-Path $tmp 'report.json'),$json,(New-Object Text.UTF8Encoding($false)))
   $lines=@('多平台套利：只读诊断包','将整个 ZIP 发给排查人员，不需要再发送 data 或密钥。',"生成时间：$($report.generated_utc)","版本：$($health.version)","数据目录：$root",'')
   foreach ($o in $captured) { $lines+="$($o.profile_label) [$($o.profile_id)] $($o.market): available=$($o.available), loaded=$($o.loaded), status=$($o.snapshot.status), flags=$($o.flags -join ',')" }
+  foreach ($profile in $profiles) {
+    $last=$captured | Where-Object { $_.profile_id -eq $profile.id -and $null -ne $_.pullback_diagnostics.current } | Select-Object -Last 1
+    if ($null -eq $last) { continue }
+    $diag=$last.pullback_diagnostics
+    $lines+="$($last.profile_label) 回落加仓（北京时间） $(Pullback-Text $diag.current)"
+    if ($null -ne $diag.last_interruption) { $lines+="最近中断 $(Pullback-Text $diag.last_interruption)" }
+    if ($null -ne $diag.last_confirmed) { $lines+="最近确认（确认时间） $(Pullback-Text $diag.last_confirmed)" }
+  }
   $lines+=@('','采集问题：')+$script:Problems.ToArray()+@('','此脚本没有执行启动、停止、平仓、重试、校时或修改账本。缺失数据会标记，不能把空值当作零仓位。')
   [IO.File]::WriteAllLines((Join-Path $tmp '说明.txt'),[string[]]$lines,(New-Object Text.UTF8Encoding($true)))
   Compress-Archive -LiteralPath (Join-Path $tmp 'report.json'),(Join-Path $tmp '说明.txt') -DestinationPath $zip

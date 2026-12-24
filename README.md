@@ -4,6 +4,8 @@
 
 源码仓库：[edwardzhang0304/cross-platform-arbitrage](https://github.com/edwardzhang0304/cross-platform-arbitrage)。原仓库名为 `openai-paired-trader`。
 
+rc.58 增加回落加仓诊断，交易规则和监控页面保持不变。[从 rc.57 复制 data 升级](docs/rc58升级步骤.txt)，包内文件为「rc58升级说明.txt」。
+
 rc.57 新增独立的「回落加仓」。有持仓时，整组可成交价差创 8 小时新高后回落至少 1 U，连续确认 3 秒并通过风控后可加一组。持仓表中的「开仓」改为「首次开仓」，各类状态统一为四个字。[从 rc.56 复制 data 升级](docs/rc57升级步骤.txt)，包内文件为「rc57升级说明.txt」。
 
 rc.56 取消已平阶梯再次加仓前的回落要求。启动策略时若空档已达标，连续确认 3 秒并通过风控后即可加仓。[从 rc.55 复制 data 升级](docs/rc56升级步骤.txt)，包内文件为「rc56升级说明.txt」。
@@ -66,11 +68,17 @@ rc.26 统一控制中心、账户管理和实盘监控的毛玻璃界面与共�
 
 1. 从本仓库成功的 GitHub Actions 运行中下载 `verified-windows`，使用其中的 `Cross-Platform-Arbitrage-Windows-x64.zip`。目前只交付 Windows 包；发布前验证 Windows live/paper 的同一核心、参数和决策轨迹。
 2. **解压整个文件夹**到本机，例如 `D:\Cross-Platform-Arbitrage`。不要在压缩包内直接运行。
-3. 从 rc.56 升级时，请按 [rc.57 升级步骤](docs/rc57升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
+3. 从 rc.57 升级时，请按 [rc.58 升级步骤](docs/rc58升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
 4. 核对账户管理中的「OPENAI 账户」和原账本。若升级后出现未配置的默认账户，先核对目录，切勿新建账本。全新安装才需要填写公开账户信息和**交易 API 私钥**。
 5. 解锁 → 只读检查 → 确认旧电脑程序已关闭 → 加载账户和账本 → 查看实盘监控 → 本人点击启动实盘策略。
 
 用户电脑不需要安装 Rust、Python、Node 或 Visual C++ 运行库。目标系统为 Windows 10/11 **x64**（Intel/AMD）；ARM64 不作为本版本的已验证目标。
+
+## 排查回落加仓
+
+账户已加载时，双击 `Run-Diagnostics.cmd`，无需停止交易。请在重启前导出诊断包，先看 `说明.txt` 的摘要。重启会清除本次运行的确认过程，旧版诊断包无法补查。
+
+`report.json` 的 `observations[].pullback_diagnostics` 分别记录当前状态（`current`）、最近一次确认中断（`last_interruption`）和最近一次确认达标（`last_confirmed`）。可核对 8 小时最高参考值、本次实时新高及时间、回落幅度、上次成交对应的峰值、下次峰值最低要求、确认进度（毫秒）和具体原因。确认达标后，实际成交仍以两边订单核对结果为准。
 
 ## 原账户归档
 

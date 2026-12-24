@@ -10,6 +10,9 @@ const DOWN:[i32;9]=[30,28,26,24,22,20,19,20,20];
 #[path = "pullback_tests.rs"]
 mod pullback_tests;
 
+#[path = "pullback_diagnostics_tests.rs"]
+mod pullback_diagnostics_tests;
+
 fn history(s:&mut Snapshot, endpoints:[i32;9], now:u64) {
     for i in 0..=96 {
         let t=now-(97-i)*BAR;

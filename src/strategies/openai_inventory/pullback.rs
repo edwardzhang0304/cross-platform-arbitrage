@@ -2,8 +2,8 @@
 use super::*;
 
 pub(crate) const LEVEL: usize = 1003;
-const WINDOW_MS: u64 = WINDOW_BARS * BAR;
-const STEP: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
+pub(crate) const WINDOW_MS: u64 = WINDOW_BARS * BAR;
+pub(crate) const STEP: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Peak {
@@ -56,7 +56,7 @@ impl Window {
     }
 }
 
-fn high(s: &Snapshot, now: u64) -> Option<Decimal> {
+pub(crate) fn high(s: &Snapshot, now: u64) -> Option<Decimal> {
     let i = s.direction.long();
     let window = &s.moving.highs[i];
     let cutoff = now.checked_sub(WINDOW_MS)?;

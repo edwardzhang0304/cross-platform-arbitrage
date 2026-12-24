@@ -69,7 +69,24 @@ try {
     if ($OnlineReport.observations.Count -ne 3 -or $OnlineReport.health.shared_market_feeds[0].consumers -ne 2) { throw 'Online multi-account discovery or shared feed diagnostics failed' }
     $Extra=$OnlineReport.observations | Where-Object { $_.profile_id -eq $ExtraId }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
+    $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
+    if ($OnlineReport.tool_version -ne 'rc58' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    $Pullback=$Extra.pullback_diagnostics
+    $Current=$Pullback.current
+    if ($Current.peak -cne '46.01' -or $Current.high_8h -cne '46.01' -or $Current.at_ms-$Current.peak_at_ms -ne 7000 -or
+        $Current.last_filled_peak -cne '41' -or $Current.next_peak_min -cne '46' -or $Current.direction -ne 'lighter_short' -or $Current.trend -ne 'sideways' -or
+        $Current.spread -cne '44.88888888888888888888888888' -or $Current.protected_spread -cne '44.58' -or
+        $Current.pullback -cne '1.12111111111111111111111112' -or $Current.required_pullback -cne '1' -or
+        $Current.at_ms-$Current.confirmation_started_ms -ne 1500 -or $Current.confirmed_ms -ne 1500 -or $Current.required_ms -ne 3000 -or
+        $Current.reason_code -ne 'confirming' -or $Current.reason -ne '回落达标，正在连续确认') { throw 'Missing pullback peak, spread or confirmation evidence' }
+    if ($Pullback.last_interruption.reason_code -ne 'depth' -or $Pullback.last_interruption.confirmed_ms -ne 2000 -or
+        $null -ne $Pullback.last_interruption.spread -or $Pullback.last_confirmed.confirmed_ms -ne 3000 -or
+        $Pullback.last_confirmed.peak -cne '41' -or $null -ne $Pullback.last_confirmed.last_filled_peak) { throw 'Lost pullback history or null converted to zero' }
+    if (!$Summary.Contains('最近确认（确认时间）') -or !$Summary.Contains('峰值 41.00 U，回落 1.00 U，确认 3/3 秒，已完成确认') -or
+        !$Summary.Contains('峰值 46.01 U，回落 1.12 U，确认 1.5/3 秒，回落达标，正在连续确认') -or
+        !$Summary.Contains('最近中断') -or !$Summary.Contains('回落 —，确认 2/3 秒，本组可成交深度不足')) { throw 'Pullback summary missing or misleading' }
     foreach ($Observation in $OnlineReport.observations) {
+      if ($Observation.profile_id -ne $ExtraId -and $null -ne $Observation.pullback_diagnostics) { throw 'Legacy or unloaded account received pullback evidence' }
       if ($Observation.profile_id -eq 'anth') {
         if (!$Observation.available -or $Observation.loaded -or $Observation.flags -notcontains 'ACCOUNT_NOT_LOADED') { throw 'Unloaded account state was lost' }
         if ($Observation.startup_failure.operation -ne 'launch' -or $Observation.startup_failure.issue.stage -ne 'entropy_contract' -or $Observation.startup_failure.issue.code -ne 'margin_mode_unsupported') { throw 'Unloaded startup cause was lost' }
@@ -97,7 +114,15 @@ try {
     if ($LASTEXITCODE) { throw 'Single-account collector failed' }
     $SingleZip=Get-ChildItem $SingleOutput -Filter '*.zip' | Select-Object -First 1
     Expand-Archive $SingleZip.FullName (Join-Path $SingleOutput 'report')
-    $Single=Get-Content (Join-Path $SingleOutput 'report/report.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $SingleText=Get-Content (Join-Path $SingleOutput 'report/report.json') -Raw -Encoding utf8
+    $Single=$SingleText | ConvertFrom-Json
+    $SingleSummary=Get-Content (Join-Path $SingleOutput 'report/说明.txt') -Raw -Encoding utf8
+    $FirstPeak=$Single.observations[0].pullback_diagnostics
+    if (($SingleText+$SingleSummary) -match 'synthetic-credential|unexpected_secret|private_key' -or
+        $null -ne $FirstPeak.current.peak -or $null -ne $FirstPeak.current.pullback -or $null -ne $FirstPeak.current.confirmation_started_ms -or
+        $null -ne $FirstPeak.last_interruption -or $null -ne $FirstPeak.last_confirmed -or
+        $FirstPeak.current.reason_code -ne 'waiting_for_new_eight_hour_high' -or
+        !$SingleSummary.Contains('峰值 —，回落 —，确认 0/3 秒，等待新高') -or $SingleSummary.Contains('最近中断')) { throw 'Invalid or absent pullback values were not handled safely' }
     if (!$Single.health.single_openai -or $Single.profiles.Count -ne 1 -or $Single.profiles[0].id -cne $ExtraId -or $Single.profiles[0].label -cne 'OPENAI 账户' -or
         $Single.observations.Count -ne 1 -or $Single.observations[0].profile_id -cne $ExtraId -or !$Single.observations[0].loaded -or
         $Single.ledgers.$ExtraId.snapshot.closed_groups -ne 99 -or $Single.ledgers.openai -or $Single.ledgers.anth) {

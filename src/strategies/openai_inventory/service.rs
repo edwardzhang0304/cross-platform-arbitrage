@@ -18,8 +18,12 @@ use tokio::sync::{mpsc, oneshot};
 #[path = "activation_evidence_tests.rs"]
 mod activation_evidence_tests;
 
+#[path = "pullback_diagnostics.rs"]
+pub(crate) mod pullback_diagnostics;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InventoryView {
+    pub(crate) pullback_diagnostics: Option<pullback_diagnostics::Report>,
     pub manual_entry: Option<manual_entry::Panel>,
     pub entry_first_venue: Venue,
     /// None when normal profit exits dispatch both legs together.
@@ -188,7 +192,7 @@ impl InventoryService {
         store.commit(&state, crate::domain::now_ms(), "service_started")?;
         let mut accounting_cache=accounting::AccountingCache::default();
         let profit_accounting=accounting_cache.report(&state,&books.read().unwrap(),crate::domain::now_ms());
-        let view=Arc::new(RwLock::new(InventoryView{manual_entry:None,entry_first_venue:Venue::Entropy,close_first_venue:(!(config.moving_spread && config.market == MarketPair::Openai)).then_some(Venue::Lighter),snapshot:state.clone(),books:books.read().unwrap().clone(),market_transport:transport.read().unwrap().clone(),chart_points:state.entry_mean.points.clone(),marks:marks.read().unwrap().clone(),accounts:None,mean:None,directional_means:[None,None],net_pnl:None,estimated_exit_net:None,risk_valuation:None,profit_accounting,cumulative_fees:state.cumulative_fees(),cumulative_execution_cost:state.execution_cost,execution_cost_started_ms:state.execution_cost_started_ms,execution_cost_tracked_fills:state.execution_cost_tracked_fills,execution_cost_untracked_fills:state.untracked_execution_fills(),
+        let view=Arc::new(RwLock::new(InventoryView{pullback_diagnostics:None,manual_entry:None,entry_first_venue:Venue::Entropy,close_first_venue:(!(config.moving_spread && config.market == MarketPair::Openai)).then_some(Venue::Lighter),snapshot:state.clone(),books:books.read().unwrap().clone(),market_transport:transport.read().unwrap().clone(),chart_points:state.entry_mean.points.clone(),marks:marks.read().unwrap().clone(),accounts:None,mean:None,directional_means:[None,None],net_pnl:None,estimated_exit_net:None,risk_valuation:None,profit_accounting,cumulative_fees:state.cumulative_fees(),cumulative_execution_cost:state.execution_cost,execution_cost_started_ms:state.execution_cost_started_ms,execution_cost_tracked_fills:state.execution_cost_tracked_fills,execution_cost_untracked_fills:state.untracked_execution_fills(),
             submission_enabled:false,transient_warning:String::new(),order_lookup_note:String::new(),sampling:strategy::entry_sampling_progress(&state,crate::domain::now_ms()),funding_note:if config.mode==Mode::Paper {"虚拟成交；手续费按配置扣除；资金费为模拟估算，并非真实账户结算".into()} else {"Settled funding synchronized from venue history; pending payments are not yet realized".into()}}));
         let (commands, mut rx) = mpsc::channel::<Command>(16);
         let notifications=crate::notifications::NotificationHandle::default();
@@ -222,6 +226,7 @@ impl InventoryService {
             let mut minimum_backoff = ReadBackoff::default();
             let mut last_emergency_poll = 0;
             let mut emergency_accounts: [Option<AccountEvidence>;2] = [None,None];
+            let mut pullback_report = None;
             loop {
                 tokio::select! {
                     biased;
@@ -296,6 +301,7 @@ impl InventoryService {
                         let now=crate::domain::now_ms();let current=books.read().unwrap().clone();
                         manual_entry::expire(&mut state,now);
                         try_preload(&mut preload, &mut state, now);
+                        let mut decision_sample = None;
                         if now.saturating_sub(last_transport_save) >= 5_000 {
                             let health=transport_output.read().unwrap().clone();
                             // Diagnostic persistence is independent of strategy state and orders.
@@ -481,7 +487,9 @@ impl InventoryService {
                                     let prior_decision=state.decision_observation;
                                     let prior_loss_stop=state.loss_stop.is_some();
                                     let decision_now=crate::domain::now_ms();let decision_books=books.read().unwrap().clone();
-                                    if let Some(operation)=strategy::evaluate(&mut state,&decision_books,a,decision_now)? {
+                                    let evaluated=strategy::evaluate(&mut state,&decision_books,a,decision_now);
+                                    decision_sample=Some((decision_now, decision_books));
+                                    if let Some(operation)=evaluated? {
                                         state.pending=Some(operation);store.commit(&state,decision_now,"operation_reserved")?;
                                     } else if !prior_loss_stop && state.loss_stop.is_some() {store.commit(&state,decision_now,"loss_limit_latched")?;}
                                     else if prior_entry_pause!=state.automatic_entry_pause.as_ref().map(|p|(p.active,p.cause)) {store.commit(&state,now,"automatic_entry_availability_changed")?;}
@@ -491,7 +499,7 @@ impl InventoryService {
                             Ok::<(),anyhow::Error>(())
                         }.await;
                         let mut transient_warning=funding_warning.clone();
-                        if let Err(error)=result {
+                        if let Err(ref error)=result {
                             manual_entry::cancel(&mut state,crate::domain::now_ms(),"行情或账户核对失败，手动请求已取消");
                             strategy::clear_entry_confirmation(&mut state);
                             let message=format!("{error:#}");
@@ -518,7 +526,14 @@ impl InventoryService {
                         let current=books.read().unwrap().clone();
                         let mean_now=crate::domain::now_ms();
                         let mean=strategy::entry_reference_mean_for(&state,mean_now,Direction::LighterLong);
+                        // Retain the actual decision books across asynchronous account reads.
+                        // The later UI quote must not be used as confirmation evidence.
+                        let (observed_ms,observed_books)=decision_sample.as_ref()
+                            .map(|(t,b)| (*t,b)).unwrap_or((mean_now,&current));
+                        pullback_diagnostics::observe(&mut pullback_report, &state, observed_books,
+                            observed_ms, result.as_ref().err());
                         let mut v=output.write().unwrap();
+                        v.pullback_diagnostics=pullback_report;
                         append_chart_samples(&mut v.chart_points, &state.entry_mean.points, mean_now);
                         if state.status==Status::NeedsAttention && (v.snapshot.status!=state.status || v.snapshot.reason!=state.reason) {tracing::warn!(reason=%state.reason,"OPENAI inventory needs operator attention");}
                         v.transient_warning=transient_warning;
