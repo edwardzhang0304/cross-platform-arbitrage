@@ -1,5 +1,6 @@
 //! A partial reduction below venue minimum can require one temporary
 //! increase on the deficient venue. It never becomes a strategy lot.
+//! An entry rollback may leave one such remainder on each venue.
 use super::*;
 use std::sync::RwLock;
 
@@ -23,10 +24,101 @@ fn name(reduce: bool, n: u32) -> String {
     format!("min-{}-{n}", if reduce { "exit" } else { "add" })
 }
 
+fn entry_leg(v: Venue) -> &'static str {
+    if v == L { "entry-l-v2-" } else { "entry-e-v2-" }
+}
+
+// Only the net reductions of *completed* bridges belong in the ordinary
+// rollback counters. Until a fresh post-fill account check, the active
+// bridge is tracked separately, even if its last exit has been observed.
+pub(super) fn entry_totals(s: &Snapshot) -> Result<[i64; 2]> {
+    let p = s.pending.as_ref().context("missing parallel entry")?;
+    ensure!(p.parallel_entry.is_some() && p.action == Action::Open && !p.id.is_empty(),
+        "missing parallel entry identity");
+    let prefix = format!("{}-v2-entry-", p.id);
+    let mut added = [0i64; 2];
+    let mut exited = [0i64; 2];
+    let mut add_order = [None; 2];
+    for (key, f) in &s.fills {
+        let Some(suffix) = f.order_id.strip_prefix(&prefix) else { continue };
+        if suffix == "complete" { continue; }
+        let v = f.venue;
+        let i = v.index();
+        let leg = if v == L { "l-v2-min-" } else { "e-v2-min-" };
+        let (kind, number) = suffix.strip_prefix(leg).and_then(|x|x.split_once('-'))
+            .context("unrecognized entry minimum execution")?;
+        let n = number.parse::<u32>()?;
+        let reduce = kind == "exit";
+        ensure!(n > 0 && n.to_string() == number && (reduce || kind == "add")
+            && !f.id.is_empty() && *key == format!("{v:?}:{}", f.id)
+            && f.side == direction(s, v, reduce) && f.units > 0
+            && f.units % s.config.market.venue_step(v) == 0 && f.price > Decimal::ZERO
+            && s.fill_opening.get(key) == Some(&!reduce),
+            "invalid entry minimum execution");
+        if let Some(m) = p.minimum_recovery.as_ref().filter(|m|m.venue() == v) {
+            ensure!(if reduce { n <= m.exit_attempts } else { n == m.add_attempts },
+                "unreserved entry minimum execution");
+        }
+        let units = if reduce {
+            &mut exited[i]
+        } else {
+            ensure!(n <= MAX_ADD_ATTEMPTS && *add_order[i].get_or_insert(n) == n,
+                "more than one filled entry minimum add");
+            &mut added[i]
+        };
+        *units = units.checked_add(f.units).context("entry minimum execution overflow")?;
+    }
+    let mut totals = [0; 2];
+    for v in [L, E] {
+        let i = v.index();
+        if let Some(m) = p.minimum_recovery.as_ref().filter(|m|m.venue() == v) {
+            ensure!(added[i] == m.added_units && exited[i] == m.exited_units,
+                "entry minimum receipt mismatch");
+        } else if added[i] != 0 || exited[i] != 0 {
+            ensure!(exited[i] > added[i], "unfinished entry minimum rollback");
+            totals[i] = exited[i] - added[i];
+        }
+    }
+    Ok(totals)
+}
+
+fn check_entry(s: &Snapshot, p: &Operation, m: &MinimumRecovery) -> Result<i64> {
+    let state = p.parallel_entry.as_ref().context("missing parallel entry")?;
+    let v = m.venue();
+    let step = s.config.market.venue_step(v);
+    ensure!(s.config.auto_neutralize && s.config.market.is_openai()
+        && s.live_orphan.is_none() && !emergency_exit::active(s) && s.liquidation_protection.is_none()
+        && state.rollback && p.action == Action::Open && p.first_venue == E && p.parallel_close.is_none()
+        && p.first_terminal && p.hedge_terminal && p.align_close.is_none()
+        && (state.completion.is_none() || state.completion_terminal)
+        && (p.repair.is_none() || p.repair_terminal)
+        && (p.unwind_hedge.is_none() || p.unwind_hedge_terminal)
+        && m.original_units > 0 && m.original_units % step == 0 && m.add_attempts <= MAX_ADD_ATTEMPTS
+        && m.added_units >= 0 && m.added_units % step == 0
+        && m.exited_units >= 0 && m.exited_units % step == 0, "unverified entry minimum recovery");
+    parallel_entry::verify(s, p)?;
+    let common = s.config.common_step();
+    let target = p.first_filled.min(p.hedge_filled) / common * common;
+    let (opened, withdrawn) = if m.lighter { (p.hedge_filled, p.unwind_hedge_filled) }
+        else { (p.first_filled, p.repair_filled) };
+    let total = m.original_units.checked_add(m.added_units).context("entry minimum quantity overflow")?;
+    ensure!(opened.checked_sub(withdrawn).and_then(|q|q.checked_sub(target)) == Some(m.original_units)
+        && m.exited_units <= total && (target > 0 || s.paired_units() > 0),
+        "entry minimum exceeds unpaired units");
+    let remaining = total - m.exited_units;
+    if let Some(r) = &m.current {
+        if m.lighter { lighter_vwap::verify(s, r, &[])?; }
+        let prefix = format!("{}-v2-{}", p.id, entry_leg(v));
+        check_current(s, m, r, remaining, &prefix)?;
+    }
+    Ok(remaining)
+}
+
 // Verify durable evidence, including on reload, without treating an account
 // balance change as a fill. A prior repair may have closed part of the gap.
 fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
     let p = s.pending.as_ref().context("missing original close")?;
+    if p.parallel_entry.is_some() { return check_entry(s, p, m); }
     let venue = m.venue();
     let step = s.config.market.venue_step(venue);
     let common = s.config.common_step();
@@ -81,16 +173,23 @@ fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
         verify_entropy(s, p, m, &prefix)?;
     }
     if let Some(r)=&m.current {
-        let n=if r.reduce_only {m.exit_attempts} else {m.add_attempts};
-        let seen:i64=s.fills.values().filter(|f|f.order_id==r.id).map(|f|f.units).sum();
-        ensure!(n>0 && r.id==format!("{prefix}{}",name(r.reduce_only,n)) && r.venue==venue
-            && r.side==direction(s,venue,r.reduce_only) && r.units>0 && r.units%step==0 && r.limit>Decimal::ZERO
-            && seen<=r.units && if r.reduce_only {r.units-seen==remaining}
-                // A previous terminal zero-fill reduction consumes an ID, not exposure.
-                else {seen==m.added_units && m.exited_units==0},
-            "minimum request identity mismatch");
+        check_current(s, m, r, remaining, &prefix)?;
     }
     Ok(remaining)
+}
+
+fn check_current(s:&Snapshot,m:&MinimumRecovery,r:&OrderRequest,remaining:i64,prefix:&str)->Result<()> {
+    let venue=m.venue();
+    let step=s.config.market.venue_step(venue);
+    let n=if r.reduce_only {m.exit_attempts} else {m.add_attempts};
+    let seen:i64=s.fills.values().filter(|f|f.order_id==r.id).map(|f|f.units).sum();
+    ensure!(n>0 && r.id==format!("{prefix}{}",name(r.reduce_only,n)) && r.venue==venue
+        && r.side==direction(s,venue,r.reduce_only) && r.units>0 && r.units%step==0 && r.limit>Decimal::ZERO
+        && seen<=r.units && if r.reduce_only {r.units-seen==remaining}
+            // A previous terminal zero-fill reduction consumes an ID, not exposure.
+            else {seen==m.added_units && m.exited_units==0},
+        "minimum request identity mismatch");
+    Ok(())
 }
 
 // Serial and legacy Entropy bridges predate the parallel receipt ledger.
@@ -159,7 +258,11 @@ pub(crate) fn candidate(s:&Snapshot,books:&[Book;2],now:u64)->bool {
 
 fn request(s:&Snapshot,v:Venue,books:&[Book;2],now:u64,reduce:bool,qty:i64,n:u32,bps:u32)->Result<OrderRequest>{
     let side=direction(s,v,reduce);
-    let mut r=request_with_slippage(s,books,v,side,qty,reduce,&name(reduce,n),now,Decimal::from(bps))?;
+    let mut suffix=name(reduce,n);
+    if s.pending.as_ref().is_some_and(|p|p.parallel_entry.is_some()) {
+        suffix.insert_str(0,entry_leg(v));
+    }
+    let mut r=request_with_slippage(s,books,v,side,qty,reduce,&suffix,now,Decimal::from(bps))?;
     let b=&books[v.index()];
     r.limit=price(s,v,b,side,bps)?;
     let (_,worst)=b.vwap(side,qty)?;
@@ -173,6 +276,33 @@ fn prospective(s:&Snapshot)->Result<MinimumRecovery>{
     let p=s.pending.as_ref().context("no close")?;
     Ok(p.minimum_recovery.clone().unwrap_or_else(||MinimumRecovery{
         original_units:p.first_filled-p.paired_filled()-p.repair_filled,..Default::default()}))
+}
+
+/// Enter only after both opening orders and any completion are terminal.
+/// A stale quote, an unknown order or insufficient depth alone never permit
+/// an increase. A full-position reduction uses the ordinary rollback path.
+pub(super) fn adopt_entry(s:&mut Snapshot, books:&[Book;2], now:u64, venue:Venue, qty:i64)->Result<bool>{
+    let p = s.pending.as_ref().context("missing parallel entry")?;
+    let state = p.parallel_entry.as_ref().context("missing parallel entry")?;
+    ensure!(p.minimum_recovery.is_none() && qty > 0 && entry_totals(s)?[venue.index()] == 0,
+        "repeated entry minimum recovery");
+    if s.loss_stop.is_some() || s.close_requested || s.stop_after_close || s.entry_margin_block.is_some()
+        || books.iter().any(|b| b.validate(now, s.config.book_max_age_ms).is_err()) {
+        return Ok(false);
+    }
+    let side = direction(s, venue, true);
+    if legal_reduction(s, venue, side, qty, price(s, venue, &books[venue.index()], side, 0)?)? {
+        return Ok(false);
+    }
+    let m = MinimumRecovery { lighter: venue == L, original_units: qty,
+        last_fill_ms: state.observed_ms, ..Default::default() };
+    s.pending.as_mut().unwrap().minimum_recovery = Some(m.clone());
+    if let Err(error) = check(s, &m) {
+        s.pending.as_mut().unwrap().minimum_recovery = None;
+        return Err(error);
+    }
+    annotate(s, WAIT, false);
+    Ok(true)
 }
 
 /// Adopt one-time dust recovery only when both original
@@ -350,10 +480,20 @@ fn apply_receipt(s:&mut Snapshot, result:OrderResult, now:u64)->Result<()> {
         if !reduce && filled==0 && result.rejection.is_some() {m.add_blocked=true;}
         m.current=None;
     }
+    // The parallel entry verifier rebuilds all quantities from the snapshot.
+    // This is an uncommitted candidate; the caller discards it on any error.
+    let entry = s.pending.as_ref().unwrap().parallel_entry.is_some();
+    if entry {
+        // A terminal lookup may repeat a fill from an earlier poll. Require
+        // account evidence from after the final observation in that case too.
+        if terminal { m.last_fill_ms=m.last_fill_ms.max(now); }
+        s.pending.as_mut().unwrap().minimum_recovery=Some(m.clone());
+    }
     let left=check(s,&m)?;
     let immediate=terminal && (left==0 || !reduce && filled>0);
     m.retry_after_ms=if immediate {now} else {now.saturating_add(REPAIR_RETRY_DELAY_MS)};
     let (msg,attention)=if !terminal {(QUERY,overdue)}
+        else if left==0 && entry {("开仓小额余量已退回，等待两平台持仓核对",false)}
         else if left==0 {("小额平仓已成交，等待两平台持仓核对",false)}
         else if m.added_units>0 {("小额补单已成交，仅减仓配平剩余差额",false)}
         else if m.add_blocked || m.add_attempts>=MAX_ADD_ATTEMPTS {(BLOCKED,true)}
@@ -372,6 +512,17 @@ fn finish(s:&mut Snapshot, store:&mut Store, a:&[AccountEvidence;2], now:u64)->R
     // Only the original deficit belongs to the reserved lot. Temporary fills
     // are already in the cash/fee ledger, never in its strategy quantity.
     let p=next.pending.as_mut().unwrap();
+    if let Some(entry) = &mut p.parallel_entry {
+        let withdrawn = if m.lighter { &mut p.unwind_hedge_filled } else { &mut p.repair_filled };
+        *withdrawn = withdrawn.checked_add(m.original_units).context("entry rollback overflow")?;
+        entry.observed_ms = now;
+        p.minimum_recovery = None;
+        next.status = Status::Recovering;
+        next.reason = "开仓小额余量已退回，正在核对两边成交".into();
+        parallel_entry::verify(&next, next.pending.as_ref().unwrap())?;
+        next.assert_reconciled(a)?;
+        return save(s,store,next,now,"minimum_entry_rollback_reconciled");
+    }
     if m.lighter {
         p.first_filled+=m.original_units;
         next.reason="Lighter 小额差额已配平，两平台持仓已核对".into();
@@ -398,7 +549,7 @@ pub(crate) async fn advance(
     s:&mut Snapshot,store:&mut Store,workers:&[AccountWorker;2],books:&RwLock<[Book;2]>,
     accounts:&mut Option<[AccountEvidence;2]>,note:&mut String,
 )->Result<bool>{
-    let now=crate::domain::now_ms();
+    let now=workers[0].now_ms();
     let m=prospective(s)?;
     if now<m.retry_after_ms {return Ok(false);}
     let left=check(s,&m)?;
@@ -425,9 +576,9 @@ pub(crate) async fn advance(
         }
         let verified=match venue::fresh_reconciled_accounts(workers,s.config.account_max_age_ms).await {
             Ok(a)=>a,
-            Err(e)=>{*note=e.to_string();return wait(s,store,crate::domain::now_ms(),WAIT,true);}
+            Err(e)=>{*note=e.to_string();return wait(s,store,workers[0].now_ms(),WAIT,true);}
         };
-        let at=crate::domain::now_ms();
+        let at=workers[0].now_ms();
         *accounts=Some(verified.clone());
         if let Err(e)=minimum_close::verified_accounts(s,&verified,at) {
             *note=e.to_string();
@@ -445,11 +596,12 @@ pub(crate) async fn advance(
             Err(e)=>{*note=e.to_string();return wait(s,store,at,WAIT,true);}
         };
         let i=req.venue.index();
-        let expected=m.lighter.then_some(verified[i].position_units);
+        let expected=(m.lighter || s.pending.as_ref().unwrap().parallel_entry.is_some())
+            .then_some(verified[i].position_units);
         let result=workers[i].submit_checked(req.clone(),expected).await;
         (req,result)
     };
-    let at=crate::domain::now_ms();
+    let at=workers[0].now_ms();
     let mut next=s.clone();
     match result.and_then(|reply|apply_receipt(&mut next,reply,at)) {
         Ok(())=>{
@@ -469,3 +621,6 @@ pub(crate) async fn advance(
 #[cfg(test)]
 #[path="minimum_topup_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path="minimum_entry_tests.rs"]
+mod entry_tests;

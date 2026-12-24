@@ -45,6 +45,8 @@ mod tests;
 #[cfg(test)]
 mod parallel_close_tests;
 #[cfg(test)]
+mod parallel_entry_tests;
+#[cfg(test)]
 mod liquidation_tests;
 #[cfg(test)]
 mod live_limits_tests;

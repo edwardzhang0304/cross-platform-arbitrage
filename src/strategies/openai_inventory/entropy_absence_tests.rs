@@ -17,7 +17,7 @@ fn fixture(market: MarketPair, reverse: bool) -> (InventoryConfig, OrderRequest,
     let known = Fill { id:hyperliquid::user_fill_identity(&remote),
         order_id:"synthetic-incident-v2-first".into(), venue:Venue::Entropy,
         side:first_side, units:qty, price:Decimal::from(2100), fee:Decimal::new(1,3), time_ms:remote.time };
-    let evidence = venue::LookupEvidence { request_id:r.id.clone(), market, parallel_lighter_account:None,
+    let evidence = venue::LookupEvidence { request_id:r.id.clone(), market, parallel_lighter_account:None, parallel_lighter_entry:false,
         position_units:8 * qty * first_side.sign(), known_fills:vec![known] };
     let chain = serde_json::from_value(json!({"time":15_400_000,
         "marginSummary":{"accountValue":"100","totalNtlPos":"100","totalRawUsd":"100","totalMarginUsed":"10"},

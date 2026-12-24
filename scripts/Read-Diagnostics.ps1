@@ -100,6 +100,23 @@ function Request-View($r) {
     reduce_only=$r.reduce_only; created_ms=$r.created_ms; expires_ms=$r.expires_ms; signed_expires_ms=$r.signed_expires_ms
   }
 }
+function Parallel-EntryView($entry) {
+  if ($entry -isnot [PSCustomObject]) { return $null }
+  $out=[ordered]@{
+    completion=(Request-View $entry.completion)
+    reason=(SafeText $entry.reason)
+  }
+  foreach ($key in @('started_ms','observed_ms')) {
+    $n=$entry.$key
+    $out[$key]=$null
+    if (($n -is [int] -or $n -is [long]) -and $n -ge 0 -and $n -lt 253402272000000) { $out[$key]=$n }
+  }
+  foreach ($key in @('completion_terminal','rollback')) {
+    $out[$key]=$null
+    if ($entry.$key -is [bool]) { $out[$key]=$entry.$key }
+  }
+  return $out
+}
 function Pending-View($p) {
   if ($null -eq $p) { return $null }
   $r=[ordered]@{}
@@ -122,6 +139,7 @@ function Pending-View($p) {
       retry_after_ms=$m.retry_after_ms; last_fill_ms=$m.last_fill_ms; reason=(SafeText $m.reason)
     } })
     entry_hedge_retry=$(if ($null -ne $p.entry_hedge_retry) { [ordered]@{attempt=$p.entry_hedge_retry.attempt; after_ms=$p.entry_hedge_retry.after_ms; abandoned=$p.entry_hedge_retry.abandoned; reason=(SafeText $p.entry_hedge_retry.reason)} })
+    parallel_entry=(Parallel-EntryView $p.parallel_entry)
     quote_wait_started_ms=$p.quote_wait_started_ms; requests=$r
   }
 }
@@ -230,7 +248,7 @@ function Capture-Market($Profile) {
       startup_failure=$(if ($null -ne $d.startup_failure) { [ordered]@{at_ms=$d.startup_failure.at_ms; operation=(SafeText $d.startup_failure.operation); issue=[ordered]@{stage=(SafeText $d.startup_failure.issue.stage); code=(SafeText $d.startup_failure.issue.code); message=(SafeText $d.startup_failure.issue.message)}} })
       snapshot=(Snapshot-View $s)
       pullback_diagnostics=(Pullback-View $v.pullback_diagnostics)
-      recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,lighter_parallel_close,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}})
+      recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,lighter_parallel_close,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}},@{Name='openai_entry';Expression={$_.openai_entry | Select-Object dispatch,completion_attempts,completion_window_ms,completion_slippage_bps,spread_concession,spread_floor}})
       accounts=@($v.accounts | Select-Object venue,position_units,open_orders,authenticated,observed_ms,equity,free_margin,isolated,leverage,@{Name='entry_margin';Expression={$_.entry_margin | Select-Object reported_available,collateral,allocated_margin,unrealized_pnl,position_value,initial_margin_fraction,mark_price,isolated_only}})
       books=@($v.books | Where-Object { $null -ne $_ } | ForEach-Object { Book-View $_ })
       risk_valuation=($v.risk_valuation | Select-Object estimated_total_pnl,depth_complete,unseen_exit_units)
@@ -246,8 +264,14 @@ function Capture-Market($Profile) {
     return [ordered]@{profile_id=$ProfileId; profile_label=(SafeText $Profile.label); market=$Market; captured_ms=$at; available=$false; loaded=$null; pullback_diagnostics=$null}
   }
 }
-function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1) {
-  $rows=@([CpaDiagnosticsSqlite]::Events($Path,$From,$To))
+function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1,[switch]$ParallelEntry) {
+  if ($ParallelEntry) {
+    $rows=@([CpaDiagnosticsSqlite]::ParallelEntries($Path))
+    $limit=30
+  } else {
+    $rows=@([CpaDiagnosticsSqlite]::Events($Path,$From,$To))
+    $limit=120
+  }
   $events=@(foreach ($row in $rows) {
     $part=$row -split "`t",3
     $e=$part[2] | ConvertFrom-Json
@@ -255,9 +279,13 @@ function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1) {
     if ($e.command -eq '"confirm_rollback_recovery"' -and $null -ne $e.evidence) {
       $recovery=[ordered]@{previous_rollbacks=$e.evidence.previous_rollbacks; margin_protection_cleared=$e.evidence.margin_protection_cleared; accounts=@($e.evidence.accounts | Select-Object venue,position_units,open_orders,authenticated,observed_ms)}
     }
-    [ordered]@{at_ms=[long]$part[0]; kind=(SafeText $part[1]); status=$e.status; reason=(SafeText $e.reason); reason_ref=(Ref $e.reason); pending=(Pending-View $e.pending); groups=$e.groups; manual_recovery=$recovery}
+    # Terminal events no longer carry pending. Keep the numeric operation sequence for correlation.
+    $sequence=$null
+    if (($e.sequence -is [int] -or $e.sequence -is [long]) -and $e.sequence -ge 0) { $sequence=$e.sequence }
+    $kind=if ($part[1] -cmatch '\Aparallel_entry_(started|observed|deferred|reconciled|completion|minimum|rollback)\z') { $part[1] } else { SafeText $part[1] }
+    [ordered]@{at_ms=[long]$part[0]; kind=$kind; sequence=$sequence; status=$e.status; reason=(SafeText $e.reason); reason_ref=(Ref $e.reason); pending=(Pending-View $e.pending); groups=$e.groups; manual_recovery=$recovery}
   })
-  return [ordered]@{limit=120; capped=($rows.Count -eq 120); events=$events}
+  return [ordered]@{limit=$limit; capped=($rows.Count -eq $limit); events=$events}
 }
 function Market-Evidence($e) {
   if ($null -eq $e) { return $null }
@@ -381,6 +409,10 @@ try {
         catch { $entry.operation_events_error='Window query incomplete or bounded timeout'; $entry.operation_events_error_type=$_.Exception.GetType().Name; $entry.operation_events_error_id=(SafeText $_.FullyQualifiedErrorId); $script:Problems.Add("Incident event window incomplete: $market") }
       }
       try { $entry.recent_events=Read-Events $path } catch { $entry.recent_events_error='Recent events incomplete or bounded timeout'; $entry.recent_events_error_type=$_.Exception.GetType().Name; $entry.recent_events_error_id=(SafeText $_.FullyQualifiedErrorId); $script:Problems.Add("Recent event query incomplete: $market") }
+      if ($profile.market -eq 'openai') {
+        try { $entry.parallel_entry_events=Read-Events -Path $path -ParallelEntry }
+        catch { $entry.parallel_entry_events_error='Parallel entry query incomplete or bounded timeout'; $script:Problems.Add("Parallel entry query incomplete: $market") }
+      }
     } catch { $entry.error='Readonly ledger query failed'; $script:Problems.Add("Readonly ledger query failed: $market ($($_.Exception.GetType().Name))") }
     $disk[$market]=$entry
   }
@@ -396,10 +428,10 @@ if (!$SkipNetwork) { $clock.public_references=@((Public-Clock 'https://api.hyper
 $space=$null
 try { $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($root)); $space=[ordered]@{available_bytes=$drive.AvailableFreeSpace; total_bytes=$drive.TotalSize} } catch {}
 $report=[ordered]@{
-  schema=1; tool_version='rc59'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
+  schema=1; tool_version='rc60'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
   health=$health; requested_data_dir=$DataDirectory; active_data_dir=$root; processes=$processes
   profiles=$profiles; observations=$captured.ToArray(); ledgers=$disk; clock=$clock; disk_space=$space; collection_problems=$script:Problems.ToArray()
-  limits='Separate readonly observations, not one atomic exchange snapshot. Event queries cap at 120 rows / 2 seconds; fills cap at 120. Null means unavailable, never zero. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
+  limits='Separate readonly observations. Each event query allows 2 seconds. Parallel entries cover up to 30 rows from the last 65536 sequence numbers. Other event queries and fills cap at 120 rows each. Null means unavailable. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
 }
 $name='CPA-Diagnostics-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6)
 $tmp=Join-Path ([IO.Path]::GetTempPath()) $name

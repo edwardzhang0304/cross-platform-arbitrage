@@ -31,7 +31,8 @@ try {
     if ($Ledger.snapshot.ledger[0].venue -ne 'lighter' -or $Ledger.snapshot.ledger[1].venue -ne 'entropy') { throw 'Ledger venue mapping is incorrect' }
     if ($Ledger.snapshot.pending.entry_hedge_retry.attempt -ne 2 -or $Ledger.snapshot.pending.entry_hedge_retry.reason -notmatch 'hedge retry waiting') { throw 'Entry hedge retry diagnostics missing' }
     if ($Ledger.snapshot.pending.recovery_slippage_bps -ne 3 -or $Ledger.snapshot.pending.recovery_wait_reason -notmatch 'depth exceeds protected execution price') { throw 'Recovery price diagnostics were lost' }
-    if ($Ledger.operation_events.events.Count -ne 2 -or $Ledger.recent_events.events.Count -ne 4) {
+    $Finished=if ($Market -eq $ExtraId) { 1 } else { 0 }
+    if ($Ledger.operation_events.events.Count -ne (2+$Finished) -or $Ledger.recent_events.events.Count -ne (4+$Finished)) {
       # Only synthetic, already redaction-checked evidence is printed on CI failure.
       Write-Output ($Ledger | ConvertTo-Json -Depth 16)
       Write-Output ($Report.collection_problems | ConvertTo-Json)
@@ -49,6 +50,21 @@ try {
   }
   if ($Report.profiles.Count -ne 3 -or $Report.ledgers.$ExtraId.snapshot.closed_groups -ne 99) { throw 'Offline same-market account discovery or isolation failed' }
   $LargeRules=$Report.ledgers.$ExtraId.snapshot.rules
+  $Parallel=$Report.ledgers.$ExtraId.parallel_entry_events
+  if ($Parallel.limit -ne 30 -or $Parallel.capped -or $Parallel.events.Count -ne 2 -or
+      $Parallel.events[0].kind -cne 'parallel_entry_reconciled' -or $null -ne $Parallel.events[0].pending -or
+      $Parallel.events[0].sequence -ne 42 -or $Parallel.events[0].sequence -ne $Parallel.events[1].sequence -or
+      $Parallel.events[1].kind -cne 'parallel_entry_completion' -or $Report.ledgers.openai.parallel_entry_events.events.Count -ne 0 -or
+      $null -ne $Report.ledgers.anth.parallel_entry_events -or $null -ne $Report.ledgers.openai.snapshot.pending.parallel_entry) {
+    throw 'Parallel entry history missing or mixed across accounts'
+  }
+  $Pair=$Parallel.events[1].pending.parallel_entry
+  if (($Pair.observed_ms - $Pair.started_ms) -ne 1000 -or $Pair.completion_terminal -isnot [bool] -or $Pair.completion_terminal -or
+      $Pair.rollback -isnot [bool] -or $Pair.rollback -or $Pair.completion.order_ref -cnotmatch '^[a-f0-9]{20}$' -or
+      $Pair.completion.venue -ne 'lighter' -or $Pair.completion.units -ne 700 -or $Pair.reason -cne 'checking completion [token omitted]' -or
+      $Pair.completion.order_ref -cne $Report.ledgers.$ExtraId.operation_events.events[1].pending.parallel_entry.completion.order_ref) {
+    throw 'Parallel entry evidence or redaction is incorrect'
+  }
   if ($LargeRules.capital_multiplier -ne 10 -or $LargeRules.group_notional -ne '150' -or $LargeRules.leverage -ne 3 -or $LargeRules.max_loss_usdc -ne '300') { throw '50U account capital evidence missing' }
   if (@($Report.profiles | Where-Object { $_.id -eq $ExtraId })[0].capital_multiplier -ne 10) { throw 'Account capital tier lost from catalog' }
   foreach ($Path in $Before.Keys) { if ((Get-FileHash $Path -Algorithm SHA256).Hash -ne $Before[$Path]) { throw 'Read-only collector modified input' } }
@@ -70,9 +86,13 @@ try {
     if ($OnlineReport.health.entropy_info.limit -ne 900 -or $OnlineReport.health.entropy_info.local_deferrals -ne 7) { throw 'Info limiter diagnostics were lost' }
     if ($OnlineReport.observations.Count -ne 3 -or $OnlineReport.health.shared_market_feeds[0].consumers -ne 2) { throw 'Online multi-account discovery or shared feed diagnostics failed' }
     $Extra=$OnlineReport.observations | Where-Object { $_.profile_id -eq $ExtraId }
+    $Entry=$Extra.recovery_policy.openai_entry
+    if ($Entry.dispatch -cne 'parallel_ioc' -or $Entry.completion_attempts -ne 1 -or
+        $Entry.completion_window_ms -ne 5000 -or $Entry.completion_slippage_bps -ne 5 -or
+        $Entry.spread_concession -ne '1' -or $Entry.spread_floor -ne '5') { throw 'Parallel entry policy missing from diagnostics' }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
     $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
-    if ($OnlineReport.tool_version -ne 'rc59' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    if ($OnlineReport.tool_version -ne 'rc60' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
     $Pullback=$Extra.pullback_diagnostics
     $Current=$Pullback.current
     if ($Current.peak -cne '46.01' -or $Current.high_8h -cne '46.01' -or $Current.at_ms-$Current.peak_at_ms -ne 7000 -or

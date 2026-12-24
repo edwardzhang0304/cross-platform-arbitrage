@@ -408,7 +408,12 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
     let cash = -s.config.quantity(f.units) * f.price * Decimal::from(f.side.sign()) - f.fee;
     let key = format!("{:?}:{}", f.venue, f.id);
     let forced = s.emergency_fill_allocations.get(&key);
-    let minimum = f.order_id.rsplit_once("-v2-min-");
+    // An entry rollback owns its own temporary turnover. Let the ordinary
+    // opening bucket account for its cash, fees and settlement exposure just
+    // like a direct unwind. If no lot survives it belongs to unpaired trades.
+    // Only close bridges use the separate minimum/close-allocation bucket.
+    let minimum = f.order_id.rsplit_once("-v2-min-").filter(|(op, _)|
+        !op.ends_with(if f.venue == Venue::Lighter { "-v2-entry-l" } else { "-v2-entry-e" }));
     if let Some((op, phase)) = minimum {
         let (kind, attempt) = phase.split_once('-').unwrap_or_default();
         let add = kind == "add";

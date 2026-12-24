@@ -114,7 +114,9 @@ async fn resolve_existing(s:&mut Snapshot,workers:&[AccountWorker;2])->Result<bo
     // A crash can leave acknowledged paper fills only in the remote journal. Query the
     // original IDs; never dispatch an unsent hedge after a liquidation notification.
     let Some(op)=s.pending.clone() else {return Ok(true);};
-    for r in [&op.first,&op.hedge,&op.repair,&op.unwind_hedge,&op.align_close].into_iter().flatten() {
+    for r in [&op.first,&op.hedge,&op.repair,&op.unwind_hedge,&op.align_close].into_iter().flatten()
+        .chain(op.parallel_entry.as_ref().and_then(|p|p.completion.as_ref()))
+        .chain(op.minimum_recovery.as_ref().and_then(|m|m.current.as_ref())) {
         let result=workers[r.venue.index()].lookup(r.clone()).await?;
         ingest(s,&result.fills,r.reduce_only,Some(r))?;
         if !result.terminal {return Ok(false);}

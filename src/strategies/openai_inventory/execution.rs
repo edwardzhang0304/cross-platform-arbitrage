@@ -3,6 +3,8 @@ use super::{store::Store, venue::AccountWorker, *};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 
+#[path = "parallel_entry.rs"]
+pub(crate) mod parallel_entry;
 #[path = "parallel_close.rs"]
 pub(super) mod parallel_close;
 #[path = "entry_hedge_retry.rs"]
@@ -22,7 +24,7 @@ pub(super) const REPAIR_RETRY_DELAY_MS: u64 = 3_000;
 pub const RECOVERY_INITIAL_SLIPPAGE_BPS: u32 = 2;
 pub const RECOVERY_MAX_SLIPPAGE_BPS: u32 = 5;
 /// Read-only capability used to verify that a user-requested reload took effect.
-pub const RESIDUAL_RECOVERY_VERSION: u32 = 7;
+pub const RESIDUAL_RECOVERY_VERSION: u32 = 8;
 pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
     let legacy = InventoryConfig::default();
     let config = config.unwrap_or(&legacy);
@@ -30,6 +32,9 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "initial_slippage_bps":RECOVERY_INITIAL_SLIPPAGE_BPS,
         "step_slippage_bps":1,"max_slippage_bps":RECOVERY_MAX_SLIPPAGE_BPS,
         "unknown_order_action":"lookup_only",
+        "openai_entry":{"dispatch":"parallel_ioc","completion_attempts":1,
+            "completion_window_ms":parallel_entry::WINDOW_MS,"completion_slippage_bps":ENTRY_MAX_BPS,
+            "spread_concession":"1","spread_floor":"5"},
         "openai_trailing_exit":{"dispatch":"parallel_ioc","repair":"verified_position_gap_only"},
         "close_alignment":"remaining_original_close_budget",
         "minimum_order_failure":"verified_single_topup_then_reduce",
@@ -91,7 +96,7 @@ fn price_unavailable(e:&anyhow::Error)->bool {matches!(e.to_string().as_str(),
 // A terminal failure can be retried; an unknown request must only be looked up.
 fn recovery_phase(s: &Snapshot) -> Option<RecoveryPhase> {
     let p = s.pending.as_ref()?;
-    if p.parallel_close.is_some() || p.minimum_recovery.is_some() || !p.first_terminal { return None; }
+    if p.parallel_entry.is_some() || p.parallel_close.is_some() || p.minimum_recovery.is_some() || !p.first_terminal { return None; }
     if s.reason == RESIDUAL_HALT && p.hedge_terminal && p.repair_terminal
         && p.align_close.as_ref().is_none_or(|_| p.align_close_terminal)
         && p.unwind_hedge.as_ref().is_none_or(|_| p.unwind_hedge_terminal
@@ -146,7 +151,7 @@ pub fn resume_terminal_repair(
             && p.unwind_hedge.as_ref().is_none_or(|_| p.unwind_hedge_terminal),
         "paired legs are not terminal"
     );
-    ensure!(p.parallel_close.is_none(), "parallel close owns recovery");
+    ensure!(p.parallel_entry.is_none() && p.parallel_close.is_none(), "parallel operation owns recovery");
     ensure!(p.minimum_recovery.is_none(), "minimum close owns recovery");
     ensure!(p.repair_terminal, "repair outcome is not terminal");
     let residual = p.first_filled - p.paired_filled() - p.repair_filled;
@@ -546,11 +551,11 @@ fn apply(s: &mut Snapshot, which: usize, req: &OrderRequest, result: OrderResult
         if was_new {
             let op = s.pending.as_mut().unwrap();
             match which {
-                0 => {
+                0 | 5 => {
                     op.first_filled += f.units;
                     op.first_value += f.price * Decimal::from(f.units);
                 }
-                1 => {
+                1 | 6 => {
                     op.hedge_filled += f.units;
                     op.hedge_value += f.price * Decimal::from(f.units);
                 }
@@ -580,7 +585,11 @@ fn apply(s: &mut Snapshot, which: usize, req: &OrderRequest, result: OrderResult
         qty <= req.units,
         "venue overfill or inconsistent duplicate history"
     );
-    if op.parallel_close.is_some() {
+    if op.parallel_entry.is_some() {
+        ensure!(op.action == Action::Open && op.first_filled <= op.requested_units
+            && op.hedge_filled <= op.requested_units && op.repair_filled <= op.first_filled
+            && op.unwind_hedge_filled <= op.hedge_filled, "parallel entry exceeds owned quantity");
+    } else if op.parallel_close.is_some() {
         // Either primary IOC may fill first. A repair may only shrink the gap.
         ensure!(op.action == Action::Close && req.reduce_only
             && op.first_filled <= op.requested_units
@@ -600,6 +609,7 @@ fn apply(s: &mut Snapshot, which: usize, req: &OrderRequest, result: OrderResult
         1 => op.hedge_terminal = result.terminal,
         2 => op.repair_terminal = result.terminal,
         4 => op.align_close_terminal = result.terminal,
+        5 | 6 => op.parallel_entry.as_mut().context("missing parallel entry")?.completion_terminal = result.terminal,
         _ => op.unwind_hedge_terminal = result.terminal,
     };
     if result.terminal && request_filled==0 && req.reduce_only && minimum_order_failure(&result.reason) {
@@ -624,7 +634,7 @@ fn apply(s: &mut Snapshot, which: usize, req: &OrderRequest, result: OrderResult
 /// Only a reservation with no attempt marker and no fills is safe to discard.
 /// Pause/stop must retain submitted or unknown orders so they can be reconciled.
 pub(super) fn reserved_entry(s: &Snapshot) -> bool {
-    s.pending.as_ref().is_some_and(|p| p.action == Action::Open
+    s.pending.as_ref().is_some_and(|p| p.action == Action::Open && p.parallel_entry.is_none()
         && [&p.first, &p.hedge, &p.repair, &p.align_close, &p.unwind_hedge].iter().all(|r| r.is_none())
         && !p.first_terminal
         && [p.first_filled,p.hedge_filled,p.repair_filled,p.align_close_filled,p.unwind_hedge_filled].iter().all(|n| *n == 0))
@@ -829,6 +839,12 @@ pub(super) async fn advance_with_hedge_evidence(
             op.entry_slippage_bps = tier;
             op.min_entry_spread = Some(floor);
         }
+        if s.config.market.is_openai() && s.config.moving_spread {
+            return parallel_entry::start(s, store, workers, books, now).await;
+        }
+    }
+    if parallel_entry::active(s) {
+        return parallel_entry::advance(s, store, workers, books, now, None).await;
     }
     if parallel_close::active(s) {
         return parallel_close::advance(s, store, workers, books, now, None).await;
@@ -1172,7 +1188,7 @@ pub async fn recheck_timed_out(
     workers: &[AccountWorker; 2],
     now: u64,
 ) -> Result<String> {
-    ensure!(!parallel_close::active(s), "parallel close owns lookup");
+    ensure!(!parallel_entry::active(s) && !parallel_close::active(s), "parallel operation owns lookup");
     ensure!(
         s.status == Status::NeedsAttention
             && s.reason

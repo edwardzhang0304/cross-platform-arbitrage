@@ -53,6 +53,14 @@ fn issue(s:&Snapshot) -> Option<(&'static str,bool)> {
         return Some(("执行或持仓核对异常，需要处理",s.pending.is_none()));
     }
     let p=s.pending.as_ref()?;
+    if let Some(entry)=&p.parallel_entry {
+        if !p.first_terminal || !p.hedge_terminal || (entry.completion.is_some() && !entry.completion_terminal)
+            || (p.repair.is_some() && !p.repair_terminal) || (p.unwind_hedge.is_some() && !p.unwind_hedge_terminal) {
+            return Some(("开仓订单结果待确认，仅核对原订单",false));
+        }
+        if entry.rollback {return Some(("正在核对并退回开仓多出的数量",false));}
+        if p.first_filled!=p.hedge_filled {return Some(("开仓成交数量不一致，正在核对差额",false));}
+    }
     if p.entry_hedge_retry.as_ref().is_some_and(|r|r.after_ms.is_some() && !r.abandoned) {
         return Some(("开仓或加仓配对腿未完成，正在核对后逐档重试",false));
     }

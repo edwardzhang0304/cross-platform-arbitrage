@@ -116,6 +116,15 @@ impl Variant {
         }
         strategy::enforce_loss_limit(s,books,now).unwrap_or(false);
         // Pending operations must advance only once per recorded shared frame.
+        if execution::parallel_entry::active(s) && execution::minimum_recovery::active(s) {
+            execution::minimum_recovery::advance(s,&mut self.store,&self.workers,
+                &RwLock::new(books.clone()),&mut self.accounts,&mut self.warning).await?;
+            return Ok(());
+        }
+        if execution::parallel_entry::active(s) {
+            execution::parallel_entry::advance(s,&mut self.store,&self.workers,books,now,None).await?;
+            return Ok(());
+        }
         if s.pending.is_some() && s.status==Status::NeedsAttention {
             if s.reason.starts_with("order unresolved past execution deadline") && now.saturating_sub(self.last_lookup)>=30_000 {
                 self.last_lookup=now;

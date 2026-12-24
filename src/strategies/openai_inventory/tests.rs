@@ -409,6 +409,7 @@ fn ordinary_start_clears_exhausted_bounded_entry_budget() {
 
     s.pending = Some(Operation {
         pullback_peak: None,
+        parallel_entry: None,
         parallel_close: None,
         entry_hedge_retry: None,
         profit_slippage_bps: None,

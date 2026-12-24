@@ -524,8 +524,10 @@ impl LighterLive {
             {
                 // A temporary Lighter top-up or its exit may never fall back
                 // to a generic flat-account check if its journal binding is lost.
-                ensure!(!r.id.contains("-v2-min-") || parallel.is_some(),
-                    "missing journal evidence for Lighter minimum recovery");
+                ensure!(parallel.is_some() || (!r.id.contains("-v2-min-")
+                    && !r.id.ends_with("-v2-entry-complete")
+                    && !evidence.is_some_and(|e|e.parallel_lighter_entry)),
+                    "missing journal evidence for Lighter execution");
                 let history = self
                     .client
                     .inventory_history_page(
@@ -669,7 +671,8 @@ impl LighterLive {
     }
 }
 fn verify_lighter_minimum_position(r: &OrderRequest, expected: Option<i64>, actual: i64) -> Result<()> {
-    if r.id.contains("-v2-min-") || expected.is_some() {
+    venue::check_dispatch_position(r, expected, actual)?;
+    if r.id.contains("-v2-min-") {
         let sign = if r.reduce_only { -r.side.sign() } else { r.side.sign() };
         ensure!(r.venue == Venue::Lighter && expected == Some(actual) && actual.signum() == sign
             && (if r.reduce_only { r.id.contains("-v2-min-exit-") && actual.unsigned_abs() > r.units as u64 }
@@ -677,6 +680,49 @@ fn verify_lighter_minimum_position(r: &OrderRequest, expected: Option<i64>, actu
             "Lighter position changed before minimum recovery");
     }
     Ok(())
+}
+
+// An account/nonce read is not a submission. Bound these reads separately
+// so a slow preflight can return a proven no-send before the outer worker
+// deadline. Once the adapter starts dispatch the outcome must be reconciled.
+async fn lighter_entry_preflight<T>(
+    check: impl std::future::Future<Output = Result<T>>, expires_ms: u64,
+) -> Result<T> {
+    let left = expires_ms.saturating_sub(crate::domain::now_ms());
+    ensure!(left > 250, "entry expired before Lighter preflight; not submitted");
+    tokio::time::timeout(std::time::Duration::from_millis(left-250), check)
+        .await.context("Lighter entry preflight timed out; not submitted")?
+}
+
+/// A gateway can fail after forwarding a transaction. Keep the existing
+/// classifier for older flows, including the older minimum-sized exits.
+fn lighter_submission(r:&OrderRequest, expected:Option<i64>, reply:Result<Value>)
+    -> crate::lighter_manual::LighterSubmitDisposition {
+    use crate::lighter_manual::{LighterSubmitDisposition, classify_submit_result};
+    let numbered = |suffix:&str| r.id.rsplit_once(suffix).is_some_and(|(prefix,n)|
+        !prefix.is_empty() && n.parse::<u32>().is_ok_and(|i| i>0 && i.to_string()==n));
+    let parallel = r.venue == Venue::Lighter && expected.is_some()
+        && (venue::checked_entry(r,expected) || if r.reduce_only {
+            numbered("-v2-unwind-hedge-") || numbered("-v2-entry-l-v2-min-exit-")
+        } else {
+            numbered("-v2-entry-l-v2-min-add-")
+        });
+    if parallel {
+        let uncertain = match &reply {
+            Err(e) => e.downcast_ref::<crate::lighter::LighterSubmitRejected>()
+                .is_some_and(|http| http.status==408 || !(400..500).contains(&http.status)),
+            Ok(body) => match body["code"].as_i64() {
+                Some(200) => false,
+                Some(408 | 500..=599) | None => true,
+                Some(code) => code<=0 || body["tx_hash"].as_str().is_some_and(|s|!s.is_empty()),
+            },
+        };
+        if uncertain {
+            return LighterSubmitDisposition::Ambiguous(anyhow::anyhow!(
+                "unconfirmed RH sendTx response; verify original order"));
+        }
+    }
+    classify_submit_result(reply)
 }
 
 impl VenueBackend for LighterLive {
@@ -752,7 +798,11 @@ impl VenueBackend for LighterLive {
     fn submit_checked(&mut self, r: OrderRequest, expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
         Box::pin(async move {
             ensure!(cfg!(feature = "openai-inventory-live"), "live gate closed");
-            let a = match self.reconcile_account().await {
+            let entry = venue::checked_entry(&r,expected);
+            let account = if entry {
+                lighter_entry_preflight(self.reconcile_account(),r.expires_ms).await
+            } else { self.reconcile_account().await };
+            let a = match account {
                 Ok(a) => a,
                 Err(e) => return Ok(rejected(e)),
             };
@@ -799,11 +849,17 @@ impl VenueBackend for LighterLive {
                 "rounded price exceeds execution protection"
             );
             if self.nonce.refresh_required() {
-                self.nonce.refresh(
-                    self.client
-                        .next_nonce(self.credential.account_index, self.credential.api_key_index)
-                        .await?,
-                )?;
+                let read = self.client.next_nonce(self.credential.account_index, self.credential.api_key_index);
+                let nonce = if entry {
+                    match lighter_entry_preflight(read, r.expires_ms).await {
+                        Ok(v) => v,
+                        Err(_) => return Ok(rejected("Lighter nonce unavailable; entry not submitted")),
+                    }
+                } else { read.await? };
+                self.nonce.refresh(nonce)?;
+            }
+            if entry && venue::entry_send_expired(&r,crate::domain::now_ms()) {
+                return Ok(rejected("entry expired before signing"));
             }
             let mut reservation = self.nonce.reservation()?;
             if crate::domain::now_ms() > r.expires_ms {
@@ -816,9 +872,13 @@ impl VenueBackend for LighterLive {
                 r.signed_expiry() as i64,
             )?;
             tracing::info!(request_id=%r.id,tx_hash=?signed.tx_hash,"RH signed request prepared");
-            use crate::lighter_manual::{LighterSubmitDisposition, classify_submit_result};
+            use crate::lighter_manual::LighterSubmitDisposition;
+            if entry && (venue::entry_send_expired(&r,crate::domain::now_ms())
+                || final_risk(&self.config,&a,&r).is_err()) {
+                return Ok(rejected("entry or account evidence expired before Lighter dispatch"));
+            }
             reservation.dispatching();
-            match classify_submit_result(self.client.submit_signed_transaction(&signed).await) {
+            match lighter_submission(&r,expected,self.client.submit_signed_transaction(&signed).await) {
                 LighterSubmitDisposition::Accepted(_) => reservation.accepted()?,
                 LighterSubmitDisposition::Rejected(e) => {
                     return Ok(rejected(e));
@@ -948,23 +1008,23 @@ fn complete_rh_rows<'a>(pages: &'a [Value], field: &str) -> Result<Vec<&'a Value
 }
 
 /// A missing client order ID alone is inconclusive. This read-only proof is
-/// available solely on recovery of a journaled parallel normal close.
+/// available solely on recovery of an exact journaled parallel request.
 fn verify_parallel_lighter_absence(config: &InventoryConfig, r: &OrderRequest,
     proof: &venue::LookupEvidence, account: i64, active: &Value, inactive: &[Value], trades: &[Value],
     dated: &Value, started: u64, server_ms: u64, now: u64) -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
     let market = i64::from(config.market.lighter_market_id());
-    // Only the exact current, journal-bound minimum add is allowed to have
-    // the same side as the existing position. Regular entries are excluded.
     let topup = r.id.rsplit_once("-v2-min-add-").is_some_and(|(op,n)|
         !op.is_empty() && n.parse::<u32>().is_ok_and(|i| i > 0 && i.to_string() == n));
-    ensure!(r.venue == Venue::Lighter && r.reduce_only != topup && !r.id.is_empty() && r.units > 0
+    let opening = proof.parallel_lighter_entry
+        && (r.id.ends_with("-v2-hedge") || r.id.ends_with("-v2-entry-complete"));
+    ensure!(r.venue == Venue::Lighter && r.reduce_only != (topup || opening) && !r.id.is_empty() && r.units > 0
         && r.limit > Decimal::ZERO && r.created_ms > 0 && r.expires_ms >= r.created_ms
         && r.signed_expires_ms.is_some_and(|end| end == r.created_ms.saturating_add(599_000)
             && r.expires_ms <= end)
         && config.market == MarketPair::Openai && proof.request_id == r.id && proof.market == config.market
         && account >= 0 && proof.parallel_lighter_account == Some(account)
-        && config.lighter_account_index == Some(account), "unbound RH close evidence");
+        && config.lighter_account_index == Some(account), "unbound RH order evidence");
     let elapsed = now.checked_sub(started).context("RH lookup clock moved backwards")?;
     let after = r.signed_expiry().saturating_add(30_000);
     ensure!(elapsed <= 10_000 && started > after && server_ms.abs_diff(now) <= 15_000
@@ -986,7 +1046,9 @@ fn verify_parallel_lighter_absence(config: &InventoryConfig, r: &OrderRequest,
         if index != market { continue; }
         let size = config.units(decimal(&p["position"])?)?;
         let sign = integer(&p["sign"]).context("missing RH position sign")?;
-        let matches_order = if topup { size > 0 && sign == r.side.sign() }
+        let matches_order = if topup || opening {
+            (opening && size == 0) || (size > 0 && sign == r.side.sign())
+        }
             else { size >= r.units && sign == -r.side.sign() };
         ensure!(matches_order && size * sign == proof.position_units
             && integer(&p["open_order_count"]) == Some(0) && integer(&p["pending_order_count"]) == Some(0),
@@ -1298,6 +1360,9 @@ impl VenueBackend for EntropyLive {
     }
 
     fn submit(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
+        self.submit_checked(r, None)
+    }
+    fn submit_checked(&mut self, r: OrderRequest, expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
         Box::pin(async move {
             ensure!(
                 cfg!(feature = "openai-inventory-live") && r.units % self.config.common_step() == 0,
@@ -1317,6 +1382,10 @@ impl VenueBackend for EntropyLive {
                     Err(e) => return Ok(rejected(format!("{e:#}"))),
                 },
             };
+            if let Err(e) = venue::check_dispatch_position(&r,expected,a.position_units) {
+                return Ok(rejected(e));
+            }
+            let entry = venue::checked_entry(&r,expected);
             if !r.reduce_only {
                 if let Err(e)=entry_funding(&self.config,&a,&r) {
                     let mut result=rejected(e);result.rejection=Some(entry_margin::EntryRejection::PreflightFunding);
@@ -1339,7 +1408,8 @@ impl VenueBackend for EntropyLive {
                 cloid: Some(id(&r)),
                 order_type: ClientOrder::Limit(ClientLimit { tif: "Ioc".into() }),
             };
-            if crate::domain::now_ms() > r.expires_ms {
+            let now = crate::domain::now_ms();
+            if now > r.expires_ms || (entry && venue::entry_send_expired(&r,now)) {
                 return Ok(rejected("request expired before signing"));
             }
             let nonce = crate::domain::now_ms().max(self.last_nonce + 1);
@@ -1353,9 +1423,21 @@ impl VenueBackend for EntropyLive {
                     nonce,
                     r.expires_ms,
                 )?;
-            let response = WsPostClient::for_environment("mainnet")
-                .post_action(payload)
-                .await?;
+            let channel = WsPostClient::for_environment("mainnet");
+            if entry && (venue::entry_send_expired(&r,crate::domain::now_ms())
+                || final_risk(&self.config,&a,&r).is_err()) {
+                return Ok(rejected("entry or account evidence expired before Entropy dispatch"));
+            }
+            let response = if entry {
+                // A reconnect must not turn stale risk evidence into a late opening.
+                let fresh_until = a.observed_ms.saturating_add(self.config.account_max_age_ms).saturating_add(1);
+                match channel.post_action_before(payload,r.expires_ms.min(fresh_until)).await {
+                    Err(e) if e.is::<crate::ws_post::WsPostNotDispatched>() => return Ok(rejected(e)),
+                    other => other?,
+                }
+            } else {
+                channel.post_action(payload).await?
+            };
             if response["status"] == "err" {
                 return Ok(entropy_rejection(&response["response"]));
             }
@@ -2110,6 +2192,10 @@ mod tests {
         assert!(lighter_leverage(&json!("10001")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "live_entry_tests.rs"]
+mod live_entry_tests;
 
 #[cfg(test)]
 #[path = "live_clock_tests.rs"]

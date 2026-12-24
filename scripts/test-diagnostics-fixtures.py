@@ -40,6 +40,9 @@ if len(sys.argv)>2 and sys.argv[2]=='--serve':
                     value['data']['startup_failure']=dict(at_ms=stamp,operation='launch',issue=dict(stage='entropy_contract',code='margin_mode_unsupported',message='Entropy margin mode unsupported https://private.invalid/?key=synthetic-credential-NOT-FOR-EXPORT',unexpected_secret='synthetic-credential-NOT-FOR-EXPORT'),unexpected_secret='synthetic-credential-NOT-FOR-EXPORT')
                 if profile['id']==extra_id:
                     secret='synthetic-credential-NOT-FOR-EXPORT'
+                    value['data']['recovery_policy']=dict(openai_entry=dict(
+                        dispatch='parallel_ioc',completion_attempts=1,completion_window_ms=5000,
+                        completion_slippage_bps=5,spread_concession='1',spread_floor='5',unexpected_secret=secret))
                     sample=dict(at_ms=stamp,direction='lighter_short',trend='sideways',high_8h='46.01',
                         peak='46.01',peak_at_ms=stamp-7000,last_filled_peak='41',next_peak_min='46',
                         spread='44.88888888888888888888888888',protected_spread='44.58',
@@ -151,14 +154,22 @@ for profile in profiles:
         db.execute("INSERT INTO notification_once VALUES(?,?,?)",(secret,'synthetic-notice',now))
         for seq, at, kind in [(1,start,"operation_reserved"),(2,start+1000,"order_observed"),(3,now,"reconciliation_blocked")]:
             event_pending=pending
+            if seq==2 and profile['id']==extra_id:
+                kind='parallel_entry_completion'
+                event_pending=dict(pending,entry_hedge_retry=None,parallel_entry=dict(
+                    started_ms=start,observed_ms=at,completion_terminal=False,rollback=False,
+                    completion=dict(request,id=secret,venue='lighter',side='sell',unexpected_secret=secret),
+                    reason=f'checking completion Bearer {secret}',unexpected_secret=secret))
             if seq==3:
                 minimum=dict(original_units=30,added_units=0,exited_units=0,unexpected_secret=secret)
                 if profile['id']==extra_id:
                     minimum['lighter']=True
                 event_pending=dict(id='synthetic-close',action='close',minimum_recovery=minimum)
-            db.execute("INSERT INTO events VALUES(?,?,?,?)",(seq,at,kind,json.dumps(dict(status=state['status'],reason=state['reason'],pending=event_pending,private_key=secret,groups=7))))
+            db.execute("INSERT INTO events VALUES(?,?,?,?)",(None,at,kind,json.dumps(dict(status=state['status'],sequence=42 if seq<3 else 43,reason=state['reason'],pending=event_pending,private_key=secret,groups=7))))
+            if kind=='parallel_entry_completion':
+                db.execute("INSERT INTO events VALUES(?,?,?,?)",(None,at+1000,'parallel_entry_reconciled',json.dumps(dict(sequence=42,pending=None,groups=7))))
         recovery=dict(command='"confirm_rollback_recovery"',id=secret,evidence=dict(previous_rollbacks=3,unexpected_secret=secret,
             accounts=[dict(venue=v,position_units=n,open_orders=0,authenticated=True,observed_ms=now,account=secret) for v,n in [('lighter',-4900),('entropy',4900)]]))
-        db.execute("INSERT INTO events VALUES(?,?,?,?)",(4,now+1,'command',json.dumps(recovery)))
+        db.execute("INSERT INTO events VALUES(?,?,?,?)",(None,now+1,'command',json.dumps(recovery)))
 (root / "vault-secret-MUST-NOT-BE-READ.txt").write_text(secret)
 (root / "profile-secret-MUST-NOT-BE-READ.json").write_text(json.dumps(dict(private_key=secret)))

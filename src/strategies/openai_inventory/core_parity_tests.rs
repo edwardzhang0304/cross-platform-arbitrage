@@ -227,6 +227,9 @@ fn paper_and_live_share_the_same_decision_trace() {
         assert_eq!(manual,super::manual_entry::tests::trace(Mode::Live,dir));
         trace.extend(manual);
     }
+    let entries=super::parallel_entry_tests::trace(Mode::Paper);
+    assert_eq!(entries,super::parallel_entry_tests::trace(Mode::Live));
+    trace.extend(entries);
     if let Some(path) = std::env::var_os("STRATEGY_PARITY_REPORT") {
         let mut report = crate::build_info::current();
         report["trace_sha256"] = format!("{:x}", Sha256::digest(serde_json::to_vec(&trace).unwrap())).into();

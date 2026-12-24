@@ -48,6 +48,11 @@ pub fn latch(s: &mut Snapshot, now: u64) -> Result<()> {
             (&p.repair,p.repair_terminal),(&p.align_close,p.align_close_terminal),(&p.unwind_hedge,p.unwind_hedge_terminal)] {
             if let Some(r)=r { prior.push(TrackedOrder::new(r.clone(),terminal)); }
         }
+        if let Some(entry) = &p.parallel_entry {
+            if let Some(r) = &entry.completion {
+                prior.push(TrackedOrder::new(r.clone(),entry.completion_terminal));
+            }
+        }
         // A lost acknowledgement can hide either an increase or a reduction.
         // The emergency worker only looks up this exact intent; its own orders
         // remain reduce-only. A flat read alone cannot retire the intent.

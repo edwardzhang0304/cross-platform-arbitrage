@@ -19,12 +19,15 @@ pub struct LookupEvidence {
     pub market: MarketPair,
     pub position_units: i64,
     pub known_fills: Vec<Fill>,
-    /// Only a journaled, unresolved normal parallel close or its current
-    /// minimum-size recovery may use the non-flat RH absence proof.
+    /// Only exact, unresolved requests in the parallel journal can use the
+    /// stronger RH proof, including proof in the presence of older positions.
     pub parallel_lighter_account: Option<i64>,
+    pub(super) parallel_lighter_entry: bool,
 }
 impl LookupEvidence {
     pub fn from_snapshot(s: &Snapshot, r: &OrderRequest) -> Self {
+        let entry = r.venue == Venue::Lighter
+            && s.pending.as_ref().is_some_and(|op| op.parallel_entry.is_some());
         let parallel = r.venue == Venue::Lighter && !emergency_exit::active(s)
             && s.liquidation_protection.is_none() && s.live_orphan.is_none()
             && s.pending.as_ref().is_some_and(|op| {
@@ -32,6 +35,45 @@ impl LookupEvidence {
                     && saved.reduce_only == r.reduce_only && saved.side == r.side && saved.units == r.units
                     && saved.limit == r.limit && saved.created_ms == r.created_ms
                     && saved.expires_ms == r.expires_ms && saved.signed_expires_ms == r.signed_expires_ms;
+                if let Some(pe) = &op.parallel_entry {
+                    if !s.config.market.is_openai() || op.parallel_close.is_some() || op.action != Action::Open
+                        || op.first_venue != Venue::Entropy || op.id.is_empty() || pe.started_ms == 0
+                        || op.align_close.is_some() || r.created_ms < pe.started_ms
+                        || r.side != s.direction.side(r.venue, if r.reduce_only { Action::Close } else { Action::Open }) {
+                        return false;
+                    }
+                    let original = |saved: &OrderRequest, venue: Venue, suffix: &str| {
+                        saved.id == format!("{}-v2-{suffix}", op.id) && saved.venue == venue
+                            && !saved.reduce_only && saved.side == s.direction.open_side(venue)
+                            && saved.units == op.requested_units && saved.created_ms == pe.started_ms
+                    };
+                    if !op.first.as_ref().is_some_and(|f| original(f,Venue::Entropy,"first"))
+                        || !op.hedge.as_ref().is_some_and(|h| original(h,Venue::Lighter,"hedge")) {
+                        return false;
+                    }
+                    if !pe.rollback {
+                        if r.reduce_only || op.minimum_recovery.is_some() || op.repair.is_some()
+                            || op.unwind_hedge.is_some() { return false; }
+                        return match &pe.completion {
+                            None => !op.hedge_terminal && op.hedge.as_ref().is_some_and(same),
+                            Some(saved) => op.first_terminal && op.hedge_terminal && !pe.completion_terminal
+                                && r.id == format!("{}-v2-entry-complete",op.id) && same(saved)
+                                && r.expires_ms <= pe.started_ms.saturating_add(execution::parallel_entry::WINDOW_MS),
+                        };
+                    }
+                    if !op.first_terminal || !op.hedge_terminal
+                        || (pe.completion.is_some() && !pe.completion_terminal) { return false; }
+                    if let Some(m) = &op.minimum_recovery {
+                        let (suffix, n) = if r.reduce_only { ("exit",m.exit_attempts) } else { ("add",m.add_attempts) };
+                        return m.lighter && m.original_units > 0 && n > 0
+                            && (r.reduce_only || (m.added_units == 0 && m.exited_units == 0))
+                            && r.id == format!("{}-v2-entry-l-v2-min-{suffix}-{n}",op.id)
+                            && m.current.as_ref().is_some_and(same);
+                    }
+                    return r.reduce_only && !op.unwind_hedge_terminal && op.repair_attempt > 0
+                        && r.id == format!("{}-v2-unwind-hedge-{}",op.id,op.repair_attempt)
+                        && op.unwind_hedge.as_ref().is_some_and(same);
+                }
                 if op.parallel_close.is_none() || op.action != Action::Close
                     || op.first_venue != Venue::Lighter || op.id.is_empty() { return false; }
                 if let Some(m) = &op.minimum_recovery {
@@ -61,6 +103,7 @@ impl LookupEvidence {
                 && (f.time_ms >= r.created_ms.saturating_sub(300_000)
                     || (parallel && f.order_id == r.id))).cloned().collect(),
             parallel_lighter_account: s.config.lighter_account_index.filter(|_| parallel),
+            parallel_lighter_entry: entry,
         }
     }
 }
@@ -108,6 +151,39 @@ pub struct AccountWorker {
     tx: mpsc::Sender<Message>,
     replay_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
+
+/// A checked operation must still own exactly the reconciled position at
+/// dispatch. A completion adds only on its original side. A rollback may
+/// reduce, but can never use more than the actual inventory.
+pub(super) fn check_dispatch_position(r:&OrderRequest, expected:Option<i64>, actual:i64) -> Result<()> {
+    let completion = r.id.ends_with("-v2-entry-complete");
+    if completion {
+        ensure!(!r.reduce_only && expected.is_some(), "entry completion requires verified position");
+    }
+    if let Some(units) = expected {
+        ensure!(units == actual && r.units > 0, "position changed before verified dispatch");
+        if r.reduce_only {
+            ensure!(actual.signum() == -r.side.sign() && actual.unsigned_abs() >= r.units as u64,
+                "verified reduction exceeds inventory");
+        } else {
+            ensure!(actual == 0 || actual.signum() == r.side.sign(), "verified entry would reverse inventory");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn checked_entry(r:&OrderRequest, expected:Option<i64>) -> bool {
+    expected.is_some() && !r.reduce_only && (r.id.ends_with("-v2-entry-complete")
+        || r.id.ends_with(match r.venue { Venue::Entropy => "-v2-first", Venue::Lighter => "-v2-hedge" }))
+}
+
+/// Absolute *send* deadline. Lighter's later signature expiry is only for
+/// resolving ambiguous transport outcomes and never extends this interval.
+pub(super) fn entry_send_expired(r:&OrderRequest, now:u64) -> bool {
+    now >= r.expires_ms || now < r.created_ms
+        || r.expires_ms > r.created_ms.saturating_add(execution::parallel_entry::WINDOW_MS)
+}
+
 impl AccountWorker {
     pub fn spawn(
         venue: Venue,
@@ -156,7 +232,12 @@ impl AccountWorker {
                     Message::Submit(r, expected, reply) => {
                         let now = replay_clock.as_ref().map_or_else(crate::domain::now_ms,
                             |c|c.load(std::sync::atomic::Ordering::SeqCst));
-                        let result = if r.venue != venue
+                        let result = if r.venue == venue && checked_entry(&r, expected) && entry_send_expired(&r, now) {
+                            // This request never reached the adapter. After dispatch
+                            // only verified order evidence may resolve a timeout.
+                            Ok(OrderResult { terminal:true, fills:vec![], rejection:None,
+                                exchange_created_ms:None, reason:"entry expired in worker queue; not sent".into() })
+                        } else if r.venue != venue
                             || r.units <= 0
                             || now > r.expires_ms
                             || r.limit <= Decimal::ZERO
@@ -227,9 +308,16 @@ impl AccountWorker {
     }
     pub(super) async fn submit_checked(&self, r: OrderRequest, expected: Option<i64>) -> Result<OrderResult> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .try_send(Message::Submit(r, expected, tx))
-            .context("account worker unavailable or full")?;
+        let entry = checked_entry(&r, expected);
+        if self.tx.try_send(Message::Submit(r, expected, tx)).is_err() {
+            // A failed enqueue cannot have reached the adapter. Once the
+            // message is accepted, losing the receiver is an unknown outcome.
+            if entry {
+                return Ok(OrderResult { terminal:true, fills:vec![], rejection:None,
+                    exchange_created_ms:None, reason:"entry worker unavailable or full; not sent".into() });
+            }
+            anyhow::bail!("account worker unavailable or full");
+        }
         rx.await.context("account worker stopped")?
     }
     pub(crate) async fn lookup(&self, r: OrderRequest) -> Result<OrderResult> {
@@ -286,7 +374,7 @@ pub(super) async fn fresh_reconciled_accounts(
         let (l,e)=tokio::join!(workers[0].reconcile_account(),workers[1].reconcile_account());
         let mut accounts=[l?,e?];
         for refresh in 0..=2 {
-            let now=crate::domain::now_ms();
+            let now=workers[0].now_ms();
             for (i,a) in accounts.iter().enumerate() {
                 ensure!(a.venue.index()==i && a.authenticated,"invalid authenticated reconciliation evidence");
                 ensure!(a.observed_ms<=now,"reconciliation evidence is in the future");
@@ -471,8 +559,17 @@ impl VenueBackend for PaperBackend {
         })
     }
     fn submit(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
+        self.submit_checked(r, None)
+    }
+    fn submit_checked(&mut self, r: OrderRequest, expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
         Box::pin(async move {
             ensure!(!self.orders.contains_key(&r.id), "duplicate paper order");
+            if let Err(e) = check_dispatch_position(&r, expected, self.position.units) {
+                return self.reject(r.id, &e.to_string());
+            }
+            if checked_entry(&r,expected) && entry_send_expired(&r,self.now_ms()) {
+                return self.reject(r.id,"entry expired before dispatch");
+            }
             // Risk is evaluated at each shared frame before dispatch, not halfway through
             // a paper operation. The outer B runner freezes mark and book observations.
             if !r.reduce_only {
@@ -667,6 +764,77 @@ async fn bounded<T>(
             value=&mut future=>return value.map_err(|e| {let message=e.to_string();if message.contains("http") || message.to_ascii_lowercase().contains("authorization") || message.contains("auth_token") {anyhow::anyhow!("venue request failed; sensitive transport details suppressed")}else{anyhow::anyhow!("{}",message.chars().take(512).collect::<String>())}}),
             _=&mut timeout=>anyhow::bail!("account worker request deadline exceeded"),
             _=check.tick()=>ensure!(lease.as_ref().is_none_or(|f|f()),"account worker security lease revoked"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod checked_entry_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn completion(venue: Venue) -> OrderRequest {
+        OrderRequest {
+            id: "p-v2-entry-complete".into(), venue, side: Direction::LighterShort.open_side(venue),
+            units: 100, limit: Decimal::from(1500), arrival_mid: None, reduce_only: false,
+            created_ms: 1000, expires_ms: 6000,
+            signed_expires_ms: (venue == Venue::Lighter).then_some(600_000),
+        }
+    }
+
+    #[test]
+    fn completion_needs_exact_position_and_never_extends_send_deadline() {
+        for venue in [Venue::Lighter, Venue::Entropy] {
+            let r = completion(venue);
+            let position = r.side.sign() * 100;
+            assert!(check_dispatch_position(&r,Some(0),0).is_ok());
+            assert!(check_dispatch_position(&r,Some(position),position).is_ok());
+            assert!(check_dispatch_position(&r,None,position).is_err());
+            assert!(check_dispatch_position(&r,Some(position),0).is_err());
+            assert!(check_dispatch_position(&r,Some(-position),-position).is_err());
+            let rollback = OrderRequest { id: "p-v2-repair-1".into(), side: r.side.opposite(),
+                reduce_only: true, ..r.clone() };
+            assert!(check_dispatch_position(&rollback,Some(position),position).is_ok());
+            assert!(check_dispatch_position(&rollback,Some(position/2),position/2).is_err());
+            assert!(entry_send_expired(&r,r.created_ms-1));
+            assert!(!entry_send_expired(&r,r.expires_ms-1));
+            assert!(entry_send_expired(&r,r.expires_ms));
+            let malformed = OrderRequest { expires_ms: 6001, ..r };
+            assert!(entry_send_expired(&malformed,2000));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_enqueue_is_not_a_lost_receipt() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let worker = AccountWorker { tx, replay_clock: None };
+        let r = completion(Venue::Lighter);
+        let (reply,_) = oneshot::channel();
+        assert!(worker.tx.try_send(Message::Account(true,reply)).is_ok());
+        let result = worker.submit_checked(r.clone(),Some(0)).await.unwrap();
+        assert!(result.terminal && result.fills.is_empty() && result.reason.contains("not sent"));
+        assert!(matches!(rx.recv().await,Some(Message::Account(..))));
+        let interrupted = async { assert!(matches!(rx.recv().await,Some(Message::Submit(..)))); };
+        let (unknown,_) = tokio::join!(worker.submit_checked(r,Some(0)), interrupted);
+        assert!(unknown.is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_completion_expires_without_dispatch_and_position_change_blocks_dispatch() {
+        for venue in [Venue::Lighter, Venue::Entropy] {
+            let r = completion(venue);
+            let books = Arc::new(RwLock::new([Book::default(), Book::default()]));
+            let paper = PaperBackend::new(venue, InventoryConfig::default(), Position::default(), books);
+            let clock = Arc::new(AtomicU64::new(r.expires_ms));
+            let worker = AccountWorker::spawn_replay(venue,paper,clock.clone()).unwrap();
+            let outcome = worker.submit_checked(r.clone(),Some(0)).await.unwrap();
+            assert!(outcome.terminal && outcome.fills.is_empty() && outcome.reason.contains("not sent"));
+            assert!(!worker.lookup(r.clone()).await.unwrap().terminal);
+            let next = OrderRequest { id: "p2-v2-entry-complete".into(),
+                created_ms: r.expires_ms, expires_ms: r.expires_ms+5000, ..r };
+            let outcome = worker.submit_checked(next.clone(),Some(next.side.sign()*100)).await.unwrap();
+            assert!(outcome.terminal && outcome.fills.is_empty() && outcome.reason.contains("position changed"));
+            assert!(worker.lookup(next).await.unwrap().terminal);
         }
     }
 }

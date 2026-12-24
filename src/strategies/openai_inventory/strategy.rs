@@ -751,6 +751,7 @@ fn evaluate_inner(
         pullback_peak: if action == Action::Open && level == moving::pullback::LEVEL {
             Some(s.pullback_peak.ok_or_else(||anyhow::anyhow!("missing confirmed pullback peak"))?)
         } else { None },
+        parallel_entry: None,
         parallel_close: None,
         entry_hedge_retry: (action == Action::Open).then(Default::default),
         close_allocations,

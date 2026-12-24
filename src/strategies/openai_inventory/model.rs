@@ -355,7 +355,21 @@ pub struct ParallelClose {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelEntry {
+    pub started_ms: u64,
+    pub observed_ms: u64,
+    /// One durable slot for the entire operation, including partial or zero executions.
+    pub completion: Option<OrderRequest>,
+    pub completion_terminal: bool,
+    pub rollback: bool,
+    pub reason: String,
+    pub rejected_minimum: Option<(Venue, Decimal)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Operation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_entry: Option<ParallelEntry>,
     /// Freeze the signal through partial fills, restarts and reconciliation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pullback_peak: Option<super::moving::pullback::Peak>,
@@ -888,6 +902,12 @@ impl Snapshot {
             || (op.align_close.is_some() && !op.align_close_terminal)
         {
             bail!("operation has unresolved order");
+        }
+        if let Some(entry) = &op.parallel_entry {
+            super::execution::parallel_entry::verify(self, &op)?;
+            ensure!(op.hedge_terminal && op.minimum_recovery.is_none()
+                && (entry.completion.is_none() || entry.completion_terminal),
+                "parallel entry still has unresolved orders");
         }
         if op.parallel_close.is_some() {
             super::accounting::verify_parallel_close_receipts(self, &op)?;

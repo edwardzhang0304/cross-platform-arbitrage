@@ -40,6 +40,8 @@ struct WsPostRequest {
     payload: Value,
     response: oneshot::Sender<Result<Value, String>>,
     dispatched: Arc<AtomicBool>,
+    // Local admission only. Never add transport metadata to the signed frame.
+    send_before_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -130,25 +132,36 @@ impl WsPostClient {
     }
 
     pub async fn post_action(&self, payload: Value) -> Result<Value> {
-        self.post("action", payload).await
+        self.post("action", payload, None).await
+    }
+
+    pub(crate) async fn post_action_before(&self, payload: Value, send_before_ms: u64) -> Result<Value> {
+        if crate::domain::now_ms() >= send_before_ms {
+            return Err(WsPostNotDispatched("expired before enqueue".into()).into());
+        }
+        self.post("action", payload, Some(send_before_ms)).await
     }
 
     pub async fn post_info(&self, payload: Value) -> Result<Value> {
-        self.post("info", payload).await
+        self.post("info", payload, None).await
     }
 
-    async fn post(&self, request_type: &'static str, payload: Value) -> Result<Value> {
+    async fn post(&self, request_type: &'static str, payload: Value, send_before_ms: Option<u64>) -> Result<Value> {
         let (response_tx, response_rx) = oneshot::channel();
         let dispatched = Arc::new(AtomicBool::new(false));
-        self.sender
+        let enqueued = self.sender
             .send(WsPostRequest {
                 request_type,
                 payload,
                 response: response_tx,
                 dispatched: dispatched.clone(),
+                send_before_ms,
             })
-            .await
-            .context("websocket post worker is not running")?;
+            .await;
+        if enqueued.is_err() && send_before_ms.is_some() {
+            return Err(WsPostNotDispatched("worker closed before enqueue".into()).into());
+        }
+        enqueued.context("websocket post worker is not running")?;
 
         let response = match tokio::time::timeout(
             Duration::from_secs(WS_POST_REQUEST_TIMEOUT_SECS),
@@ -156,8 +169,13 @@ impl WsPostClient {
         )
         .await
         {
+            // Only a dropped sender can prove it will never race the caller
+            // and dispatch later. A local timeout alone cannot prove this.
+            Ok(Err(_)) if send_before_ms.is_some() && !dispatched.load(Ordering::Acquire) => {
+                return Err(WsPostNotDispatched("dropped before websocket send".into()).into());
+            }
             Ok(response) => response.context("websocket post response channel closed")?,
-            Err(_) if !dispatched.load(Ordering::Acquire) => {
+            Err(_) if send_before_ms.is_none() && !dispatched.load(Ordering::Acquire) => {
                 return Err(WsPostNotDispatched(
                     "connection unavailable until request deadline".into(),
                 )
@@ -230,9 +248,34 @@ async fn run_connected_ws_post_worker(
                         "payload": request.payload,
                     },
                 });
-                request.dispatched.store(true, Ordering::Release);
+                let frame = Message::Text(frame.to_string());
+                let timed = request.send_before_ms.is_some();
+                if let Some(deadline) = request.send_before_ms {
+                    // Wait for writer capacity *before* the final clock check.
+                    // No await is allowed between that check and start_send.
+                    let left = deadline.saturating_sub(crate::domain::now_ms());
+                    if left == 0 { continue; }
+                    let ready = std::future::poll_fn(|cx| writer.poll_ready_unpin(cx));
+                    match tokio::time::timeout(Duration::from_millis(left), ready).await {
+                        Err(_) => continue,
+                        Ok(Err(error)) => {
+                            fail_pending(&mut pending, format!("websocket post writer unavailable: {error}"));
+                            return Err(error).context("websocket post writer unavailable");
+                        }
+                        Ok(Ok(())) => {}
+                    }
+                }
+                if !begin_dispatch(&request, crate::domain::now_ms) { continue; }
                 pending.insert(id, request.response);
-                if let Err(error) = writer.send(Message::Text(frame.to_string())).await {
+                let result = if timed {
+                    match writer.start_send_unpin(frame) {
+                        Ok(()) => writer.flush().await,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    writer.send(frame).await
+                };
+                if let Err(error) = result {
                     fail_pending(&mut pending, format!("failed to send websocket post request: {error}"));
                     return Err(error).context("failed to send websocket post request");
                 }
@@ -287,6 +330,14 @@ async fn receive_request(
 
 fn request_is_live(request: &WsPostRequest) -> bool {
     !request.response.is_closed()
+}
+
+fn begin_dispatch(request: &WsPostRequest, now: impl FnOnce() -> u64) -> bool {
+    if request.send_before_ms.is_some_and(|deadline| !request_is_live(request) || now() >= deadline) {
+        return false;
+    }
+    request.dispatched.store(true, Ordering::Release);
+    true
 }
 
 fn handle_ws_post_message(
@@ -349,6 +400,7 @@ mod tests {
                 payload: json!({"label":label}),
                 response: tx,
                 dispatched: Arc::new(AtomicBool::new(false)),
+                send_before_ms: None,
             },
             rx,
         )
@@ -392,5 +444,45 @@ mod tests {
         assert!(request_is_live(&request));
         drop(reply);
         assert!(!request_is_live(&request));
+    }
+
+    #[test]
+    fn local_dispatch_deadline_is_strict_and_only_applies_to_opted_in_actions() {
+        let (ordinary, _waiter) = request("ordinary");
+        assert!(begin_dispatch(&ordinary, || panic!("ordinary request read the entry clock")));
+        for at in [999, 1_000, 1_001] {
+            let (mut entry, _waiter) = request("open");
+            entry.send_before_ms = Some(1_000);
+            assert_eq!(begin_dispatch(&entry, || at), at < 1_000);
+            assert_eq!(entry.dispatched.load(Ordering::Acquire), at < 1_000);
+        }
+        let (mut orphan, waiter) = request("orphan");
+        orphan.send_before_ms = Some(1_000);
+        drop(waiter);
+        assert!(!begin_dispatch(&orphan, || 999));
+        assert!(!orphan.dispatched.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn expired_entry_never_enqueues_and_a_lost_response_after_dispatch_is_uncertain() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let client = WsPostClient { sender: tx };
+        let signed = json!({"action":{"type":"order"},"expiresAfter":123});
+        let error = client.post_action_before(signed.clone(),0).await.unwrap_err();
+        assert!(error.is::<WsPostNotDispatched>());
+        assert!(rx.try_recv().is_err());
+        for send in [false,true] {
+            let deadline = crate::domain::now_ms()+5_000;
+            let receive = async {
+                let entry = rx.recv().await.unwrap();
+                assert_eq!(entry.payload, signed);
+                assert_eq!(entry.request_type,"action");
+                assert_eq!(entry.send_before_ms, Some(deadline));
+                assert_eq!(begin_dispatch(&entry, || if send {deadline-1} else {deadline}),send);
+                drop(entry);
+            };
+            let (reply,()) = tokio::join!(client.post_action_before(signed.clone(),deadline),receive);
+            assert_eq!(reply.unwrap_err().is::<WsPostNotDispatched>(),!send);
+        }
     }
 }

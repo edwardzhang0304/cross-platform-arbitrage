@@ -359,6 +359,10 @@ impl InventoryService {
                                     }
                                     if progress {last_accounts=0;}
                                 }
+                            } else if !minimum && execution::parallel_entry::active(&state) {
+                                execution::parallel_entry::advance(&mut state,&mut store,&workers,
+                                    &current,now,Some(&books)).await?;
+                                last_accounts=0;
                             } else if !minimum && parallel && execution::parallel_close::due(&state,now) {
                                 execution::parallel_close::advance(&mut state,&mut store,&workers,
                                     &current,now,Some(&books)).await?;
