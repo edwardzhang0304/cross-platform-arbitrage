@@ -1,9 +1,10 @@
-//! Entropy rejects sub-minimum partial reductions. Isolate a single temporary
-//! increase inside the original close. Never assign it to a strategy lot.
+//! A partial reduction below venue minimum can require one temporary
+//! increase on the deficient venue. It never becomes a strategy lot.
 use super::*;
 use std::sync::RwLock;
 
 const E: Venue = Venue::Entropy;
+const L: Venue = Venue::Lighter;
 const WAIT: &str = "小额配平等待行情、深度或账户核对";
 const QUERY: &str = "正在核对小额配平原单，未确认前不会重复下单";
 const DUST: &str = "合并减仓后剩余数量不足最低金额，等待可直接减仓，不再补单";
@@ -14,8 +15,8 @@ pub(crate) fn active(s: &Snapshot) -> bool {
     s.pending.as_ref().is_some_and(|p| p.minimum_recovery.is_some())
 }
 
-fn direction(s: &Snapshot, reduce: bool) -> Side {
-    if reduce { s.direction.side(E, Action::Close) } else { s.direction.open_side(E) }
+fn direction(s: &Snapshot, venue: Venue, reduce: bool) -> Side {
+    s.direction.side(venue, if reduce { Action::Close } else { Action::Open })
 }
 
 fn name(reduce: bool, n: u32) -> String {
@@ -26,31 +27,49 @@ fn name(reduce: bool, n: u32) -> String {
 // balance change as a fill. A prior repair may have closed part of the gap.
 fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
     let p = s.pending.as_ref().context("missing original close")?;
-    let step = s.config.common_step();
+    let venue = m.venue();
+    let step = s.config.market.venue_step(venue);
+    let common = s.config.common_step();
     ensure!(s.config.auto_neutralize && s.live_orphan.is_none() && !emergency_exit::active(s)
         && s.liquidation_protection.is_none() && !p.id.is_empty() && p.action == Action::Close
-        && p.first_venue == Venue::Lighter && p.failed && p.first_terminal && p.hedge_terminal
+        && p.first_venue == L && p.first_terminal && p.hedge_terminal
         && p.repair_terminal && p.unwind_hedge.is_none() && p.unwind_hedge_filled == 0
         && p.entry_hedge_retry.is_none() && !s.closed_lot_allocations.contains_key(&p.id)
-        && p.first_filled > 0 && p.first_filled <= p.requested_units && p.first_filled % step == 0
-        && (0..p.first_filled).contains(&p.hedge_filled)
-        && (0..p.first_filled - p.hedge_filled).contains(&p.repair_filled)
-        && m.original_units == p.first_filled - p.hedge_filled - p.repair_filled
+        && p.first_filled >= 0 && p.hedge_filled >= 0 && p.repair_filled >= 0
+        && m.original_units > 0 && m.add_attempts <= MAX_ADD_ATTEMPTS
         && m.original_units % step == 0 && m.added_units >= 0 && m.added_units % step == 0
         && m.exited_units >= 0 && m.exited_units % step == 0,
         "unverified minimum close");
+    let entropy = p.hedge_filled.checked_add(p.repair_filled).context("invalid entropy quantity")?;
+    let closed = if m.lighter {
+        // Only a journaled parallel close can leave Lighter behind. In
+        // particular this is never an entry repair or an emergency order.
+        ensure!(s.config.market.is_openai() && p.parallel_close.is_some()
+            && p.repair.is_none() && p.align_close.is_none()
+            && entropy - p.first_filled == m.original_units, "invalid Lighter minimum deficit");
+        let mut op = p.clone();
+        op.minimum_recovery = Some(m.clone());
+        accounting::verify_parallel_close_receipts(s, &op)?;
+        entropy
+    } else {
+        ensure!(p.failed && p.first_filled - entropy == m.original_units, "invalid Entropy minimum deficit");
+        p.first_filled
+    };
     let held = s.paired_units();
     let total = m.original_units.checked_add(m.added_units).context("invalid quantity")?;
-    ensure!(held > p.first_filled && m.exited_units <= total, "invalid minimum reduction");
+    ensure!(held > closed && closed <= p.requested_units && closed % common == 0
+        && m.exited_units <= total, "invalid minimum reduction");
     let remaining = total - m.exited_units;
-    let target = held - p.first_filled;
-    ensure!(s.positions[0].units == s.direction.sign() * target
-        && s.positions[1].units == -s.direction.sign() * target.checked_add(remaining).context("invalid position")?,
-        "minimum recovery position mismatch");
+    let target = held - closed;
+    for v in [L, E] {
+        let owned = target.checked_add(if v == venue {remaining} else {0}).context("invalid position")?;
+        ensure!(s.positions[v.index()].units == s.direction.open_side(v).sign() * owned,
+            "minimum recovery position mismatch");
+    }
     let mut lots = std::collections::BTreeSet::new();
     let mut reserved = 0;
     for a in &p.close_allocations {
-        ensure!(a.units > 0 && a.units % step == 0 && lots.insert(&a.lot_id)
+        ensure!(a.units > 0 && a.units % common == 0 && lots.insert(&a.lot_id)
             && a.units <= p.requested_units - reserved
             && s.lots.iter().any(|l|l.id == a.lot_id && l.units >= a.units)
             && p.close_lot_id.as_ref().is_none_or(|id|id == &a.lot_id), "invalid minimum close allocation");
@@ -58,6 +77,24 @@ fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
     }
     ensure!(reserved == p.requested_units, "unowned minimum close");
     let prefix = format!("{}-v2-", p.id);
+    if !m.lighter {
+        verify_entropy(s, p, m, &prefix)?;
+    }
+    if let Some(r)=&m.current {
+        let n=if r.reduce_only {m.exit_attempts} else {m.add_attempts};
+        let seen:i64=s.fills.values().filter(|f|f.order_id==r.id).map(|f|f.units).sum();
+        ensure!(n>0 && r.id==format!("{prefix}{}",name(r.reduce_only,n)) && r.venue==venue
+            && r.side==direction(s,venue,r.reduce_only) && r.units>0 && r.units%step==0 && r.limit>Decimal::ZERO
+            && seen<=r.units && if r.reduce_only {r.units-seen==remaining}
+                // A previous terminal zero-fill reduction consumes an ID, not exposure.
+                else {seen==m.added_units && m.exited_units==0},
+            "minimum request identity mismatch");
+    }
+    Ok(remaining)
+}
+
+// Serial and legacy Entropy bridges predate the parallel receipt ledger.
+fn verify_entropy(s:&Snapshot,p:&Operation,m:&MinimumRecovery,prefix:&str)->Result<()> {
     let valid = |r:&OrderRequest, v, suffix:&str| r.id == format!("{prefix}{suffix}") && r.venue==v
         && r.side == s.direction.side(v,Action::Close) && r.reduce_only && r.units > 0
         && r.units<=p.requested_units && r.limit>Decimal::ZERO;
@@ -67,13 +104,13 @@ fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
         && p.align_close.as_ref().is_none_or(|r|p.align_close_terminal && r.reduce_only
             && r.venue==Venue::Lighter && r.side==s.direction.side(Venue::Lighter,Action::Close))
         && p.hedge.as_ref().is_none_or(|r|valid(r,E,"hedge"))
-        && p.repair.as_ref().is_none_or(|r| r.id.strip_prefix(&prefix).is_some_and(|x|repair_id(x) && valid(r,E,x))),
+        && p.repair.as_ref().is_none_or(|r| r.id.strip_prefix(prefix).is_some_and(|x|repair_id(x) && valid(r,E,x))),
         "invalid minimum close request");
     let mut aligned = 0i64;
     let mut counts = [0i64;5];
     let mut first_value = Decimal::ZERO;
-    for f in s.fills.values().filter(|f| f.order_id==p.id || f.order_id.starts_with(&prefix)) {
-        let suffix=f.order_id.strip_prefix(&prefix).context("unknown close fill")?;
+    for f in s.fills.values().filter(|f| f.order_id==p.id || f.order_id.starts_with(prefix)) {
+        let suffix=f.order_id.strip_prefix(prefix).context("unknown close fill")?;
         let (slot,v,side) = match suffix {
             "first" => (0,Venue::Lighter,s.direction.side(Venue::Lighter,Action::Close)),
             x if x=="align-close" || x.strip_prefix("align-close-").and_then(|n|n.parse::<u32>().ok())
@@ -81,11 +118,11 @@ fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
                 aligned=aligned.checked_add(f.units).context("alignment overflow")?;
                 (0,Venue::Lighter,s.direction.side(Venue::Lighter,Action::Close))
             }
-            "hedge" if p.hedge.is_some() => (1,E,direction(s,true)),
-            x if repair_id(x) => (2,E,direction(s,true)),
-            x if m.add_attempts>0 && x==name(false,m.add_attempts) => (3,E,direction(s,false)),
+            "hedge" if p.hedge.is_some() => (1,E,direction(s,E,true)),
+            x if repair_id(x) => (2,E,direction(s,E,true)),
+            x if m.add_attempts>0 && x==name(false,m.add_attempts) => (3,E,direction(s,E,false)),
             x if x.strip_prefix("min-exit-").and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|n| n>0 && n<=m.exit_attempts && x==name(true,n)) => (4,E,direction(s,true)),
+                .is_some_and(|n| n>0 && n<=m.exit_attempts && x==name(true,n)) => (4,E,direction(s,E,true)),
             _ => anyhow::bail!("unrecognized minimum close fill"),
         };
         ensure!(f.venue==v && f.side==side && f.units>0 && f.units%s.config.market.venue_step(v)==0
@@ -95,20 +132,12 @@ fn check(s: &Snapshot, m: &MinimumRecovery) -> Result<i64> {
     }
     ensure!(aligned==p.align_close_filled && counts==[p.first_filled,p.hedge_filled,p.repair_filled,m.added_units,m.exited_units]
         && first_value==p.first_value, "minimum close receipts disagree");
-    if let Some(r)=&m.current {
-        let n=if r.reduce_only {m.exit_attempts} else {m.add_attempts};
-        let seen:i64=s.fills.values().filter(|f|f.order_id==r.id).map(|f|f.units).sum();
-        ensure!(n>0 && r.id==format!("{prefix}{}",name(r.reduce_only,n)) && r.venue==E
-            && r.side==direction(s,r.reduce_only) && r.units>0 && r.units%step==0 && r.limit>Decimal::ZERO
-            && seen<=r.units && if r.reduce_only {r.units-seen==remaining} else {seen==m.added_units},
-            "minimum request identity mismatch");
-    }
-    Ok(remaining)
+    Ok(())
 }
 
-fn price(s:&Snapshot,b:&Book,side:Side,bps:u32)->Result<Decimal>{
-    let limit=protected_price_bound(s,b,E,side,Decimal::from(bps))?;
-    s.config.market.protected_price(E,limit,side==Side::Buy)
+fn price(s:&Snapshot,v:Venue,b:&Book,side:Side,bps:u32)->Result<Decimal>{
+    let limit=protected_price_bound(s,b,v,side,Decimal::from(bps))?;
+    s.config.market.protected_price(v,limit,side==Side::Buy)
 }
 
 pub(crate) fn candidate(s:&Snapshot,books:&[Book;2],now:u64)->bool {
@@ -123,18 +152,20 @@ pub(crate) fn candidate(s:&Snapshot,books:&[Book;2],now:u64)->bool {
         return false;
     }
     let left=p.first_filled-p.paired_filled()-p.repair_filled;
-    let side=direction(s,true);
-    price(s,&books[1],side,next_recovery_slippage(p)).is_ok_and(|limit|
+    let side=direction(s,E,true);
+    price(s,E,&books[1],side,next_recovery_slippage(p)).is_ok_and(|limit|
         left>0 && left%s.config.common_step()==0 && s.config.quantity(left)*limit<Decimal::TEN)
 }
 
-fn request(s:&Snapshot,books:&[Book;2],now:u64,reduce:bool,qty:i64,n:u32,bps:u32)->Result<OrderRequest>{
-    let side=direction(s,reduce);
-    let mut r=request_with_slippage(s,books,E,side,qty,reduce,&name(reduce,n),now,Decimal::from(bps))?;
-    r.limit=price(s,&books[1],side,bps)?;
-    let (_,worst)=books[1].vwap(side,qty)?;
+fn request(s:&Snapshot,v:Venue,books:&[Book;2],now:u64,reduce:bool,qty:i64,n:u32,bps:u32)->Result<OrderRequest>{
+    let side=direction(s,v,reduce);
+    let mut r=request_with_slippage(s,books,v,side,qty,reduce,&name(reduce,n),now,Decimal::from(bps))?;
+    let b=&books[v.index()];
+    r.limit=price(s,v,b,side,bps)?;
+    let (_,worst)=b.vwap(side,qty)?;
     ensure!(if side==Side::Buy {worst<=r.limit} else {worst>=r.limit}, "protected depth");
-    ensure!(s.config.quantity(qty)*r.limit>=Decimal::TEN,"minimum order notional");
+    ensure!(qty>=s.config.market.minimum_units(v) && s.config.quantity(qty)*r.limit>=Decimal::TEN,
+        "minimum order notional");
     Ok(r)
 }
 
@@ -144,22 +175,30 @@ fn prospective(s:&Snapshot)->Result<MinimumRecovery>{
         original_units:p.first_filled-p.paired_filled()-p.repair_filled,..Default::default()}))
 }
 
-/// Reuse the existing one-time Entropy dust recovery only when both original
+/// Adopt one-time dust recovery only when both original
 /// orders have settled and the independently verified gap is itself too small.
 /// Never top up for a depth shortage, a rounded price or an unknown order.
 pub(super) fn adopt_parallel(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
-    let m = prospective(s)?;
     let p = s.pending.as_ref().context("missing parallel close")?;
+    let gap = p.first_filled - p.hedge_filled - p.repair_filled;
+    let m = MinimumRecovery {
+        lighter: gap < 0,
+        original_units: gap.abs(),
+        last_fill_ms: p.parallel_close.as_ref().context("missing parallel close")?.observed_ms,
+        ..Default::default()
+    };
+    let v=m.venue();
+    let side=direction(s,v,true);
     ensure!(p.parallel_close.is_some() && p.minimum_recovery.is_none()
         && p.first_terminal && p.hedge_terminal && p.repair.is_none() && p.align_close.is_none()
         && m.original_units > 0, "parallel close still outstanding");
     if s.loss_stop.is_some() || s.close_requested || s.stop_after_close || s.entry_margin_block.is_some()
         || books.iter().any(|b| b.validate(now, s.config.book_max_age_ms).is_err())
-        || legal_reduction(s, E, direction(s,true), m.original_units, price(s, &books[1], direction(s,true), 0)?)? {
+        || legal_reduction(s, v, side, m.original_units, price(s,v,&books[v.index()],side,0)?)? {
         return Ok(false);
     }
     let p = s.pending.as_mut().unwrap();
-    p.failed = true;
+    if !m.lighter { p.failed = true; }
     p.repair_terminal = true;
     check(s, &m)?;
     s.pending.as_mut().unwrap().minimum_recovery = Some(m);
@@ -172,44 +211,50 @@ pub(crate) fn plan(s:&Snapshot, books:&[Book;2], now:u64)->Result<OrderRequest>{
     let left=check(s,&m)?;
     ensure!(m.current.is_none() && now>=m.retry_after_ms && left>0
         && (active(s) || candidate(s,books,now)), "no eligible minimum recovery");
-    let b=&books[1];
+    let v=m.venue();
+    let b=&books[v.index()];
     b.validate(now,s.config.book_max_age_ms)?;
     let exit_bps=next_recovery_slippage(s.pending.as_ref().unwrap());
-    let exit_limit=price(s,b,direction(s,true),exit_bps)?;
+    let exit_limit=price(s,v,b,direction(s,v,true),exit_bps)?;
     let exit_n=m.exit_attempts.checked_add(1).context("exit counter overflow")?;
     // A tighter sell may still meet $10 when the wider limit would not.
     // Do not add simply because depth is thin or the protected limit rounded down.
     let can_reduce=|bps| -> Result<bool> {
-        legal_reduction(s,E,direction(s,true),left,price(s,b,direction(s,true),bps)?)
+        legal_reduction(s,v,direction(s,v,true),left,price(s,v,b,direction(s,v,true),bps)?)
     };
-    if legal_reduction(s,E,direction(s,true),left,exit_limit)? || can_reduce(0)? {
+    if legal_reduction(s,v,direction(s,v,true),left,exit_limit)? || can_reduce(0)? {
         return (exit_bps..=RECOVERY_MAX_SLIPPAGE_BPS).chain((0..exit_bps).rev())
-            .find_map(|bps|request(s,books,now,true,left,exit_n,bps).ok())
+            .find_map(|bps|request(s,v,books,now,true,left,exit_n,bps).ok())
             .context("insufficient protected minimum exit depth");
     }
     ensure!(m.added_units==0 && m.exited_units==0,DUST);
     ensure!(m.add_attempts<MAX_ADD_ATTEMPTS && !m.add_blocked && s.loss_stop.is_none()
         && !s.close_requested && !s.stop_after_close && s.entry_margin_block.is_none(),BLOCKED);
-    books[0].validate(now,s.config.book_max_age_ms)?;
-    let side=direction(s,false);
+    books[1-v.index()].validate(now,s.config.book_max_age_ms)?;
+    let side=direction(s,v,false);
     let add_bps=(RECOVERY_INITIAL_SLIPPAGE_BPS+m.add_attempts).min(RECOVERY_MAX_SLIPPAGE_BPS);
     let add=(add_bps..=RECOVERY_MAX_SLIPPAGE_BPS).find_map(|bps| {
-        let limit=price(s,b,side,bps).ok()?;
+        let limit=price(s,v,b,side,bps).ok()?;
         let base=limit.min(if side==Side::Buy {b.asks[0].price} else {b.bids[0].price});
-        let mut qty=s.config.common_units(Decimal::TEN,base).ok()?;
-        if s.config.quantity(qty)*base<Decimal::TEN {qty=qty.checked_add(s.config.common_step())?;}
-        request(s,books,now,false,qty,m.add_attempts+1,bps).ok()
+        // Each temporary order must itself satisfy the venue minimum.
+        // Use Lighter's native step even when the gap is below Entropy's step.
+        let step=s.config.market.venue_step(v);
+        let floor=s.config.market.depth_units(Decimal::TEN.checked_div(base)?).ok()?;
+        let mut qty=(floor/step*step).max(s.config.market.minimum_units(v));
+        if s.config.quantity(qty)*base<Decimal::TEN {qty=qty.checked_add(step)?;}
+        request(s,v,books,now,false,qty,m.add_attempts+1,bps).ok()
     }).context("insufficient protected minimum add depth")?;
     let qty=add.units;
     // Verify both sides of the temporary round trip before adding exposure.
     let combined=left.checked_add(qty).context("exit overflow")?;
     let exit=(exit_bps..=RECOVERY_MAX_SLIPPAGE_BPS)
-        .find_map(|bps|request(s,books,now,true,combined,exit_n,bps).ok())
+        .find_map(|bps|request(s,v,books,now,true,combined,exit_n,bps).ok())
         .context("insufficient protected combined exit depth")?;
     let risk_price=add.limit.max(b.asks[0].price);
-    let cost=s.config.quantity(qty)*((add.limit-exit.limit).abs()+(risk_price+exit.limit)*s.config.fee_entropy);
+    let fee=if m.lighter {s.config.fee_lighter} else {s.config.fee_entropy};
+    let cost=s.config.quantity(qty)*((add.limit-exit.limit).abs()+(risk_price+exit.limit)*fee);
     ensure!(s.config.quantity(qty)*risk_price<=s.config.group_notional
-        && s.config.quantity(s.positions[1].units.abs()+qty)*risk_price<=s.config.max_notional_per_venue
+        && s.config.quantity(s.positions[v.index()].units.abs()+qty)*risk_price<=s.config.max_notional_per_venue
         && s.risk_valuation(books,now)?.estimated_total_pnl-cost > -s.config.max_loss_usdc,
         "minimum recovery risk limits");
     Ok(add)
@@ -241,16 +286,21 @@ fn reserve(s:&mut Snapshot, store:&mut Store, a:&[AccountEvidence;2], books:&[Bo
     }else{
         ensure!(s.funding_synced_ms>0 && s.funding_synced_ms<=now && now-s.funding_synced_ms<=90_000,
             "临时补单前等待资金费核对");
-        let account=&a[1];
-        let notional=s.config.quantity(r.units)*r.limit.max(books[1].asks[0].price);
+        let i=r.venue.index();
+        let account=&a[i];
+        let fee=if m.lighter {s.config.fee_lighter} else {s.config.fee_entropy};
+        if m.lighter {
+            entry_margin::check_account(account,&s.config,r.units,r.limit,r.side)?;
+        }
+        let notional=s.config.quantity(r.units)*r.limit.max(books[i].asks[0].price);
         ensure!(account.isolated && account.leverage==s.config.leverage && account.equity>Decimal::ZERO
             && account.position_units.signum()==r.side.sign()
             && account.free_margin>=s.config.min_free_margin + notional/Decimal::from(s.config.leverage)
-                + notional*s.config.fee_entropy,
-            "Entropy 临时补单的逐仓、杠杆或可用资金检查未通过");
+                + notional*fee,
+            "{:?} 临时补单的逐仓、杠杆或可用资金检查未通过",r.venue);
         if let Some(liq)=account.liquidation_price.filter(|x|*x>Decimal::ZERO) {
-            let mark=books[1].mid().context("missing recovery price")?;
-            ensure!((mark-liq)*Decimal::from(r.side.sign())>mark*Decimal::new(5,2),"Entropy 临近强平，禁止临时补单");
+            let mark=books[i].mid().context("missing recovery price")?;
+            ensure!((mark-liq)*Decimal::from(r.side.sign())>mark*Decimal::new(5,2),"{:?} 临近强平，禁止临时补单",r.venue);
         }
         m.add_attempts+=1;
     }
@@ -271,15 +321,18 @@ fn apply_receipt(s:&mut Snapshot, result:OrderResult, now:u64)->Result<()> {
     let r=m.current.as_ref().context("no pending minimum order")?;
     let created=result.exchange_created_ms.map(|at|r.verified_exchange_created(at)).transpose()?.unwrap_or(r.created_ms);
     if result.terminal {
-        // The adapter returns a complete history for a terminal Entropy order.
+        // A terminal order must include its complete fill history.
         // A shorter or inconsistent history cannot replace an earlier receipt.
         ensure!(s.fills.values().filter(|f|f.order_id==r.id)
             .all(|known|result.fills.contains(known)), "terminal history omits known minimum fill");
     }
+    if m.lighter {
+        lighter_vwap::verify(s,r,&result.fills)?;
+    }
     for f in &result.fills {
-        ensure!(f.venue==E && f.order_id==r.id && f.side==r.side && f.units>0
-            && f.units<=r.units && f.units%s.config.common_step()==0 && f.price>Decimal::ZERO
-            && (if f.side==Side::Buy {f.price<=r.limit} else {f.price>=r.limit})
+        ensure!(f.venue==r.venue && f.order_id==r.id && f.side==r.side && f.units>0
+            && f.units<=r.units && f.units%s.config.market.venue_step(r.venue)==0 && f.price>Decimal::ZERO
+            && (m.lighter || if f.side==Side::Buy {f.price<=r.limit} else {f.price>=r.limit})
             && f.time_ms>=created.saturating_sub(1_000) && f.time_ms<=r.signed_expiry().saturating_add(300_000),
             "unverified minimum fill");
         if s.record_fill(f,r.arrival_mid)? {
@@ -318,7 +371,13 @@ fn finish(s:&mut Snapshot, store:&mut Store, a:&[AccountEvidence;2], now:u64)->R
     let mut next=s.clone();
     // Only the original deficit belongs to the reserved lot. Temporary fills
     // are already in the cash/fee ledger, never in its strategy quantity.
-    next.pending.as_mut().unwrap().repair_filled+=m.original_units;
+    let p=next.pending.as_mut().unwrap();
+    if m.lighter {
+        p.first_filled+=m.original_units;
+        next.reason="Lighter 小额差额已配平，两平台持仓已核对".into();
+    } else {
+        p.repair_filled+=m.original_units;
+    }
     next.finish_operation(now)?;
     next.assert_reconciled(a)?;
     save(s,store,next,now,"minimum_close_reconciled")
@@ -354,7 +413,7 @@ pub(crate) async fn advance(
     }
     let (r,result)=if let Some(r)=m.current {
         let evidence=venue::LookupEvidence::from_snapshot(s,&r);
-        let result=workers[1].lookup_reconciled(r.clone(),evidence).await;
+        let result=workers[r.venue.index()].lookup_reconciled(r.clone(),evidence).await;
         (r,result)
     }else{
         if left>0 {
@@ -385,7 +444,9 @@ pub(crate) async fn advance(
             Err(e) if e.to_string().contains("persistence failure")=>return Err(e),
             Err(e)=>{*note=e.to_string();return wait(s,store,at,WAIT,true);}
         };
-        let result=workers[1].submit(req.clone()).await;
+        let i=req.venue.index();
+        let expected=m.lighter.then_some(verified[i].position_units);
+        let result=workers[i].submit_checked(req.clone(),expected).await;
         (req,result)
     };
     let at=crate::domain::now_ms();

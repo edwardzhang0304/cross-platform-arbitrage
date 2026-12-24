@@ -91,6 +91,12 @@ function Get-CpaListener {
     return [pscustomobject]@{Pid=$number; Path=$exe; Started=1}
 }
 function Start-Sleep([int]$Milliseconds) {}
+function Read-Host([string]$Prompt) {
+    $script:questions++
+    if ($scenario -eq 'rc58ParallelWrongQuantity') { return '0.0060' }
+    if ($scenario -eq 'rc58ParallelCancelled') { return '' }
+    return '0.0100'
+}
 function Get-Process([int]$Id) {
     $script:polled++
     $threads=@(
@@ -109,9 +115,9 @@ function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
     return $fixture.dormant
 }
 function Read-CpaCatalog([string]$Root) {
-    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing','rc44CatalogMissing','rc45CatalogMissing','rc46CatalogMissing','rc47CatalogMissing','rc48CatalogMissing','rc49CatalogMissing','rc50CatalogMissing','rc51CatalogMissing','rc52CatalogMissing','rc53CatalogMissing','rc54CatalogMissing','rc55CatalogMissing','rc56CatalogMissing','rc57CatalogMissing') { return $null }
+    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing','rc44CatalogMissing','rc45CatalogMissing','rc46CatalogMissing','rc47CatalogMissing','rc48CatalogMissing','rc49CatalogMissing','rc50CatalogMissing','rc51CatalogMissing','rc52CatalogMissing','rc53CatalogMissing','rc54CatalogMissing','rc55CatalogMissing','rc56CatalogMissing','rc57CatalogMissing','rc58CatalogMissing') { return $null }
     if ($singleFixture) {
-        if ($scenario -in 'rc44CatalogChanged','rc45CatalogChanged','rc46CatalogChanged','rc47CatalogChanged','rc48CatalogChanged','rc49CatalogChanged','rc50CatalogChanged','rc51CatalogChanged','rc52CatalogChanged','rc53CatalogChanged','rc54CatalogChanged','rc55CatalogChanged','rc56CatalogChanged','rc57CatalogChanged' -and $script:round -eq 2) { $fixture.catalog[2].id='p-'+('2'*32) }
+        if ($scenario -in 'rc44CatalogChanged','rc45CatalogChanged','rc46CatalogChanged','rc47CatalogChanged','rc48CatalogChanged','rc49CatalogChanged','rc50CatalogChanged','rc51CatalogChanged','rc52CatalogChanged','rc53CatalogChanged','rc54CatalogChanged','rc55CatalogChanged','rc56CatalogChanged','rc57CatalogChanged','rc58CatalogChanged' -and $script:round -eq 2) { $fixture.catalog[2].id='p-'+('2'*32) }
         return [pscustomobject]@{schema=1;profiles=$fixture.catalog}
     }
     $profiles=$fixture.health.profiles | ConvertTo-Json | ConvertFrom-Json
@@ -133,6 +139,14 @@ function Read-CpaSuspendedState([string]$Root,[string]$Id) {
     if ($Id -ne $extra) { throw 'Unexpected frozen ledger' }
     $s=$fixture.replies[2].data.view.snapshot
     switch ($scenario) {
+        'rc58ParallelWalRepair' { $s.pending.repair_attempt++ }
+        'rc58ParallelWalPrice' { $s.pending.first.limit='1800.2' }
+        'rc58ParallelWalTerminal' { $s.pending.first_terminal=$true }
+        'rc58Parallel' {
+            # A read-only retry can advance between sampling and suspension.
+            $s.pending.parallel_close.observed_ms++
+            $s.pending.repair_retry_after_ms++
+        }
         'rc38AttemptStarted' { $s.pending.repair_terminal=$false }
         'rc38RepairChanged' { $s.pending.repair.limit='1416.8' }
         'rc38NewFill' { $s.fills | Add-Member -NotePropertyName another -NotePropertyValue @{order_id='different'} }
@@ -155,6 +169,7 @@ function Read-CpaLocal([string]$Route) {
     }
     $reply=$fixture.replies[$index]
     if ($script:round -eq 2 -and $index -eq 2 -and $scenario -eq 'change') { $reply.data.view.snapshot.sequence++ }
+    if ($script:round -eq 2 -and $scenario -eq 'rc58ParallelMoved') { $reply.data.view.accounts[0].position_units++ }
     if ($null -ne $reply.data.view -and $script:round -eq 2 -and $scenario -ne 'frozen') {
         foreach ($a in $reply.data.view.accounts) { $a.observed_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
     }
@@ -187,6 +202,11 @@ function New-Fixture {
     if ($scenario -like 'rc43*') {
         $build.version='0.2.0-rc.43'; $build.target='x86_64-pc-windows-msvc'
         $build.source_commit='0885f1640b2c031ea8d91c6e1f68c2eefa9f4381'
+    }
+    if ($scenario -like 'rc58*') {
+        $build.version='0.2.0-rc.58'; $build.target='x86_64-pc-windows-msvc'
+        $build.strategy_core_sha256='a842643f0d1e317a623f9c8daef69e3d16f55baf4fff799364afef859661f433'
+        $build.source_commit='1451a2bf2b5acb80d9c82a80426012be35663886'
     }
     if ($scenario -like 'rc57*') {
         $build.version='0.2.0-rc.57'; $build.target='x86_64-pc-windows-msvc'
@@ -273,7 +293,7 @@ function New-Fixture {
         if ($item.id -eq $extra) {
             $cfg.capital_multiplier=10
             if ($singleFixture) { $s.deferred_rules_recovery=$false }
-            if (($scenario -notmatch '^rc(?:4[3-9]|5[0-7])' -or $scenario -in 'rc43Tail','rc44Tail','rc45Tail','rc46Tail','rc47Tail','rc48Tail','rc49Tail','rc50Tail','rc51Tail','rc52Tail','rc53Tail','rc54Tail','rc55Tail','rc56Tail','rc57Tail') -and
+            if (($scenario -notmatch '^rc(?:4[3-9]|5[0-8])' -or $scenario -in 'rc43Tail','rc44Tail','rc45Tail','rc46Tail','rc47Tail','rc48Tail','rc49Tail','rc50Tail','rc51Tail','rc52Tail','rc53Tail','rc54Tail','rc55Tail','rc56Tail','rc57Tail','rc58Tail') -and
                 $scenario -notin 'clean','rc38Clean','rc39Clean','rc39Build','rc39Target','rc40Clean','rc40Build','rc40Target','rc40Running','rc40Dirty',
                 'rc41Clean','rc41Build','rc41Target','rc41Running','rc41Dirty',
                 'rc42Clean','rc42Build','rc42Target','rc42Running','rc42Dirty') {
@@ -318,6 +338,30 @@ function New-Fixture {
         if ($item.id -eq 'anth' -and $scenario -ne 'rc43AllLoaded') { $view=$null }
         $policy=@{minimum_order_failure='wait_for_legal_verified_close';unknown_order_action='lookup_only'}
         $replies+=@{ok=$true;data=@{profile=$item;data_dir=$base;configured=$true;live_build=$true;vault_exists=$true;startup_failure=$null;build=$build;view=$view;csrf='synthetic-private';residual_recovery_version=5;recovery_policy=$policy}}
+        if ($item.id -eq $extra -and $scenario -like 'rc58Parallel*') {
+            $replies[-1].data.residual_recovery_version=6
+            $policy.openai_trailing_exit=@{dispatch='parallel_ioc'}
+            $s.status='needs_attention'
+            $s.reason='平仓回报待核对，仅查原单，不重复发单。Lighter: invalid parallel close receipt'
+            $s.positions[1].units=840
+            $view.accounts[0].position_units=-900
+            $view.accounts[1].position_units=840
+            $t=$now-720000
+            $s.pending=@{
+                id='openai-fixture-2';action='close';level=1;created_ms=($t-300);first_venue='lighter'
+                requested_units=160;close_lot_id='original';close_allocations=@(@{lot_id='original';units=160})
+                first_terminal=$false;hedge_terminal=$true;repair_terminal=$false;failed=$false
+                unwind_hedge_terminal=$false;align_close_terminal=$false;repair_attempt=0;recovery_slippage_bps=0
+                repair_retry_after_ms=($now+2100);parallel_close=@{observed_ms=($now-900)}
+                first_value='0';hedge_value='272000';first_filled=0;hedge_filled=160;repair_filled=0
+                align_close_filled=0;unwind_hedge_filled=0;profit_slippage_bps=1
+                first=@{id='openai-fixture-2-v2-first';venue='lighter';side='buy';units=160;limit='1800.10'
+                    reduce_only=$true;created_ms=$t;expires_ms=($t+5000);signed_expires_ms=($t+599000)}
+                hedge=@{id='openai-fixture-2-v2-hedge';venue='entropy';side='sell';units=160;limit='1699.80'
+                    reduce_only=$true;created_ms=$t;expires_ms=($t+5000);signed_expires_ms=$null}
+            }
+            $s.fills['Entropy:abc']=@{order_id=$s.pending.hedge.id;venue='entropy';side='sell';units=160;price='1700'}
+        }
     }
     if ($null -eq $replies[1].data.view) {
         $replies[1].data.startup_failure=@{operation='launch';issue=@{message='historical dormant account failure'}}
@@ -327,6 +371,27 @@ function New-Fixture {
 
 $cases=[ordered]@{
     clean={}; tail={}; tail37={}; frozen={}; change={}; replacement={}
+    rc58Parallel={}; rc58ParallelWrongQuantity={}; rc58ParallelCancelled={}; rc58ParallelMoved={}
+    rc58ParallelWalRepair={}; rc58ParallelWalPrice={}; rc58ParallelWalTerminal={}
+    rc58ParallelRunning={ $state.stop_requested=$false }
+    rc58ParallelSubmits={ $view.submission_enabled=$true }
+    rc58ParallelUnconfirmed={ $state.pending.hedge_terminal=$false }
+    rc58ParallelOtherReason={ $state.reason='lookup timed out' }
+    rc58ParallelLive={ $state.pending.first.signed_expires_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+10000 }
+    rc58ParallelWrongSize={ $state.pending.close_allocations[0].units=200 }
+    rc58ParallelMissingFirstValue={ $state.pending.first_value=$null }
+    rc58ParallelWrongHedgeValue={ $state.pending.hedge_value='0' }
+    rc58ParallelNotLookingUp={ $state.pending.repair_retry_after_ms=$null }
+    rc58ParallelWrongOrder={ $state.pending.first.id='other' }
+    rc58ParallelWrongSide={ $state.pending.first.side='sell' }
+    rc58ParallelRepair={ $state.pending | Add-Member -NotePropertyName align_close -NotePropertyValue $state.pending.first }
+    rc58ParallelOpen={ $view.accounts[0].open_orders=1 }
+    rc58ParallelStale={ $view.accounts[1].observed_ms-=10000 }
+    rc58ParallelWrongHedge={ $view.accounts[1].position_units-- }
+    rc58ParallelNoFill={ $view.accounts[0].position_units=$state.positions[0].units }
+    rc58ParallelTooMuch={ $view.accounts[0].position_units=-100 }
+    rc58ParallelForeignFill={ $state.fills.'Entropy:abc'.order_id='other' }
+    rc58ParallelPolicy={ $fixture.replies[2].data.recovery_policy.unknown_order_action='retry' }
     rc44Clean={}; rc44Tail={}; rc44CatalogMissing={}; rc44CatalogChanged={}
     rc44Flat={
         $state.PSObject.Properties.Remove('emergency_exit')
@@ -439,7 +504,7 @@ $cases=[ordered]@{
 # Exercise the full single-account suite on every permitted single-account build.
 foreach ($name in @($cases.Keys)) {
     if ($name -like 'rc44*') {
-        foreach ($prefix in 'rc45','rc46','rc47','rc48','rc49','rc50','rc51','rc52','rc53','rc54','rc55','rc56','rc57') { $cases.Add(($prefix + $name.Substring(4)), $cases[$name]) }
+        foreach ($prefix in 'rc45','rc46','rc47','rc48','rc49','rc50','rc51','rc52','rc53','rc54','rc55','rc56','rc57','rc58') { $cases.Add(($prefix + $name.Substring(4)), $cases[$name]) }
     }
 }
 $cases.Add('rc45WrongCommit', { $fixture.health.build.source_commit='10d063e6c07b7d2975f681fd6fb65cdf7e032c60' })
@@ -494,26 +559,34 @@ $cases.Add('rc57CommitArray', { $fixture.health.build.source_commit=@($fixture.h
 $cases.Add('rc57TargetArray', { $fixture.health.build.target=@($fixture.health.build.target,'another') })
 $cases.Add('rc57WrongCore', { $fixture.health.build.strategy_core_sha256='0'*64 })
 $cases.Add('rc57CoreArray', { $fixture.health.build.strategy_core_sha256=@($fixture.health.build.strategy_core_sha256,'another') })
+$cases.Add('rc58WrongCommit', { $fixture.health.build.source_commit='06985d9a2ad18d18709af029d08ec3dacefc77b7' })
+$cases.Add('rc58CommitArray', { $fixture.health.build.source_commit=@($fixture.health.build.source_commit,'another') })
+$cases.Add('rc58TargetArray', { $fixture.health.build.target=@($fixture.health.build.target,'another') })
+$cases.Add('rc58WrongCore', { $fixture.health.build.strategy_core_sha256='0'*64 })
+$cases.Add('rc58CoreArray', { $fixture.health.build.strategy_core_sha256=@($fixture.health.build.strategy_core_sha256,'another') })
 foreach ($scenario in $cases.Keys) {
-    $singleFixture=$scenario -match '^rc(?:4[4-9]|5[0-7])'
-    $script:round=0; $script:reads=0; $script:polled=0; $script:ledgerReads=0
+    $singleFixture=$scenario -match '^rc(?:4[4-9]|5[0-8])'
+    $script:round=0; $script:reads=0; $script:polled=0; $script:ledgerReads=0; $script:questions=0
     $fixture=New-Fixture
     $view=$fixture.replies[2].data.view
     $state=$view.snapshot
     & $cases[$scenario]
-    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded','rc44Clean','rc44Flat','rc44CatalogReordered','rc45Clean','rc45Flat','rc45CatalogReordered','rc46Clean','rc46Flat','rc46CatalogReordered','rc47Clean','rc47Flat','rc47CatalogReordered','rc48Clean','rc48Flat','rc48CatalogReordered','rc49Clean','rc49Flat','rc49CatalogReordered','rc50Clean','rc50Flat','rc50CatalogReordered','rc51Clean','rc51Flat','rc51CatalogReordered','rc52Clean','rc52Flat','rc52CatalogReordered','rc53Clean','rc53Flat','rc53CatalogReordered','rc54Clean','rc54Flat','rc54CatalogReordered','rc55Clean','rc55Flat','rc55CatalogReordered','rc56Clean','rc56Flat','rc56CatalogReordered','rc57Clean','rc57Flat','rc57CatalogReordered'
+    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded','rc44Clean','rc44Flat','rc44CatalogReordered','rc45Clean','rc45Flat','rc45CatalogReordered','rc46Clean','rc46Flat','rc46CatalogReordered','rc47Clean','rc47Flat','rc47CatalogReordered','rc48Clean','rc48Flat','rc48CatalogReordered','rc49Clean','rc49Flat','rc49CatalogReordered','rc50Clean','rc50Flat','rc50CatalogReordered','rc51Clean','rc51Flat','rc51CatalogReordered','rc52Clean','rc52Flat','rc52CatalogReordered','rc53Clean','rc53Flat','rc53CatalogReordered','rc54Clean','rc54Flat','rc54CatalogReordered','rc55Clean','rc55Flat','rc55CatalogReordered','rc56Clean','rc56Flat','rc56CatalogReordered','rc57Clean','rc57Flat','rc57CatalogReordered','rc58Clean','rc58Flat','rc58CatalogReordered','rc58Parallel'
     try { $out=Invoke-CpaUpgradeCheck 6>$null } catch {
         if ($pass) { Write-Host "$scenario $script:CpaPhase $script:CpaBlocker"; throw }
+        if ($scenario -like 'rc58ParallelWal*' -and $script:ledgerReads -ne 1) { throw "Missed suspended check for $scenario" }
+        if ($scenario -like 'rc58Parallel*' -and $scenario -notlike 'rc58ParallelWal*' -and $script:polled) { throw "Reached suspension too early in $scenario" }
         if ($scenario -in 'rc38Mixed','rc38NoThreads','rc38OtherProcess','rc38NoDeferred','rc38FirstActive','rc38Unknown','rc38Policy','rc38Build' -and $script:ledgerReads) {
             throw "Reached suspended ledger read too early in $scenario"
         }
         continue
     }
-    $suspended=$scenario -eq 'rc38Tail'
+    $suspended=$scenario -in 'rc38Tail','rc58Parallel'
     $expectedCount=if ($singleFixture) { 1 } else { 3 }
     $expectedLoaded=if ($scenario -eq 'rc43RetiredDormant' -or $singleFixture) { 1 } elseif ($scenario -eq 'rc43AllLoaded') { 3 } else { 2 }
-    if (!$pass -or $out.Count -ne $expectedCount -or $out.Loaded -ne $expectedLoaded -or $out.TailCount -ne [int]($scenario -in 'tail','tail37','rc38Tail') -or
-        $out.Suspended -ne $suspended -or $script:ledgerReads -ne (2*[int]$suspended) -or ($script:polled -gt 0) -ne $suspended -or
+    if (!$pass -or $out.Count -ne $expectedCount -or $out.Loaded -ne $expectedLoaded -or $out.TailCount -ne [int]($scenario -in 'tail','tail37','rc38Tail','rc58Parallel') -or
+        $out.Suspended -ne $suspended -or $script:ledgerReads -ne ($expectedLoaded*[int]$suspended) -or ($script:polled -gt 0) -ne $suspended -or
+        $script:questions -ne [int]($scenario -eq 'rc58Parallel') -or
         ($out | ConvertTo-Json) -match 'synthetic-private') { throw "Unexpected handoff result in $scenario" }
 }
 Write-Output "$($cases.Count) offline upgrade checks passed."

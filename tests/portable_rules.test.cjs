@@ -18,6 +18,9 @@ test('minimum recovery progress uses confirmed fills and yields to emergency con
   assert.match(element('summary').textContent,/正在配平/);
   assert.match(element('control-status').textContent,/原差额 0\.007 份.*补入 0 份.*临时补单.*不会重发/);
   s.deferred_rules_recovery=false;
+  m.lighter=true;
+  assert.match(ctx.controlStateText(s),/Lighter 原差额/);
+  delete m.lighter;
   m.current={units:150,reduce_only:true};m.added_units=80;m.exited_units=30;
   assert.match(ctx.controlStateText(s),/补入 0\.008 份.*已平 0\.003 份.*合并平仓.*不会重发/);
   m.current=null;s.status='needs_attention';s.reason='剩余金额不足';

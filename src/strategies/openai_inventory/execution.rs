@@ -22,7 +22,7 @@ pub(super) const REPAIR_RETRY_DELAY_MS: u64 = 3_000;
 pub const RECOVERY_INITIAL_SLIPPAGE_BPS: u32 = 2;
 pub const RECOVERY_MAX_SLIPPAGE_BPS: u32 = 5;
 /// Read-only capability used to verify that a user-requested reload took effect.
-pub const RESIDUAL_RECOVERY_VERSION: u32 = 6;
+pub const RESIDUAL_RECOVERY_VERSION: u32 = 7;
 pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
     let legacy = InventoryConfig::default();
     let config = config.unwrap_or(&legacy);
@@ -33,6 +33,7 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "openai_trailing_exit":{"dispatch":"parallel_ioc","repair":"verified_position_gap_only"},
         "close_alignment":"remaining_original_close_budget",
         "minimum_order_failure":"verified_single_topup_then_reduce",
+        "lighter_parallel_close":"order_vwap_single_topup_then_reduce",
         "entry_guard_bps":if dynamic_entry(config) { (1..=ENTRY_MAX_BPS).map(Decimal::from).collect::<Vec<_>>() }
             else { vec![config.entry_slippage()] },
         "profit_guard_bps":strategy::profit_guard_steps(config),

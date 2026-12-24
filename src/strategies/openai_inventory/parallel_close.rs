@@ -67,10 +67,14 @@ fn receipt(s: &mut Snapshot, slot: usize, r: &OrderRequest, reply: OrderResult) 
         ensure!(s.fills.values().filter(|f| f.order_id == r.id).all(|f| reply.fills.contains(f)),
             "terminal history omits a prior fill");
     }
-    for f in &reply.fills {
-        ensure!(f.units > 0 && f.units <= r.units && f.units % s.config.market.venue_step(r.venue) == 0
-            && f.price > Decimal::ZERO && if r.side == Side::Buy { f.price <= r.limit } else { f.price >= r.limit },
-            "invalid parallel close receipt");
+    if r.venue == Venue::Lighter {
+        lighter_vwap::verify(s, r, &reply.fills)?;
+    } else {
+        for f in &reply.fills {
+            ensure!(f.units > 0 && f.units <= r.units && f.units % s.config.market.venue_step(r.venue) == 0
+                && f.price > Decimal::ZERO && if r.side == Side::Buy { f.price <= r.limit } else { f.price >= r.limit },
+                "invalid parallel close receipt");
+        }
     }
     let terminal = reply.terminal;
     let refused = terminal && reply.fills.is_empty() && minimum_order_failure(&reply.reason);
@@ -262,7 +266,9 @@ pub(crate) async fn advance(s: &mut Snapshot, db: &mut Store, workers: &[Account
     let (slot, r) = match reduction(&next,books,checked,gap) {
         Ok(pair) => pair,
         Err(e) => {
-            if gap > 0 && gap % s.config.common_step() == 0 && e.to_string() == minimum_close::WAIT
+            let minimum = (gap > 0 && gap % s.config.common_step() == 0 && e.to_string() == minimum_close::WAIT)
+                || (gap < 0 && s.config.market.is_openai() && e.to_string() == MINIMUM_CLOSE_HALT);
+            if minimum
                 && minimum_recovery::adopt_parallel(&mut next,books,checked)? {
                 return save(s,db,next,checked,"parallel_minimum_reserved");
             }

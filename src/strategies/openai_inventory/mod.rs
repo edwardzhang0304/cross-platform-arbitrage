@@ -12,6 +12,9 @@ pub mod entry_mean;
 pub mod entry_margin;
 pub mod entry_availability;
 pub mod accounting;
+mod lighter_vwap;
+#[cfg(test)]
+mod lighter_vwap_tests;
 pub mod alerts;
 pub mod liquidation;
 pub mod execution;

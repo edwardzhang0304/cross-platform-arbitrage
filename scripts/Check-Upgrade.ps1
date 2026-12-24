@@ -7,8 +7,8 @@ function Assert-CpaCheck([bool]$Valid,[string]$Message) {
     if (!$Valid) { $script:CpaBlocker=$Message; throw 'Upgrade check failed' }
 }
 function Test-CpaInteger($Value) { return ($Value -is [int] -or $Value -is [long]) }
-function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57') }
-function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57') }
+function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58') }
+function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58') }
 function Read-CpaLocal([string]$Route) {
     $req=[Net.HttpWebRequest]::Create("http://127.0.0.1:$Port$Route")
     $req.Method='GET'; $req.Proxy=$null; $req.AllowAutoRedirect=$false
@@ -97,8 +97,8 @@ public static class CpaDormantLedger {
     return ([CpaDormantLedger]::Read($path) | ConvertFrom-Json)
 }
 
-# rc38 persists attempt_started in SQLite before dispatch. The HTTP snapshot
-# can lag this commit. While all old threads are suspended, read through the
+# rc38 and rc58 persist order intents in SQLite before dispatch. The HTTP
+# snapshot can lag this commit. While all old threads are suspended, read through the
 # existing WAL, never immutable=1 or just the main file. Reject a suspension
 # mid-write, mid-checkpoint or mid-recovery (SQLite WAL-index locks 120..122).
 function Read-CpaSuspendedState([string]$Root,[string]$Id) {
@@ -192,6 +192,78 @@ function Test-CpaTail($State,$Lots,[long]$Total,[long]$Step,[int]$Sign) {
     return $p.id
 }
 
+# rc58 could reject an entire partial market fill on a single price. Only
+# hand off a stopped lookup-only parallel close, never a live repair. The
+# operator's final fill check authorizes a handoff only. rc59 must still
+# recover the exchange receipts by ID before it can change the ledger.
+function Test-CpaParallelTail($s,$Lots,[long]$Total,[int]$Sign) {
+    $bad='无法确认原平仓已进入只查单状态。请保留旧后台，核对诊断。'
+    $p=$s.pending
+    Assert-CpaCheck ($s.status -ceq 'needs_attention' -and
+        $s.reason -ceq '平仓回报待核对，仅查原单，不重复发单。Lighter: invalid parallel close receipt' -and
+        $s.config.auto_neutralize -is [bool] -and $s.config.auto_neutralize -and
+        $p.action -ceq 'close' -and $p.first_venue -ceq 'lighter' -and
+        $p.id -ceq "openai-$($s.instance_id)-$($s.sequence)" -and
+        ($null -eq $s.closed_lot_allocations -or $null -eq $s.closed_lot_allocations.PSObject.Properties[$p.id]) -and
+        (Test-CpaInteger $p.parallel_close.observed_ms) -and $null -eq $p.parallel_close.rejected_minimum -and
+        (Test-CpaInteger $p.repair_retry_after_ms) -and $p.repair_retry_after_ms -eq $p.parallel_close.observed_ms+3000 -and
+        $null -eq $p.minimum_recovery -and $null -eq $p.entry_hedge_retry -and $null -eq $p.repair -and
+        $null -eq $p.align_close -and $null -eq $p.unwind_hedge -and $null -eq $s.recovery_after_ms) $bad
+    foreach ($flag in 'failed','first_terminal','repair_terminal','align_close_terminal','unwind_hedge_terminal') {
+        Assert-CpaCheck ($p.$flag -is [bool] -and !$p.$flag) $bad
+    }
+    foreach ($field in 'first_filled','repair_filled','align_close_filled','unwind_hedge_filled','repair_attempt','recovery_slippage_bps') {
+        Assert-CpaCheck ((Test-CpaInteger $p.$field) -and $p.$field -eq 0) $bad
+    }
+    $qty=$p.requested_units
+    Assert-CpaCheck ((Test-CpaInteger $qty) -and $qty -gt 0 -and $qty -lt $Total -and $qty % 10 -eq 0 -and
+        $p.hedge_terminal -is [bool] -and $p.hedge_terminal -and (Test-CpaInteger $p.hedge_filled) -and $p.hedge_filled -eq $qty -and
+        $p.close_allocations -is [array] -and $p.close_allocations.Count -eq 1 -and
+        $Lots.ContainsKey($p.close_lot_id) -and $p.close_allocations[0].lot_id -ceq $p.close_lot_id -and
+        (Test-CpaInteger $p.close_allocations[0].units) -and $p.close_allocations[0].units -eq $qty -and
+        $Lots[$p.close_lot_id].units -ge $qty -and $s.positions[0].units -eq $Sign*$Total -and
+        $s.positions[1].units -eq -$Sign*($Total-$qty) -and $p.first_value -cmatch '^0(\.0+)?\z' -and
+        $p.hedge_value -cmatch '^[0-9]+(\.[0-9]+)?\z') $bad
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $buy=if ($Sign -lt 0) { 'first' } else { 'hedge' }
+    foreach ($name in 'first','hedge') {
+        $r=$p.$name
+        $venue=if ($name -eq 'first') { 'lighter' } else { 'entropy' }
+        $side=if ($name -eq $buy) { 'buy' } else { 'sell' }
+        Assert-CpaCheck ($r.id -ceq "$($p.id)-v2-$name" -and $r.venue -ceq $venue -and $r.side -ceq $side -and
+            $r.reduce_only -is [bool] -and $r.reduce_only -and (Test-CpaInteger $r.units) -and $r.units -eq $qty -and
+            $r.limit -cmatch '^[0-9]+(\.[0-9]+)?\z' -and [decimal]$r.limit -gt 0 -and
+            (Test-CpaInteger $r.created_ms) -and $r.created_ms -gt 0 -and $r.created_ms -eq $p.first.created_ms -and
+            (Test-CpaInteger $r.expires_ms) -and $r.expires_ms -gt $r.created_ms -and $r.expires_ms -lt $now) $bad
+    }
+    Assert-CpaCheck ((Test-CpaInteger $p.first.signed_expires_ms) -and $p.first.signed_expires_ms -eq $p.first.created_ms+599000 -and
+        $null -eq $p.hedge.signed_expires_ms -and $p.parallel_close.observed_ms -gt $p.first.signed_expires_ms -and
+        $p.parallel_close.observed_ms -le $now) '请等待原单签名到期且旧程序再次查单后再检查。'
+    $actual=0L; $value=[decimal]0
+    foreach ($property in $s.fills.PSObject.Properties) {
+        $f=$property.Value
+        if ($f.order_id -ceq $p.id -or ($f.order_id -is [string] -and $f.order_id.StartsWith("$($p.id)-v2-"))) {
+            Assert-CpaCheck ($f.order_id -ceq $p.hedge.id -and $f.venue -ceq 'entropy' -and $f.side -ceq $p.hedge.side -and
+                (Test-CpaInteger $f.units) -and $f.units -gt 0 -and $f.units % 10 -eq 0 -and
+                $f.price -cmatch '^[0-9]+(\.[0-9]+)?\z' -and [decimal]$f.price -gt 0) $bad
+            $actual+=$f.units
+            $value+=[decimal]::Parse([string]$f.price,[cultureinfo]::InvariantCulture)*$f.units
+        }
+    }
+    Assert-CpaCheck ($actual -eq $qty -and $value -eq [decimal]::Parse([string]$p.hedge_value,[cultureinfo]::InvariantCulture)) $bad
+    return $p.id
+}
+
+function Confirm-CpaFinalFill($Pending,[long]$Units) {
+    $at=[DateTimeOffset]::FromUnixTimeMilliseconds($Pending.first.created_ms).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+    $amount=([decimal]$Pending.requested_units/10000).ToString('0.0000',[cultureinfo]::InvariantCulture)
+    Write-Host "请核对两平台 OPENAI 订单历史。本机时间约 $at，每边委托 $amount 份。"
+    Write-Host '仅当 Entropy 全部成交、Lighter 部分成交后已取消、两边均无挂单且未另行交易时继续。'
+    $typed=Read-Host '请输入 Lighter 原单最终已成交份数（小数点用 .），不确定请直接按回车取消'
+    Assert-CpaCheck ($typed -cmatch '^[0-9]+\.[0-9]{1,4}\z' -and
+        [decimal]::Parse($typed,[cultureinfo]::InvariantCulture)*10000 -eq $Units) '输入与平台持仓变化不一致或已取消。'
+}
+
 function Get-CpaEvidence($Profile,$Reply,[string]$Root,[string]$Version,[long]$At) {
     $d=$Reply.data; $view=$d.view
     Assert-CpaCheck ($Reply.ok -is [bool] -and $Reply.ok -and $d.live_build -is [bool] -and $d.live_build -and
@@ -213,6 +285,10 @@ function Get-CpaEvidence($Profile,$Reply,[string]$Root,[string]$Version,[long]$A
         if ($null -eq $s -and !$d.configured -and $d.vault_exists -is [bool] -and !$d.vault_exists -and $null -eq $d.startup_failure) { return [pscustomobject]@{Key='unused';Tail=$false;Loaded=$false} }
     }
     $proof=Get-CpaLedgerProof $Profile $s $Version ($null -ne $view) $view $At
+    if ($Version -ceq '0.2.0-rc.58' -and $proof.Tail) {
+        Assert-CpaCheck ($d.residual_recovery_version -eq 6 -and $d.recovery_policy.unknown_order_action -ceq 'lookup_only' -and
+            $d.recovery_policy.openai_trailing_exit.dispatch -ceq 'parallel_ioc' -and $view.order_lookup_note -ceq '') 'rc58 订单核对策略无法确认。'
+    }
     if ($Version -ceq '0.2.0-rc.38' -and $proof.Tail) {
         Assert-CpaCheck ($d.residual_recovery_version -eq 5 -and
             $d.recovery_policy.minimum_order_failure -ceq 'wait_for_legal_verified_close' -and
@@ -250,6 +326,8 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
             (Test-CpaInteger $lot.units) -and $lot.units -gt 0 -and $lot.units % $step -eq 0) '持仓组数量异常。'
         $lots[$lot.id]=$lot; $total+=$lot.units
     }
+    $parallel=($Version -ceq '0.2.0-rc.58' -and $Loaded -and $null -ne $s.pending)
+    $partial=0L
     $times=@()
     foreach ($i in 0,1) {
         Assert-CpaCheck (Test-CpaInteger $s.positions[$i].units) '持仓数据缺失。'
@@ -260,7 +338,13 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
         Assert-CpaCheck ($view.accounts -is [array] -and $view.accounts.Count -eq 2 -and
             $a.venue -ceq $venue -and ![string]::IsNullOrWhiteSpace($alias) -and $a.account -ceq $alias -and
             $a.authenticated -is [bool] -and $a.authenticated -and (Test-CpaInteger $a.open_orders) -and $a.open_orders -eq 0 -and
-            (Test-CpaInteger $a.position_units) -and $a.position_units -eq $s.positions[$i].units) '平台未认证、存在挂单或实际持仓与原账本不一致。'
+            (Test-CpaInteger $a.position_units)) '平台未认证、存在挂单或实际持仓缺失。'
+        if ($parallel -and $i -eq 0) {
+            $partial=$sign*($s.positions[0].units-$a.position_units)
+            Assert-CpaCheck ($partial -gt 0 -and $partial -lt $s.pending.requested_units) 'Lighter 持仓变化与原平仓委托不符。'
+        } else {
+            Assert-CpaCheck ($a.position_units -eq $s.positions[$i].units) '实际持仓与原账本不一致。'
+        }
         Assert-CpaCheck ((Test-CpaInteger $cfg.account_max_age_ms) -and $cfg.account_max_age_ms -gt 0 -and $cfg.account_max_age_ms -le 3000 -and
             (Test-CpaInteger $a.observed_ms) -and $a.observed_ms -le $At -and ($At-$a.observed_ms) -le $cfg.account_max_age_ms) '平台持仓核对已过期，请检查网络后重试。'
         $times+=$a.observed_ms
@@ -285,7 +369,12 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
         }
     }
     $tail=$null -ne $s.pending
-    if ($tail) {
+    if ($parallel) {
+        $op=Test-CpaParallelTail $s $lots $total $sign
+        foreach ($time in $times) {
+            Assert-CpaCheck ($time -gt $s.pending.first.signed_expires_ms) '需先获得旧单签名到期后的两平台最新持仓。'
+        }
+    } elseif ($tail) {
         Assert-CpaCheck (!$singleHost) "$Version 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。"
         Assert-CpaCheck ($Version -cne '0.2.0-rc.43') 'rc43 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
         Assert-CpaCheck ($Version -cne '0.2.0-rc.42') 'rc42 仍有未完成的订单，请保留旧后台，待订单核对结束并停止后重新检查。'
@@ -303,11 +392,18 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
     }
     # HTTP sorts object keys; the SQLite serializer preserves Rust field order.
     # Compare a common projection, excluding chart samples and funding refreshes.
+    # The rc58 lookup time and retry deadline move on every read-only poll.
+    # Pin the operation, actual orders, allocations, fills and attempt state.
+    $retry=if (!$parallel) { $s.pending.repair_retry_after_ms }
     $key=@($Profile.market,$capital,$cfg.lighter_account,$cfg.entropy_account,$cfg.lighter_address,
         $cfg.entropy_address,$cfg.lighter_account_index,$s.instance_id,$s.sequence,$sign,$total,
         $s.positions[0].units,$s.positions[1].units,$s.emergency_exit.id,$s.emergency_exit.completed_ms,
-        $s.deferred_rules_recovery,$op,$s.pending.close_lot_id,$s.pending.repair_retry_after_ms,
+        $s.deferred_rules_recovery,$op,$s.pending.close_lot_id,$retry,
         $s.pending.recovery_wait_reason,$s.pending.recovery_slippage_bps)
+    if ($parallel) {
+        $key+=@($s.pending.requested_units,$s.pending.created_ms,$s.pending.level,$s.pending.profit_slippage_bps,
+            $s.pending.hedge_value,$s.pending.first.arrival_mid,$s.pending.hedge.arrival_mid)
+    }
     foreach ($lot in $s.lots) { $key+=@($lot.id,$lot.level,$lot.units) }
     if ($tail) {
         foreach ($request in $s.pending.first,$s.pending.hedge,$s.pending.repair) {
@@ -318,7 +414,7 @@ function Get-CpaLedgerProof($Profile,$s,[string]$Version,[bool]$Loaded,$view,[lo
     $digest=[Security.Cryptography.SHA256]::Create()
     try { $stamp=[BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes(($key | ConvertTo-Json -Compress)))) }
     finally { $digest.Dispose() }
-    return [pscustomobject]@{Key=$stamp;Tail=$tail;Loaded=$Loaded;Times=$times}
+    return [pscustomobject]@{Key=$stamp;Tail=$tail;Loaded=$Loaded;Times=$times;Partial=$partial}
 }
 
 function Assert-CpaSameWorker($Worker) {
@@ -334,11 +430,10 @@ function Read-CpaCatalog([string]$Root) {
     return ([IO.File]::ReadAllText($file,[Text.Encoding]::UTF8) | ConvertFrom-Json)
 }
 
-function Assert-CpaSingleSource([string]$Root,$Health) {
+function Assert-CpaSingleSource([string]$Root,$Health,$Saved=(Read-CpaCatalog $Root)) {
     # The copied on-disk catalog must select exactly the same non-legacy ID as
     # the running server. Labels, positions, or catalog order alone never select it.
     $bad='无法确认原 OPENAI 账号2。请检查旧目录里是否有原始三账户清单及唯一的 50U OPENAI 追加账户。'
-    $saved=Read-CpaCatalog $Root
     Assert-CpaCheck ($saved.schema -eq 1 -and $saved.profiles -is [array] -and $saved.profiles.Count -eq 3) $bad
     if (Test-CpaSingleHost $Health.version) {
         # Only the retained account is exposed. Both retired IDs remain on disk.
@@ -367,7 +462,7 @@ function Assert-CpaSingleSource([string]$Root,$Health) {
 function Confirm-CpaSuspendedHandoff($Worker,$Health,[string]$Root,$Prior) {
     $script:CpaPhase='挂起复核'
     $script:CpaBlocker='未能确认旧后台已保持挂起。'
-    Write-Host 'rc38 仍可能自动发送减仓单。请在 90 秒内仅挂起下列旧后台，勿结束进程。'
+    Write-Host '旧后台仍在处理旧单。请在 90 秒内仅挂起下列旧后台，勿结束进程。'
     Write-Host "PID $($Worker.Pid)   $($Worker.Path)"
     Write-Host '资源监视器 → CPU → 右键对应 PID → 挂起进程。保留本窗口，等候复核。'
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -380,7 +475,9 @@ function Confirm-CpaSuspendedHandoff($Worker,$Health,[string]$Root,$Prior) {
     Assert-CpaSameWorker $Worker
     $script:CpaBlocker='挂起前后账户清单发生变化或无法读取。'
     $catalog=Read-CpaCatalog $Root
-    if ($null -eq $catalog) {
+    if (Test-CpaSingleHost $Health.version) {
+        Assert-CpaSingleSource $Root $Health $catalog
+    } elseif ($null -eq $catalog) {
         # Older installations without a catalog contain only the two built-in profiles.
         Assert-CpaCheck ($Health.profiles.Count -eq 2) $script:CpaBlocker
     } else {
@@ -420,9 +517,16 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc57 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc58 的正式 Windows 实盘包。'
         $singleHost=Test-CpaSingleHost $health.version
+        if ($health.version -ceq '0.2.0-rc.58') {
+            Assert-CpaCheck ($health.build.source_commit -is [string] -and
+                $health.build.source_commit -ceq '1451a2bf2b5acb80d9c82a80426012be35663886' -and
+                $health.build.strategy_core_sha256 -is [string] -and
+                $health.build.strategy_core_sha256 -ceq 'a842643f0d1e317a623f9c8daef69e3d16f55baf4fff799364afef859661f433' -and
+                $health.build.target -is [string] -and $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc58 原版 Windows 构建。'
+        }
         if ($health.version -ceq '0.2.0-rc.57') {
             Assert-CpaCheck ($health.build.source_commit -is [string] -and
                 $health.build.source_commit -ceq '06985d9a2ad18d18709af029d08ec3dacefc77b7' -and
@@ -553,9 +657,13 @@ function Invoke-CpaUpgradeCheck {
             $proof=Get-CpaEvidence $item $reply $root $health.version ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
             if ($proof.Loaded) { $loaded++ }
             if ($proof.Tail) { $tails++ }
-            if ($scan -eq 1) { $prior[$id]=$proof } else {
+            if ($scan -eq 1) {
+                if ($proof.Partial -gt 0) { Confirm-CpaFinalFill $reply.data.view.snapshot.pending $proof.Partial }
+                $prior[$id]=$proof
+            } else {
                 $old=$prior[$id]
-                Assert-CpaCheck ($null -ne $old -and $old.Key -ceq $proof.Key -and $old.Loaded -eq $proof.Loaded) $changed
+                Assert-CpaCheck ($null -ne $old -and $old.Key -ceq $proof.Key -and $old.Loaded -eq $proof.Loaded -and
+                    $old.Partial -eq $proof.Partial) $changed
                 if ($proof.Loaded) {
                     Assert-CpaCheck ($old.Times[0] -lt $proof.Times[0] -and $old.Times[1] -lt $proof.Times[1]) '两平台的账户数据未全部更新，请检查网络后重试。'
                 }
@@ -566,7 +674,7 @@ function Invoke-CpaUpgradeCheck {
         Assert-CpaCheck ($loaded -gt 0 -and $tails -le 1) '没有已加载账户或有多个待处理账户，不能确认交接。'
     }
     Assert-CpaSameWorker $worker
-    $frozen=$tails -eq 1 -and $health.version -ceq '0.2.0-rc.38'
+    $frozen=$tails -eq 1 -and $health.version -cin @('0.2.0-rc.38','0.2.0-rc.58')
     if ($frozen) { Confirm-CpaSuspendedHandoff $worker $health $root $prior }
     return [pscustomobject]@{TailCount=$tails; Loaded=$loaded; Count=$seen.Count; Pid=$worker.Pid; Path=$worker.Path; Version=$health.version;Suspended=$frozen}
 }

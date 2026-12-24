@@ -19,22 +19,35 @@ pub struct LookupEvidence {
     pub market: MarketPair,
     pub position_units: i64,
     pub known_fills: Vec<Fill>,
-    /// Only a journaled, unresolved normal parallel reduction may use the
-    /// non-flat RH absence proof. Bind that opt-in to the ledger's account.
+    /// Only a journaled, unresolved normal parallel close or its current
+    /// minimum-size recovery may use the non-flat RH absence proof.
     pub parallel_lighter_account: Option<i64>,
 }
 impl LookupEvidence {
     pub fn from_snapshot(s: &Snapshot, r: &OrderRequest) -> Self {
-        let parallel = r.venue == Venue::Lighter && r.reduce_only && !emergency_exit::active(s)
+        let parallel = r.venue == Venue::Lighter && !emergency_exit::active(s)
             && s.liquidation_protection.is_none() && s.live_orphan.is_none()
             && s.pending.as_ref().is_some_and(|op| {
                 let same = |saved: &OrderRequest| saved.id == r.id && saved.venue == r.venue
-                    && saved.reduce_only && saved.side == r.side && saved.units == r.units
+                    && saved.reduce_only == r.reduce_only && saved.side == r.side && saved.units == r.units
                     && saved.limit == r.limit && saved.created_ms == r.created_ms
                     && saved.expires_ms == r.expires_ms && saved.signed_expires_ms == r.signed_expires_ms;
-                op.parallel_close.is_some() && op.action == Action::Close
-                    && op.minimum_recovery.is_none() && op.first_venue == Venue::Lighter
-                    && r.side == s.direction.side(Venue::Lighter, Action::Close)
+                if op.parallel_close.is_none() || op.action != Action::Close
+                    || op.first_venue != Venue::Lighter || op.id.is_empty() { return false; }
+                if let Some(m) = &op.minimum_recovery {
+                    let (suffix, n, action) = if r.reduce_only {
+                        ("exit", m.exit_attempts, Action::Close)
+                    } else {
+                        ("add", m.add_attempts, Action::Open)
+                    };
+                    return m.lighter && m.original_units > 0 && op.first_terminal && op.hedge_terminal
+                        && op.align_close.is_none() && op.repair.is_none() && n > 0
+                        && (r.reduce_only || (m.added_units == 0 && m.exited_units == 0))
+                        && r.side == s.direction.side(Venue::Lighter, action)
+                        && r.id == format!("{}-v2-min-{suffix}-{n}", op.id)
+                        && m.current.as_ref().is_some_and(same);
+                }
+                r.reduce_only && r.side == s.direction.side(Venue::Lighter, Action::Close)
                     && ((!op.first_terminal && op.first.as_ref().is_some_and(same)
                             && r.id == format!("{}-v2-first", op.id))
                         || (op.first_terminal && op.hedge_terminal && !op.align_close_terminal
@@ -69,6 +82,11 @@ pub trait VenueBackend: Send + 'static {
         Box::pin(async { Ok(vec![]) })
     }
     fn submit(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult>;
+    /// Preserve the exact reconciled inventory across the worker queue.
+    /// Adapters with a second pre-sign position read compare it before dispatch.
+    fn submit_checked(&mut self, r: OrderRequest, _expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
+        self.submit(r)
+    }
     fn lookup(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult>;
     fn lookup_reconciled(&mut self, r: OrderRequest, _evidence: LookupEvidence) -> BoxFuture<'_, OrderResult> {
         self.lookup(r)
@@ -80,7 +98,7 @@ pub trait VenueBackend: Send + 'static {
 }
 enum Message {
     Liquidations(oneshot::Sender<Result<Vec<Fill>>>),
-    Submit(OrderRequest, oneshot::Sender<Result<OrderResult>>),
+    Submit(OrderRequest, Option<i64>, oneshot::Sender<Result<OrderResult>>),
     Lookup(OrderRequest, Option<LookupEvidence>, oneshot::Sender<Result<OrderResult>>),
     Funding(u64, u64, oneshot::Sender<Result<Vec<Funding>>>),
     Account(bool, oneshot::Sender<Result<AccountEvidence>>),
@@ -135,7 +153,7 @@ impl AccountWorker {
                     Message::Liquidations(reply) => {
                         let _=reply.send(label_request(venue,"liquidation lookup",bounded(backend.liquidations(),3000,lease.clone()).await));
                     }
-                    Message::Submit(r, reply) => {
+                    Message::Submit(r, expected, reply) => {
                         let now = replay_clock.as_ref().map_or_else(crate::domain::now_ms,
                             |c|c.load(std::sync::atomic::Ordering::SeqCst));
                         let result = if r.venue != venue
@@ -148,7 +166,7 @@ impl AccountWorker {
                             ))
                         } else {
                             let deadline = r.expires_ms.saturating_sub(now).min(10_000).max(1);
-                            bounded(backend.submit(r), deadline, lease.clone()).await
+                            bounded(backend.submit_checked(r, expected), deadline, lease.clone()).await
                         };
                         let _ = reply.send(label_request(venue,"submit",result));
                     }
@@ -205,9 +223,12 @@ impl AccountWorker {
             |c| c.load(std::sync::atomic::Ordering::SeqCst))
     }
     pub(crate) async fn submit(&self, r: OrderRequest) -> Result<OrderResult> {
+        self.submit_checked(r, None).await
+    }
+    pub(super) async fn submit_checked(&self, r: OrderRequest, expected: Option<i64>) -> Result<OrderResult> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .try_send(Message::Submit(r, tx))
+            .try_send(Message::Submit(r, expected, tx))
             .context("account worker unavailable or full")?;
         rx.await.context("account worker stopped")?
     }
@@ -607,6 +628,9 @@ impl VenueBackend for GuardedBackend {
     }
     fn submit(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
         self.inner.submit(r)
+    }
+    fn submit_checked(&mut self, r: OrderRequest, expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
+        self.inner.submit_checked(r, expected)
     }
     fn lookup(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
         self.inner.lookup(r)

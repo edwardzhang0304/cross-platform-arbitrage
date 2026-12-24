@@ -4,6 +4,8 @@
 
 源码仓库：[edwardzhang0304/cross-platform-arbitrage](https://github.com/edwardzhang0304/cross-platform-arbitrage)。原仓库名为 `openai-paired-trader`。
 
+rc.59 按同一笔 Lighter 市价单的成交数量加权均价核对价格，支持接续正常平仓时低于最低下单金额的 Lighter 差额。**加载原账本后即可能自动发出真实配平订单。** [从 rc.58 复制 data 升级](docs/rc59升级步骤.txt)，包内文件为「rc59升级说明.txt」。
+
 rc.58 增加回落加仓诊断，交易规则和监控页面保持不变。[从 rc.57 复制 data 升级](docs/rc58升级步骤.txt)，包内文件为「rc58升级说明.txt」。
 
 rc.57 新增独立的「回落加仓」。有持仓时，整组可成交价差创 8 小时新高后回落至少 1 U，连续确认 3 秒并通过风控后可加一组。持仓表中的「开仓」改为「首次开仓」，各类状态统一为四个字。[从 rc.56 复制 data 升级](docs/rc57升级步骤.txt)，包内文件为「rc57升级说明.txt」。
@@ -68,7 +70,7 @@ rc.26 统一控制中心、账户管理和实盘监控的毛玻璃界面与共�
 
 1. 从本仓库成功的 GitHub Actions 运行中下载 `verified-windows`，使用其中的 `Cross-Platform-Arbitrage-Windows-x64.zip`。目前只交付 Windows 包；发布前验证 Windows live/paper 的同一核心、参数和决策轨迹。
 2. **解压整个文件夹**到本机，例如 `D:\Cross-Platform-Arbitrage`。不要在压缩包内直接运行。
-3. 从 rc.57 升级时，请按 [rc.58 升级步骤](docs/rc58升级步骤.txt) 检查旧后台，正常退出并备份后复制整个 `data`。双击新目录的 `Cross-Platform-Arbitrage.exe`。
+3. 从 rc.58 升级时，请按 [rc.59 升级步骤](docs/rc59升级步骤.txt) 核对旧后台。确认旧进程已退出并备份后，复制整个 `data`，再双击新目录的 `Cross-Platform-Arbitrage.exe`。
 4. 核对账户管理中的「OPENAI 账户」和原账本。若升级后出现未配置的默认账户，先核对目录，切勿新建账本。全新安装才需要填写公开账户信息和**交易 API 私钥**。
 5. 解锁 → 只读检查 → 确认旧电脑程序已关闭 → 加载账户和账本 → 查看实盘监控 → 本人点击启动实盘策略。
 

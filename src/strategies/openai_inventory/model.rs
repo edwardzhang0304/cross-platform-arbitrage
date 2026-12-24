@@ -320,9 +320,11 @@ pub struct EntryHedgeRetry {
     pub abandoned: bool,
     pub reason: String,
 }
-/// One Entropy bridge per close. An unresolved intent always means lookup only.
+/// One venue, one temporary increase per close. Older ledgers always used Entropy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MinimumRecovery {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lighter: bool,
     pub original_units: i64,
     pub added_units: i64,
     pub exited_units: i64,
@@ -333,6 +335,12 @@ pub struct MinimumRecovery {
     pub retry_after_ms: u64,
     pub last_fill_ms: u64,
     pub reason: String,
+}
+
+impl MinimumRecovery {
+    pub(super) fn venue(&self) -> Venue {
+        if self.lighter { Venue::Lighter } else { Venue::Entropy }
+    }
 }
 
 /// Present only after both normal close intents have been journaled together.

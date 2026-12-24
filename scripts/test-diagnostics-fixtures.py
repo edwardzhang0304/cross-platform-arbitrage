@@ -150,7 +150,13 @@ for profile in profiles:
         db.executescript("CREATE TABLE notification_once(incident_key TEXT PRIMARY KEY,outbox_id TEXT,delivered_ms INTEGER); CREATE TABLE notification_outbox(id TEXT PRIMARY KEY);")
         db.execute("INSERT INTO notification_once VALUES(?,?,?)",(secret,'synthetic-notice',now))
         for seq, at, kind in [(1,start,"operation_reserved"),(2,start+1000,"order_observed"),(3,now,"reconciliation_blocked")]:
-            db.execute("INSERT INTO events VALUES(?,?,?,?)",(seq,at,kind,json.dumps(dict(status=state['status'],reason=state['reason'],pending=pending,private_key=secret,groups=7))))
+            event_pending=pending
+            if seq==3:
+                minimum=dict(original_units=30,added_units=0,exited_units=0,unexpected_secret=secret)
+                if profile['id']==extra_id:
+                    minimum['lighter']=True
+                event_pending=dict(id='synthetic-close',action='close',minimum_recovery=minimum)
+            db.execute("INSERT INTO events VALUES(?,?,?,?)",(seq,at,kind,json.dumps(dict(status=state['status'],reason=state['reason'],pending=event_pending,private_key=secret,groups=7))))
         recovery=dict(command='"confirm_rollback_recovery"',id=secret,evidence=dict(previous_rollbacks=3,unexpected_secret=secret,
             accounts=[dict(venue=v,position_units=n,open_orders=0,authenticated=True,observed_ms=now,account=secret) for v,n in [('lighter',-4900),('entropy',4900)]]))
         db.execute("INSERT INTO events VALUES(?,?,?,?)",(4,now+1,'command',json.dumps(recovery)))

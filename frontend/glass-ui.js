@@ -33,7 +33,7 @@
     if(!m)return '';
     const scale=s.config?.market==='anth'?100000:10000;
     const qty=v=>Number.isSafeInteger(v)&&v>=0?`${v/scale} 份`:'待核对';
-    const progress=`Entropy 原差额 ${qty(m.original_units)}，已临时补入 ${qty(m.added_units)}，已平 ${qty(m.exited_units)}。`;
+    const progress=`${m.lighter?'Lighter':'Entropy'} 原差额 ${qty(m.original_units)}，已临时补入 ${qty(m.added_units)}，已平 ${qty(m.exited_units)}。`;
     const reason=[s.reason,m.reason].find(t=>typeof t==='string'&&/[\u4e00-\u9fff]/.test(t));
     if(m.current){
       const order=m.current.reduce_only?(m.added_units>0?'合并平仓':'平仓单'):'临时补单';
@@ -46,7 +46,7 @@
     if(m){
       if(m.added_units>0)return '临时补单已有成交，后续只减仓。停止常规交易后仍会继续核对这笔平仓。';
       if(m.add_blocked||m.exited_units>0||s.status==='needs_attention')return '停止常规交易后仍会继续核对这笔平仓，请勿手动补单。';
-      return '只处理这笔平仓。停止常规交易后，程序仍会按需临时补足 Entropy 最低下单金额，再合并平仓。';
+      return `只处理这笔平仓。停止常规交易后，程序仍会按需临时补足 ${m.lighter?'Lighter':'Entropy'} 最低下单金额，再合并平仓。`;
     }
     if(!s?.deferred_rules_recovery||s.loss_stop||s.close_requested||s.emergency_exit&&!s.emergency_exit.completed_ms)return '';
     if(s.pending)return '仅接续旧平仓，需核对原订单、持仓、盘口深度和 Entropy 最低金额。暂不开仓或加仓。';

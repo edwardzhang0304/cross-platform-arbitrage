@@ -27,8 +27,9 @@ try {
   if (!(Invoke-WebRequest "$Base/assets/glass-ui.js").Content.Contains('accountForDisplay')) { throw 'Fresh balance rendering is missing' }
   $Status = (Invoke-RestMethod "$Base/api/openai-inventory").data
   if ($Status.vault_unlocked -or $Status.configured -or $Status.view) { throw 'Clean package contains account state' }
-  if ($Status.residual_recovery_version -ne 6) { throw 'Residual recovery version is incorrect' }
+  if ($Status.residual_recovery_version -ne 7) { throw 'Residual recovery version is incorrect' }
   $Policy=$Status.recovery_policy
+  if ($Policy.lighter_parallel_close -ne 'order_vwap_single_topup_then_reduce') { throw 'Lighter market recovery policy is missing' }
   if ($Policy.openai_trailing_exit.dispatch -ne 'parallel_ioc' -or $Policy.openai_trailing_exit.repair -ne 'verified_position_gap_only') { throw 'Parallel profit exit policy is missing' }
   if ($Policy.close_alignment -ne 'remaining_original_close_budget' -or $Policy.minimum_order_failure -ne 'verified_single_topup_then_reduce') { throw 'Minimum-size recovery policy is incorrect' }
   if ($Policy.retry_interval_ms -ne 3000 -or $Policy.initial_slippage_bps -ne 2 -or $Policy.step_slippage_bps -ne 1 -or $Policy.max_slippage_bps -ne 5 -or $Policy.unknown_order_action -ne 'lookup_only') { throw 'Recovery policy is incorrect' }
@@ -74,7 +75,7 @@ try {
   if ($PreviewReply.ok -ne $false -or $PreviewReply.data.ticket) { throw 'Unloaded account received a manual trade quote' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc58升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc59升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
@@ -87,7 +88,8 @@ try {
   if ($ReportText.Contains($Status.csrf) -or !$Report.read_only -or $Report.observations.Count -ne 3) { throw 'Diagnostic redaction or schema failed' }
   foreach ($Observation in $Report.observations) {
     if (!$Observation.available -or $Observation.loaded -or $null -ne $Observation.snapshot) { throw 'Unloaded account misreported as a position' }
-    if ($Observation.recovery_policy.max_slippage_bps -ne 5 -or $Observation.recovery_policy.retry_interval_ms -ne 3000) { throw 'Recovery policy missing from diagnostics' }
+    if ($Observation.recovery_policy.max_slippage_bps -ne 5 -or $Observation.recovery_policy.retry_interval_ms -ne 3000 -or
+        $Observation.recovery_policy.lighter_parallel_close -ne 'order_vwap_single_topup_then_reduce') { throw 'Recovery policy missing from diagnostics' }
   }
   if ($Report.health.build.source_commit -ne $Build.source_commit) { throw 'Diagnostic build identity failed' }
   $Anth = (Invoke-RestMethod "$Base/api/anth-inventory").data

@@ -38,6 +38,8 @@ try {
       throw 'Historical pending event window failed'
     }
     $Recovery=$Ledger.recent_events.events[0].manual_recovery
+    $Venue=if ($Market -eq $ExtraId) { 'lighter' } else { 'entropy' }
+    if ($Ledger.recent_events.events[1].pending.minimum_recovery.venue -cne $Venue) { throw 'Incorrect minimum recovery venue' }
     if ($Recovery.previous_rollbacks -ne 3 -or $Recovery.accounts.Count -ne 2 -or $Recovery.accounts[0].position_units -ne -4900 -or $Recovery.accounts[1].open_orders -ne 0) { throw 'Manual recovery audit evidence missing' }
     if ($Ledger.snapshot.emergency_exit.order_count -ne 1 -or $Ledger.snapshot.emergency_exit.buffered_fill_count -ne 1) { throw 'Emergency progress missing from diagnostics' }
     if ($Ledger.snapshot.emergency_exit.account_retry.Count -ne 2 -or $Ledger.snapshot.emergency_exit.prior[0].lookup_retry.attempts -ne 5 -or $Ledger.snapshot.emergency_exit.orders[0].lookup_note -notmatch 'remaining=500 expected=200 observed=200') { throw 'Order reconciliation quantities or backoff evidence missing' }
@@ -70,7 +72,7 @@ try {
     $Extra=$OnlineReport.observations | Where-Object { $_.profile_id -eq $ExtraId }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
     $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
-    if ($OnlineReport.tool_version -ne 'rc58' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    if ($OnlineReport.tool_version -ne 'rc59' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
     $Pullback=$Extra.pullback_diagnostics
     $Current=$Pullback.current
     if ($Current.peak -cne '46.01' -or $Current.high_8h -cne '46.01' -or $Current.at_ms-$Current.peak_at_ms -ne 7000 -or

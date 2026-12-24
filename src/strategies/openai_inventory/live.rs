@@ -522,6 +522,10 @@ impl LighterLive {
             if crate::domain::now_ms() > r.signed_expiry().saturating_add(30_000)
                 && active["orders"].as_array().is_some_and(|a| a.is_empty())
             {
+                // A temporary Lighter top-up or its exit may never fall back
+                // to a generic flat-account check if its journal binding is lost.
+                ensure!(!r.id.contains("-v2-min-") || parallel.is_some(),
+                    "missing journal evidence for Lighter minimum recovery");
                 let history = self
                     .client
                     .inventory_history_page(
@@ -567,9 +571,10 @@ impl LighterLive {
         let reported = order.filled_units;
         let mut fills = vec![];
         let mut cursor = None;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeMap::new();
+        let mut matched = 0i64;
         for _ in 0..32 {
-            if fills.iter().map(|f: &Fill| f.units).sum::<i64>() >= reported {
+            if matched == reported {
                 break;
             }
             let page = self
@@ -608,16 +613,13 @@ impl LighterLive {
                     .or_else(|| integer(&row["trade_id_str"]))
                     .context("missing trade id")?
                     .to_string();
-                if !seen.insert(fid.clone()) {
-                    continue;
-                }
                 let side = if ask { Side::Sell } else { Side::Buy };
                 ensure!(side == r.side, "fill side mismatch");
                 ensure!(
                     integer(&row["taker_fee"]).unwrap_or(0) == 0,
                     "unexpected RH execution fee; reconcile charged costs"
                 );
-                fills.push(Fill {
+                let fill = Fill {
                     id: fid,
                     order_id: r.id.clone(),
                     venue: Venue::Lighter,
@@ -630,7 +632,16 @@ impl LighterLive {
                             .or_else(|| row.get("transaction_time"))
                             .context("missing fill timestamp")?,
                     )?,
-                });
+                };
+                if let Some(&i) = seen.get(&fill.id) {
+                    ensure!(fills[i] == fill, "conflicting RH execution history");
+                    continue;
+                }
+                ensure!(fill.units > 0 && fill.units <= reported - matched && fill.price > Decimal::ZERO,
+                    "RH execution quantity or price inconsistent with order");
+                matched += fill.units;
+                seen.insert(fill.id.clone(), fills.len());
+                fills.push(fill);
             }
             cursor = page["next_cursor"]
                 .as_str()
@@ -640,7 +651,7 @@ impl LighterLive {
                 break;
             }
         }
-        let complete = fills.iter().map(|x| x.units).sum::<i64>() == reported;
+        let complete = matched == reported;
         Ok(OrderResult { rejection: if complete { lighter_entry_rejection(&order.observation.venue_status) } else {None}, exchange_created_ms: Some(order.created_ms),
             terminal: complete
                 && matches!(
@@ -657,6 +668,17 @@ impl LighterLive {
         })
     }
 }
+fn verify_lighter_minimum_position(r: &OrderRequest, expected: Option<i64>, actual: i64) -> Result<()> {
+    if r.id.contains("-v2-min-") || expected.is_some() {
+        let sign = if r.reduce_only { -r.side.sign() } else { r.side.sign() };
+        ensure!(r.venue == Venue::Lighter && expected == Some(actual) && actual.signum() == sign
+            && (if r.reduce_only { r.id.contains("-v2-min-exit-") && actual.unsigned_abs() > r.units as u64 }
+                else { r.id.contains("-v2-min-add-") }),
+            "Lighter position changed before minimum recovery");
+    }
+    Ok(())
+}
+
 impl VenueBackend for LighterLive {
     fn prepare(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -725,12 +747,18 @@ impl VenueBackend for LighterLive {
     }
 
     fn submit(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
+        self.submit_checked(r, None)
+    }
+    fn submit_checked(&mut self, r: OrderRequest, expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
         Box::pin(async move {
             ensure!(cfg!(feature = "openai-inventory-live"), "live gate closed");
             let a = match self.reconcile_account().await {
                 Ok(a) => a,
                 Err(e) => return Ok(rejected(e)),
             };
+            if let Err(e) = verify_lighter_minimum_position(&r,expected,a.position_units) {
+                return Ok(rejected(e));
+            }
             if !r.reduce_only {
                 if let Err(e)=entry_funding(&self.config,&a,&r) {
                     let mut result=rejected(e);result.rejection=Some(entry_margin::EntryRejection::PreflightFunding);
@@ -926,7 +954,11 @@ fn verify_parallel_lighter_absence(config: &InventoryConfig, r: &OrderRequest,
     dated: &Value, started: u64, server_ms: u64, now: u64) -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
     let market = i64::from(config.market.lighter_market_id());
-    ensure!(r.venue == Venue::Lighter && r.reduce_only && !r.id.is_empty() && r.units > 0
+    // Only the exact current, journal-bound minimum add is allowed to have
+    // the same side as the existing position. Regular entries are excluded.
+    let topup = r.id.rsplit_once("-v2-min-add-").is_some_and(|(op,n)|
+        !op.is_empty() && n.parse::<u32>().is_ok_and(|i| i > 0 && i.to_string() == n));
+    ensure!(r.venue == Venue::Lighter && r.reduce_only != topup && !r.id.is_empty() && r.units > 0
         && r.limit > Decimal::ZERO && r.created_ms > 0 && r.expires_ms >= r.created_ms
         && r.signed_expires_ms.is_some_and(|end| end == r.created_ms.saturating_add(599_000)
             && r.expires_ms <= end)
@@ -954,7 +986,9 @@ fn verify_parallel_lighter_absence(config: &InventoryConfig, r: &OrderRequest,
         if index != market { continue; }
         let size = config.units(decimal(&p["position"])?)?;
         let sign = integer(&p["sign"]).context("missing RH position sign")?;
-        ensure!(size >= r.units && sign == -r.side.sign() && size * sign == proof.position_units
+        let matches_order = if topup { size > 0 && sign == r.side.sign() }
+            else { size >= r.units && sign == -r.side.sign() };
+        ensure!(matches_order && size * sign == proof.position_units
             && integer(&p["open_order_count"]) == Some(0) && integer(&p["pending_order_count"]) == Some(0),
             "RH position or order counts disagree with ledger");
         matched += 1;
@@ -1752,6 +1786,23 @@ mod tests {
         assert!(final_risk(&config, &account, &request).is_ok());
     }
     #[test]
+    fn minimum_dispatch_refuses_flat_changed_or_unbound_positions() {
+        for (reduce, side, suffix) in [(false,Side::Sell,"add"),(true,Side::Buy,"exit")] {
+            let r=OrderRequest {
+                id:format!("synthetic-v2-min-{suffix}-1"), venue:Venue::Lighter, side, units:80,
+                limit:1500.into(), arrival_mid:None, reduce_only:reduce, created_ms:10,
+                expires_ms:5010, signed_expires_ms:Some(599010),
+            };
+            assert!(verify_lighter_minimum_position(&r,Some(-780),-780).is_ok());
+            for actual in [0,-779,-781,780] {
+                assert!(verify_lighter_minimum_position(&r,Some(-780),actual).is_err());
+            }
+            assert!(verify_lighter_minimum_position(&r,None,-780).is_err());
+            assert!(verify_lighter_minimum_position(&r,Some(0),0).is_err());
+            if reduce { assert!(verify_lighter_minimum_position(&r,Some(-80),-80).is_err()); }
+        }
+    }
+    #[test]
     fn rh_zero_transaction_time_uses_real_seconds_fallback() {
         // o1 order 939931406: exact production field shapes, no credentials.
         let raw = json!({"code":200,"orders":[{"client_order_index":939931406,"market_index":42,"status":"filled","filled_base_amount":"0.0090","remaining_base_amount":"0.0000","transaction_time":0,"updated_at":1788838838,"timestamp":1788838838,"created_at":1788838838}]});
@@ -1868,6 +1919,60 @@ mod tests {
                     &account,now-100,server,now);
                 assert_eq!(result.is_ok(), case == 0, "align={align} case={case}: {result:?}");
             }
+        }
+    }
+
+    #[test]
+    fn rh_minimum_absence_only_for_the_journaled_attempt_and_unchanged_exposure() {
+        let now = 1_799_000_000_000u64;
+        let config = InventoryConfig { lighter_account_index: Some(55), ..Default::default() };
+        let orders = json!({"code":200, "orders":[]});
+        let trades = json!({"code":200, "trades":[]});
+        for reduce in [false, true] {
+            let r = OrderRequest {
+                id: if reduce { "p-v2-min-exit-1" } else { "p-v2-min-add-2" }.into(),
+                venue: Venue::Lighter, side: if reduce { Side::Buy } else { Side::Sell },
+                units: if reduce { 100 } else { 80 }, limit: Decimal::from(1500),
+                arrival_mid: None, reduce_only: reduce, created_ms: now-640_000,
+                expires_ms: now-635_000, signed_expires_ms: Some(now-41_000),
+            };
+            let mut s = Snapshot::new(config.clone()).unwrap();
+            s.direction = Direction::LighterShort;
+            let mut op: Operation = serde_json::from_value(json!({
+                "id":"p","action":"close","level":0,"requested_units":100,"created_ms":r.created_ms-10_000,
+                "first":null,"hedge":null,"repair":null,"first_terminal":true,"hedge_terminal":true,
+                "repair_terminal":true,"first_filled":80,"hedge_filled":100,"repair_filled":0,
+                "first_value":"120000","hedge_value":"148000","failed":true
+            })).unwrap();
+            op.parallel_close = Some(Default::default());
+            op.minimum_recovery = Some(MinimumRecovery {
+                lighter: true, original_units: 20, added_units: if reduce {80} else {0},
+                add_attempts: 2, exit_attempts: if reduce {1} else {0}, current: Some(r.clone()),
+                ..Default::default()
+            });
+            s.pending = Some(op);
+            s.positions[0].units = if reduce { -680 } else { -600 };
+            let account = json!({"code":200,"accounts":[{"index":55,"positions":[{
+                "market_id":42,"symbol":"OPENAI","position":config.quantity(-s.positions[0].units).to_string(),
+                "sign":-1,"open_order_count":0,"pending_order_count":0
+            }]}]});
+            let absent = |e: &venue::LookupEvidence| {
+                verify_parallel_lighter_absence(&config,&r,e,55,&orders,std::slice::from_ref(&orders),
+                    std::slice::from_ref(&trades),&account,now-100,now,now).is_ok()
+            };
+            let mut proof = venue::LookupEvidence::from_snapshot(&s, &r);
+            assert!(absent(&proof));
+            proof.position_units -= 1;
+            assert!(!absent(&proof));
+            proof.position_units += 1;
+            proof.known_fills.push(Fill { id: "123".into(), order_id: r.id.clone(), venue: r.venue,
+                side: r.side, units: 10, price: r.limit, fee: Decimal::ZERO, time_ms: r.created_ms });
+            assert!(!absent(&proof));
+            let changed = OrderRequest { units: r.units + 1, ..r.clone() };
+            assert!(venue::LookupEvidence::from_snapshot(&s, &changed).parallel_lighter_account.is_none());
+            let m = s.pending.as_mut().unwrap().minimum_recovery.as_mut().unwrap();
+            if reduce { m.exit_attempts += 1; } else { m.add_attempts += 1; }
+            assert!(!absent(&venue::LookupEvidence::from_snapshot(&s, &r)));
         }
     }
 

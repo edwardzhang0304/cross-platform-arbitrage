@@ -178,12 +178,13 @@ impl CloseHistory {
     }
 }
 
-/// A minimum-size top-up is temporary Entropy exposure inside a single close,
+/// A minimum-size top-up is temporary exposure on one venue inside a single close,
 /// never another lot. Keep its cash and settlement shares separate even when
 /// the original lot was only partially closed. At most one operation is active.
 #[derive(Default)]
 struct MinimumExposure {
     operation: String,
+    venue: Option<Venue>,
     emergency: bool,
     units: i64,
     cash: Decimal,
@@ -211,10 +212,16 @@ pub(super) fn verify_parallel_close_receipts(s: &Snapshot, op: &Operation) -> Re
             && r.units == op.requested_units && r.side == s.direction.side(v, Action::Close)
             && r.limit > Decimal::ZERO, "invalid parallel close request");
     }
+    lighter_vwap::verify(s, first, &[])?;
+    if let Some(r) = &op.align_close { lighter_vwap::verify(s, r, &[])?; }
+    if let Some(r) = op.minimum_recovery.as_ref().filter(|m| m.lighter).and_then(|m| m.current.as_ref()) {
+        lighter_vwap::verify(s, r, &[])?;
+    }
     let numbered = |id: &str, kind: &str, last: u32| id.strip_prefix(kind)
         .and_then(|n| n.parse::<u32>().ok())
         .is_some_and(|n| n > 0 && n <= last && id == format!("{kind}{n}"));
     let minimum = op.minimum_recovery.as_ref();
+    let bridge = minimum.map(MinimumRecovery::venue).unwrap_or(Entropy);
     let mut closed = [0i64; 2];
     let mut values = [Decimal::ZERO; 2];
     let (mut aligned, mut repaired, mut added, mut exited) = (0i64, 0i64, 0i64, 0i64);
@@ -229,9 +236,9 @@ pub(super) fn verify_parallel_close_receipts(s: &Snapshot, op: &Operation) -> Re
             x if numbered(x, "align-close-", op.repair_attempt) => (Lighter, None, Some(&mut aligned)),
             x if numbered(x, "repair-", op.repair_attempt) => (Entropy, None, Some(&mut repaired)),
             x if minimum.is_some_and(|m| m.add_attempts > 0 && x == format!("min-add-{}", m.add_attempts))
-                => (Entropy, None, Some(&mut added)),
+                => (bridge, None, Some(&mut added)),
             x if minimum.is_some_and(|m| numbered(x, "min-exit-", m.exit_attempts))
-                => (Entropy, None, Some(&mut exited)),
+                => (bridge, None, Some(&mut exited)),
             _ => anyhow::bail!("unrecognized parallel close fill"),
         };
         let opening = id.starts_with("min-add-");
@@ -239,7 +246,8 @@ pub(super) fn verify_parallel_close_receipts(s: &Snapshot, op: &Operation) -> Re
             && s.fill_opening.get(key) == Some(&opening)
             && f.side == s.direction.side(v, if opening { Action::Open } else { Action::Close })
             && f.units > 0 && f.units % s.config.market.venue_step(v) == 0 && f.price > Decimal::ZERO
-            && request.is_none_or(|r| if r.side == Side::Buy { f.price <= r.limit } else { f.price >= r.limit }),
+            && (v == Lighter || request.is_none_or(|r|
+                if r.side == Side::Buy { f.price <= r.limit } else { f.price >= r.limit })),
             "invalid parallel close execution");
         if let Some(n) = counter {
             *n = n.checked_add(f.units).context("parallel close quantity overflow")?;
@@ -255,20 +263,25 @@ pub(super) fn verify_parallel_close_receipts(s: &Snapshot, op: &Operation) -> Re
         }
     }
     ensure!(closed.iter().all(|&n| n <= op.requested_units)
-        && closed[0] == op.first_filled && aligned == op.align_close_filled
+        && aligned == op.align_close_filled
         && closed[1] - repaired == op.hedge_filled && values == [op.first_value, op.hedge_value],
         "parallel close receipts disagree");
     if let Some(m) = minimum {
+        let deficit = if m.lighter { closed[1] - closed[0] } else { closed[0] - closed[1] };
         ensure!(added == m.added_units && exited == m.exited_units && m.original_units > 0
-            && closed[0] - closed[1] == m.original_units,
+            && deficit == m.original_units && exited - added <= deficit,
             "parallel minimum recovery receipts disagree");
-        // minimum_recovery::finish credits the original deficit exactly once
-        // after all temporary exposure has also been sold.
-        if m.current.is_none() && exited - added == m.original_units && op.repair_filled != repaired {
-            repaired += m.original_units;
+        // finish credits only the deficit. The gross temporary turnover never
+        // consumes a lot and does not change the original orders' cash totals.
+        if m.current.is_none() && exited - added == deficit {
+            if m.lighter && op.first_filled != closed[0] {
+                closed[0] = closed[1];
+            } else if !m.lighter && op.repair_filled != repaired {
+                repaired += deficit;
+            }
         }
     }
-    ensure!(repaired == op.repair_filled, "parallel repair receipts disagree");
+    ensure!(closed[0] == op.first_filled && repaired == op.repair_filled, "parallel repair receipts disagree");
     Ok(())
 }
 
@@ -302,7 +315,7 @@ fn attribute_with_reservation(s: &Snapshot, allow_unsent_close: bool) -> Attribu
         // Without venue sequence numbers, a fill in the settlement millisecond is ambiguous.
         let boundary_ambiguous = fills[cursor..].iter().take_while(|x| x.time_ms == f.time_ms)
             .any(|x| x.venue == f.venue);
-        let extra = if f.venue == Venue::Entropy { result.minimum.units } else { 0 };
+        let extra = if result.minimum.venue == Some(f.venue) { result.minimum.units } else { 0 };
         let total = other[i].units + extra + result.groups.values().map(|b| b[i].units).sum::<i64>();
         let mixed = result.groups.values().map(|b| b[i].units).chain([other[i].units, extra])
             .any(|u| u != 0 && u.signum() != total.signum());
@@ -400,11 +413,12 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
         let (kind, attempt) = phase.split_once('-').unwrap_or_default();
         let add = kind == "add";
         let extra = &mut result.minimum;
-        if f.venue != Venue::Entropy || op.is_empty() || !matches!(kind, "add" | "exit")
+        if op.is_empty() || !matches!(kind, "add" | "exit")
             || !attempt.parse::<u64>().is_ok_and(|n| n > 0)
             || s.fill_opening.get(&key) != Some(&add)
             || (forced.is_none() && !s.closed_lot_allocations.contains_key(op))
-            || (extra.units != 0 && (extra.operation != op || extra.emergency != forced.is_some()))
+            || (extra.units != 0 && (extra.venue != Some(f.venue)
+                || extra.operation != op || extra.emergency != forced.is_some()))
         {
             result.complete = false;
             return;
@@ -416,6 +430,7 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 return;
             }
             extra.operation = op.to_owned();
+            extra.venue = Some(f.venue);
             extra.emergency = forced.is_some();
             extra.units += f.units * f.side.sign();
             extra.cash += cash;
@@ -469,7 +484,7 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 let funding_before = b.remaining;
                 b.fill(take * f.side.sign());
                 if let Some(history) = &mut result.history {
-                    if f.venue == Venue::Entropy && result.minimum.units != 0 {
+                    if result.minimum.venue == Some(f.venue) && result.minimum.units != 0 {
                         history.minimum_lot = Some(a.lot_id.clone());
                     }
                     let repair = history.repair_funding.remove(&a.lot_id).unwrap_or_default();
@@ -488,7 +503,7 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
             let extra = &mut result.minimum;
             let takeover = extra.emergency && forced.is_some()
                 && s.closed_lot_allocations.keys().any(|id| owns(&f.order_id, id));
-            if f.venue == Venue::Entropy && extra.units != 0 && (minimum.is_some() || takeover) {
+            if extra.venue == Some(f.venue) && extra.units != 0 && (minimum.is_some() || takeover) {
                 if extra.units.signum() != -f.side.sign() || left > extra.units.abs() {
                     result.complete = false;
                     return;
