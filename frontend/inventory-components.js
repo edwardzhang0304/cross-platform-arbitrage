@@ -10,9 +10,10 @@
   const venueName = venue => ({lighter:'Lighter RH', entropy:'Entropy'}[venue] || '—');
   function entryStatus(level, maxGroups) {
     // The ledger keeps the entry level when earlier lots close or the timed quota resets.
-    if (level === 0) return '开仓';
+    if (level === 0) return '首次开仓';
+    if (level === 1003) return '回落加仓';
     if (level === 1002) return '手动加仓';
-    if (level === 1000 || level === 1001) return '新区间加仓';
+    if (level === 1000 || level === 1001) return '区间加仓';
     if (!Number.isSafeInteger(level) || level < 0 || !Number.isSafeInteger(maxGroups) || maxGroups < 1) return '—';
     if (level < maxGroups) return '阶梯加仓';
     // All five timed slots remain identifiable even if today's quota has been reduced.

@@ -7,6 +7,9 @@ const WIDE:[i32;9]=[20,25,30,25,20,25,30,25,25];
 const UP:[i32;9]=[30,31,32,33,34,35,36,35,35];
 const DOWN:[i32;9]=[30,28,26,24,22,20,19,20,20];
 
+#[path = "pullback_tests.rs"]
+mod pullback_tests;
+
 fn history(s:&mut Snapshot, endpoints:[i32;9], now:u64) {
     for i in 0..=96 {
         let t=now-(97-i)*BAR;
@@ -154,7 +157,8 @@ fn a_higher_priority_level_must_earn_its_own_three_seconds() {
     for i in 0..3 { assert!(tick(&mut s,"34",NOW+i*1000).is_none()); }
     assert_eq!(confirm(&mut s,NOW+3000,"36").unwrap().level,1);
 
-    let mut s=holding(Direction::LighterShort,FLAT);
+    // A historical high above 36 isolates the original grid-to-timed transition.
+    let mut s=holding(Direction::LighterShort,[40;9]);
     for i in 0..3 { assert!(tick(&mut s,"36",NOW+i*1000).is_none()); }
     assert_eq!(confirm(&mut s,NOW+3000,"34").unwrap().level,20);
 }
@@ -314,13 +318,20 @@ fn only_a_full_close_frees_the_slot_and_simultaneous_levels_confirm_separately()
 }
 
 #[tokio::test]
-async fn reused_grid_survives_worker_recheck_but_not_a_reprice_or_unsent_restart() {
+async fn reused_grid_and_pullback_survive_worker_recheck_but_not_a_reprice_or_unsent_restart() {
     use std::sync::{Arc,RwLock,atomic::AtomicU64};
-    for dir in DIRECTIONS {
+    for (dir, level) in DIRECTIONS.into_iter().flat_map(|dir| [1, pullback::LEVEL].map(|level| (dir,level))) {
         let (mut s,t)=higher_time_lot(dir,Mode::Paper);
         assert!(tick(&mut s,"35.01",t).is_none());
         let op=confirm(&mut s,t+1000,"37").unwrap();
-        let now=t+4100;
+        let (op, now, moved)=if level==1 {
+            (op, t+4100, "35.01")
+        } else {
+            fill(&mut s,op,"37");
+            assert!(tick(&mut s,"38",t+5000).is_none());
+            (confirm(&mut s,t+6000,"37").unwrap(),t+9100,"37.01")
+        };
+        assert_eq!(op.level,level);
         let b=books(&s,"37",now);
         let a=accounts(&s,now);
         let shared=Arc::new(RwLock::new(b.clone()));
@@ -339,10 +350,11 @@ async fn reused_grid_survives_worker_recheck_but_not_a_reprice_or_unsent_restart
             let mut x:Snapshot=if restart {
                 serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap()
             } else {s.clone()};
-            let quote=if restart { b.clone() } else { books(&x,"35.01",now) };
+            let quote=if restart { b.clone() } else { books(&x,moved,now) };
             execution::advance_with_hedge_evidence(&mut x,&mut db,&workers,&quote,now,Some(&a)).await.unwrap();
             assert!(x.pending.is_none() && x.paired_units()==held && x.fills.len()==s.fills.len());
             assert_eq!(x.time_add_lot_ids,owners);
+            assert_eq!(x.last_pullback_high,None);
         }
         execution::advance_with_hedge_evidence(&mut s,&mut db,&workers,&b,now,Some(&a)).await.unwrap();
         assert_eq!(s.pending.as_ref().unwrap().first_filled,op.requested_units);
@@ -352,7 +364,8 @@ async fn reused_grid_survives_worker_recheck_but_not_a_reprice_or_unsent_restart
         execution::advance(&mut s,&mut db,&workers,&b,now).await.unwrap();
         assert!(s.pending.is_none());
         assert_eq!(s.paired_units(),held+op.requested_units);
-        assert_eq!(s.lots.iter().filter(|l|l.level==1).count(),1);
+        assert_eq!(s.lots.iter().filter(|l|l.level==level).count(),1);
+        assert_eq!(s.last_pullback_high,(level==pullback::LEVEL).then(||Decimal::from(38)));
         assert_eq!(s.time_add_lot_ids,owners);
         assert_eq!(s.next_grid_level(),Some(2));
     }
@@ -363,7 +376,8 @@ fn reused_slot_needs_no_dip_but_still_respects_guard_trend_and_three_seconds() {
     for dir in DIRECTIONS {
         let mut s=closed_grid(dir,Mode::Paper,false);
         let t=NOW+7000;
-        for i in 0..3 { assert!(tick(&mut s,"37",t+i*1000).is_none()); }
+        // The 0.99 decline below also keeps the pullback signal inactive.
+        for i in 0..3 { assert!(tick(&mut s,"36",t+i*1000).is_none()); }
         assert!(tick(&mut s,"35.01",t+3000).is_none()); // Guarded spread falls below 35.
         assert_eq!(s.entry_confirmations,[None;2]);
         assert_eq!(s.next_grid_level(),Some(1));
@@ -409,6 +423,7 @@ pub(crate) fn trace(mode:Mode,dir:Direction)->Vec<serde_json::Value>{
             "low":s.trailing_lows.values().next(),"held":s.paired_units()}));
     }
     result.extend(recycled_trace(dir,mode));
+    result.extend(pullback_tests::trace(dir,mode));
     result
 }
 

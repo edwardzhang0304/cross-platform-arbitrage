@@ -1,5 +1,5 @@
 use super::{InventoryConfig, GridSpacing, entry_margin, entry_availability};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -348,6 +348,9 @@ pub struct ParallelClose {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Operation {
+    /// Freeze the signal through partial fills, restarts and reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pullback_peak: Option<super::moving::pullback::Peak>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_close: Option<ParallelClose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +452,11 @@ pub struct Snapshot {
     pub manual_entry_ids: BTreeSet<String>,
     #[serde(default)]
     pub moving: super::moving::MovingState,
+    /// Only a paired fill advances the durable reference for this round.
+    #[serde(skip)]
+    pub(crate) pullback_peak: Option<super::moving::pullback::Peak>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_pullback_high: Option<Decimal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trailing_lows: BTreeMap<String, Decimal>,
     /// Keep the old rules frozen until an inherited close has been reconciled.
@@ -661,6 +669,8 @@ impl Snapshot {
             manual: Default::default(),
             manual_entry_ids: Default::default(),
             moving: Default::default(),
+            pullback_peak: None,
+            last_pullback_high: None,
             confirmed_grid_reuse: None,
             trailing_lows: BTreeMap::new(),
             time_adds_used: 0,
@@ -896,6 +906,14 @@ impl Snapshot {
             self.positions[v.index()].units == self.direction.open_side(v).sign() * held),
             "completed operation does not match both venue positions");
         if op.action == Action::Open && paired > 0 {
+            if op.level == super::moving::pullback::LEVEL {
+                let peak = op.pullback_peak.context("missing pullback entry reference")?;
+                ensure!(self.anchor.is_some() && peak.dir == self.direction
+                    && peak.at <= op.created_ms && super::moving::pullback::qualifies(self, peak.spread),
+                    "inconsistent pullback entry reference");
+                self.last_pullback_high = Some(peak.spread);
+                self.pullback_peak = self.pullback_peak.filter(|p| super::moving::pullback::qualifies(self, p.spread));
+            }
             let first_price = op.first_value / Decimal::from(op.first_filled);
             let hedge_price = op.hedge_value / Decimal::from(op.hedge_filled);
             let spread = Decimal::from(self.direction.sign()) * if op.first_venue == Venue::Entropy {
@@ -904,6 +922,8 @@ impl Snapshot {
                 hedge_price - first_price
             };
             if self.anchor.is_none() {
+                self.last_pullback_high = None;
+                self.pullback_peak = None;
                 if self.reusable_grid() {
                     self.armed.fill(true);
                 }
@@ -936,8 +956,9 @@ impl Snapshot {
             self.confirmed_grid_reuse = None;
             if let Some(armed)=self.armed.get_mut(level) { *armed=false; }
             if let Some(rules) = &self.config.accumulation {
-                if self.config.moving_spread && (manual || super::moving::is_legacy_zone(level)) {
-                    // Manual additions and historical range fills own neither slot.
+                if self.config.moving_spread && (manual || super::moving::is_legacy_zone(level)
+                    || level == super::moving::pullback::LEVEL) {
+                    // Manual, pullback and historical range fills own neither slot.
                 } else if level >= self.config.max_groups {
                     self.time_adds_used += 1;
                     if Self::uses_time_slots(&self.config) {
@@ -1012,6 +1033,8 @@ impl Snapshot {
             self.last_open_completed=None;
             self.time_add_rebased_ms=None;
             self.entry_high_water=None;
+            self.last_pullback_high=None;
+            self.pullback_peak=None;
             self.anchor = None;
             self.armed.fill(true);
             if op.action == Action::Close && op.first_filled > 0 {

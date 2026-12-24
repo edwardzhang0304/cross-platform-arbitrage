@@ -64,6 +64,11 @@ impl Prepared {
         live.bars = bars.into_iter().collect();
 
         let first = (now / BAR).saturating_sub(WINDOW_BARS);
+        // Historical highs only supply the comparison window. Never use
+        // them to arm a live entry or to advance a confirmation timer.
+        for (i, archived) in old.highs.into_iter().enumerate() {
+            live.highs[i].merge(archived, &live.ranges, &old.ranges, i, now);
+        }
         let mut ranges = live.ranges.iter().copied()
             .filter(|(bucket,_)| (first..=now / BAR).contains(bucket))
             .collect::<BTreeMap<_,_>>();

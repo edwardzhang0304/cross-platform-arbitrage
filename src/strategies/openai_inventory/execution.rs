@@ -725,6 +725,10 @@ pub(super) async fn advance_with_hedge_evidence(
         s.risk_valuation(books, now)?;
         // The loss latch below must run even when the new valuation breaches it.
         let op = s.pending.as_ref().unwrap();
+        if op.level == moving::pullback::LEVEL {
+            ensure!(op.pullback_peak.is_some() && op.pullback_peak == s.pullback_peak,
+                "pullback peak changed before dispatch");
+        }
         if s.is_grid_reuse(op.level) {
             ensure!(s.confirmed_grid_reuse.as_ref() == Some(&op.id),
                 "reused grid entry requires fresh confirmation after restart");

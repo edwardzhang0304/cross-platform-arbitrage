@@ -188,6 +188,8 @@ fn finish(s:&mut Snapshot,now:u64)->Result<()> {
     next.entry_high_water=None;
     next.time_add_rebased_ms=None;
     next.trailing_lows.clear();
+    next.pullback_peak=None;
+    next.last_pullback_high=None;
     next.previous_group_exit.clear();next.previous_exit=None;next.exit_batch_active=false;
     next.close_requested=false;next.stop_after_close=false;next.status=Status::Stopped;
     next.emergency_exit.as_mut().unwrap().completed_ms=Some(now);

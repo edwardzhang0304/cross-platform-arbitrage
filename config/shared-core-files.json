@@ -7,6 +7,7 @@
     "src/strategies/openai_inventory/model.rs",
     "src/strategies/openai_inventory/strategy.rs",
     "src/strategies/openai_inventory/moving.rs",
+    "src/strategies/openai_inventory/pullback.rs",
     "src/strategies/openai_inventory/manual_entry.rs",
     "src/strategies/openai_inventory/moving_preload.rs",
     "src/strategies/openai_inventory/trailing_exit.rs",
@@ -31,6 +32,7 @@
   "mode_agnostic": [
     "src/strategies/openai_inventory/strategy.rs",
     "src/strategies/openai_inventory/moving.rs",
+    "src/strategies/openai_inventory/pullback.rs",
     "src/strategies/openai_inventory/manual_entry.rs",
     "src/strategies/openai_inventory/moving_preload.rs",
     "src/strategies/openai_inventory/trailing_exit.rs",

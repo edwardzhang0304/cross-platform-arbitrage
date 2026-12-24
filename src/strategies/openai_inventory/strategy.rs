@@ -111,7 +111,10 @@ pub(super) fn clear_entry_confirmation(s: &mut Snapshot) {
 /// Clear confirmation history without changing inventory, mean samples or risk latches.
 pub fn clear_decision_confirmation(s: &mut Snapshot) {
     clear_entry_confirmation(s);
-    if s.pending.is_none() { s.confirmed_grid_reuse = None; }
+    if s.pending.is_none() {
+        s.confirmed_grid_reuse = None;
+        s.pullback_peak = None;
+    }
     s.decision_observation = None;
     s.previous_signal = None;
     s.previous_reverse_signal = None;
@@ -745,6 +748,9 @@ fn evaluate_inner(
     s.confirmed_grid_reuse = (action == Action::Open && s.is_grid_reuse(level)).then(|| id.clone());
     if manual.is_some() { s.manual.reserved(&id, now); }
     Ok(Some(Operation {
+        pullback_peak: if action == Action::Open && level == moving::pullback::LEVEL {
+            Some(s.pullback_peak.ok_or_else(||anyhow::anyhow!("missing confirmed pullback peak"))?)
+        } else { None },
         parallel_close: None,
         entry_hedge_retry: (action == Action::Open).then(Default::default),
         close_allocations,

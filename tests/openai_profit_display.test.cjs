@@ -31,25 +31,26 @@ test('held pairs show the original entry status even after earlier groups close'
     f.render();
     return Array.from(f.element('lots').innerHTML.matchAll(/data-field="entry_status" data-label="状态"[^>]*>([^<]+)<\/td>/g),m=>m[1]);
   };
-  s.lots.push({...s.lots[1],id:'c',level:1});
-  assert.deepEqual(statuses(),['开仓','同价加仓','阶梯加仓']);
+  s.lots.push({...s.lots[1],id:'c',level:1},{...s.lots[1],id:'d',level:1003});
+  assert.deepEqual(statuses(),['首次开仓','同价加仓','阶梯加仓','回落加仓']);
   assert.match(f.element('inventory-tables').innerHTML,/data-field="entry_status"[^>]*>状态<\/th>/);
   assert.doesNotMatch(f.element('inventory-tables').innerHTML,/data-field="direction"|>方向<\/th>/);
   assert.doesNotMatch(f.element('lots').innerHTML,/Lighter|Entropy/);
   s.lots.shift();
   s.lots[0].units=20;
   s.time_add_lot_ids=[];
-  assert.deepEqual(statuses(),['同价加仓','阶梯加仓']);
+  assert.deepEqual(statuses(),['同价加仓','阶梯加仓','回落加仓']);
 });
 
 test('entry status respects the configured grid, manual and legacy levels and missing data',()=>{
   const f=fixture(),s=f.payload.view.snapshot;
   s.config.max_groups=8;
   s.manual_entry_ids=['0','1002'];
-  s.lots=[0,7,8,12,1002,1000,1001,null,undefined,-1,1003].map(level=>({level,id:String(level)}));
+  s.lots=[0,7,8,12,1002,1003,1000,1001,null,undefined,-1,1004].map(level=>({level,id:String(level)}));
   f.render();
   const cells=Array.from(f.element('lots').innerHTML.matchAll(/data-field="entry_status"[^>]*>([^<]+)<\/td>/g),m=>m[1]);
-  assert.deepEqual(cells,['开仓','阶梯加仓','同价加仓','同价加仓','手动加仓','新区间加仓','新区间加仓','—','—','—','—']);
+  assert.deepEqual(cells,['首次开仓','阶梯加仓','同价加仓','同价加仓','手动加仓','回落加仓','区间加仓','区间加仓','—','—','—','—']);
+  assert.ok(cells.every(label=>label==='—'||label.length===4));
 });
 
 test('net profit marks only a shallow-book valuation and returns to normal when depth recovers',()=>{

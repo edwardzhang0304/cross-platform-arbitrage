@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 mod preload;
 pub(crate) use preload::Prepared;
 
+#[path = "pullback.rs"]
+pub(crate) mod pullback;
+
 #[cfg(test)]
 #[path = "moving_preload_tests.rs"]
 pub(crate) mod preload_tests;
@@ -47,6 +50,8 @@ impl Band {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MovingState {
+    #[serde(skip)]
+    highs: [pullback::Window; 2],
     bars: VecDeque<(u64, [Decimal; 2])>,
     // Full-size executable entry VWAPs, independently observed in each direction.
     ranges: VecDeque<(u64, [Option<Band>; 2])>,
@@ -55,6 +60,9 @@ pub struct MovingState {
 
 impl MovingState {
     fn record(&mut self, now: u64, closes: [Decimal; 2], values: [Option<Decimal>; 2]) {
+        for (window, value) in self.highs.iter_mut().zip(values) {
+            window.record(now, value);
+        }
         let bucket = now / BAR;
         if self.bars.back().is_some_and(|v| v.0 == bucket) { self.bars.pop_back(); }
         self.bars.push_back((bucket, closes));
@@ -107,7 +115,7 @@ impl MovingState {
 pub(super) fn observe(s: &mut Snapshot, books: &[Book; 2], now: u64) {
     if !s.config.moving_spread { return; }
     if let Some(at) = s.moving.sampled_ms {
-        if now < at { s.moving = MovingState::default(); }
+        if now < at { s.moving = MovingState::default(); s.pullback_peak = None; }
         else if now / 1000 == at / 1000 { return; }
     }
     if books.iter().any(|b| b.validate(now, s.config.book_max_age_ms).is_err()) { return; }
@@ -118,6 +126,7 @@ pub(super) fn observe(s: &mut Snapshot, books: &[Book; 2], now: u64) {
         execution::entry_quote(s, books, dir, qty, now, true).ok()?;
         dir.entry(books, qty).ok()
     });
+    pullback::observe(s, now, entries[s.direction.long()]);
     s.moving.record(now, DIRECTIONS.map(|dir| dir.top_entry(books)), entries);
 }
 
@@ -152,6 +161,7 @@ pub(super) fn required(s: &Snapshot, dir: Direction, now: u64, level: usize) -> 
         return first_window(s, dir, now)?.2;
     }
     if is_legacy_zone(level) { return None; }
+    if level == pullback::LEVEL { return Some(floor); }
     Some(s.required_entry_spread(Decimal::ZERO, level).max(floor))
 }
 
@@ -169,6 +179,9 @@ pub(super) fn candidate(s: &Snapshot, now: u64, dir: Direction,
     if trend == Trend::Falling { return None; }
     if let Some(level) = s.next_grid_level().filter(|level| meets(*level)) {
         return Some(level);
+    }
+    if meets(pullback::LEVEL) && pullback::eligible(s, now, spread) {
+        return Some(pullback::LEVEL);
     }
     if trend == Trend::Sideways && s.time_add_ready(now) && meets(s.config.max_groups) {
         return Some(s.next_time_level());

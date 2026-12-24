@@ -69,7 +69,9 @@ test('parameter text describes the loaded rules, including unchanged legacy acco
   assert.match(ctx.entryRulesText(legacy),/在24小时内线性降低至5/);
   const moving=ctx.entryRulesText(newer);
   assert.match(moving,/每 5 分钟更新最近 8 小时.*首仓要求振幅至少 8U.*最低价差加振幅的 80%，且至少 5U/);
-  assert.match(moving,/上涨只允许阶梯加仓，震荡可阶梯或同价加仓，下跌不加仓.*开仓和加仓连续确认 3 秒/);
+  assert.match(moving,/上涨和震荡可阶梯加仓、回落加仓，震荡还可同价加仓，下跌不加仓.*开仓和加仓连续确认 3 秒/);
+  assert.match(moving,/整组可成交价差创 8 小时新高后回落至少 1U。每个高点只加一组，成交后下次高点须比本次高点至少高 5U/);
+  assert.doesNotMatch(ctx.entryRulesText(legacy),/回落加仓/);
   assert.match(moving,/每组收窄 5U 后跟踪低点.*最大收窄的 10%.*最低 1U，最高 3U.*仍收窄至少 5U.*手续费和滑点，计入该组已结算资金费收支后预计净收益为正/);
   assert.doesNotMatch(moving,/线性降低|MA5m|高点回落|等待 15 分钟|收窄 7U|满 8 小时|新区间/);
   assert.match(ctx.entryRulesText(legacy),/网格间隔 2U；同价加仓至少 15 分钟，整轮最多 5 次/);

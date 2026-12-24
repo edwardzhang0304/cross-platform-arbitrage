@@ -408,6 +408,7 @@ fn ordinary_start_clears_exhausted_bounded_entry_budget() {
     assert_eq!(s.status, Status::Recovering);
 
     s.pending = Some(Operation {
+        pullback_peak: None,
         parallel_close: None,
         entry_hedge_retry: None,
         profit_slippage_bps: None,
