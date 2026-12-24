@@ -8,6 +8,16 @@
   const amount = common.amount;
   const time = value => value ? new Date(value).toLocaleString('zh-CN', {hour12:false}) : '—';
   const venueName = venue => ({lighter:'Lighter RH', entropy:'Entropy'}[venue] || '—');
+  function entryStatus(level, maxGroups) {
+    // The ledger keeps the entry level when earlier lots close or the timed quota resets.
+    if (level === 0) return '开仓';
+    if (level === 1002) return '手动加仓';
+    if (level === 1000 || level === 1001) return '新区间加仓';
+    if (!Number.isSafeInteger(level) || level < 0 || !Number.isSafeInteger(maxGroups) || maxGroups < 1) return '—';
+    if (level < maxGroups) return '阶梯加仓';
+    // All five timed slots remain identifiable even if today's quota has been reduced.
+    return level < maxGroups + 5 ? '同价加仓' : '—';
+  }
   function profit(value) {
     const raw = number(value), valid = Number.isFinite(raw);
     const text = valid ? common.amountNumber(raw) + ' U' : '—';
@@ -104,7 +114,7 @@
       {id:'lots', title:'持有的配对仓位', empty:'暂无持仓', minWidth:1120,
         columns:[
           {key:'opened_ms', label:'开仓时间', width:18, value:r => time(r.opened_ms)},
-          {key:'direction', label:'方向', width:20, value:r => r.direction === 'lighter_short' ? '空 Lighter / 多 Entropy' : '空 Entropy / 多 Lighter'},
+          {key:'entry_status', label:'状态', width:20, value:r => r.entry_status},
           {key:'units', label:'每腿数量', width:11, numeric:true, value:r => quantity(r.units)},
           {key:'entry_spread', label:'开仓价差', width:11, numeric:true, value:r => amount(r.entry_spread)},
           {key:'take_profit_contraction', label:'当前需收窄', width:12, numeric:true, value:r => ({
@@ -181,7 +191,7 @@
       const accounts = ['lighter', 'entropy'].map(venue => (view.accounts || []).find(a => a.venue === venue)).filter(Boolean)
         .map(a=>common.accountForDisplay(a,now,snapshot.config?.account_max_age_ms??3000));
       const profits = new Map((view.profit_accounting?.lots || []).map(p => [p.lot_id, p]));
-      const lots = (snapshot.lots || []).map(lot => ({...lot, direction:snapshot.direction,
+      const lots = (snapshot.lots || []).map(lot => ({...lot, entry_status:entryStatus(lot.level,snapshot.config?.max_groups),
         movingSpread:snapshot.config?.moving_spread===true, profit:profits.get(lot.id)}));
       [accounts, lots].forEach((rows, i) => renderTable(tables[i], rows));
       renderDaily(view.profit_accounting?.daily_profit, view.opportunities?.days);

@@ -17,13 +17,40 @@ function fixture(profile){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../frontend/inventory-components.js'),'utf8'),context);
   vm.runInContext(code,context);
   const payload={ok:true,live_build:true,process_dry_run:false,view:{
-    snapshot:{config:{mode:'live'},direction:'lighter_short',lots:[
-      {id:'a',opened_ms:1000,units:80,entry_spread:'7.61'},
-      {id:'b',opened_ms:2000,units:90,entry_spread:'10.2'}],fills:{}},
+    snapshot:{config:{mode:'live',max_groups:20},direction:'lighter_short',lots:[
+      {id:'a',level:0,opened_ms:1000,units:80,entry_spread:'7.61'},
+      {id:'b',level:20,opened_ms:2000,units:90,entry_spread:'10.2'}],fills:{}},
     books:[100,95].map(price=>({connected:true,received_ms:Date.now(),bids:[{price,units:170}],asks:[{price:price+1,units:170}]})),
     net_pnl:'-0.28'}};
   return {render:()=>context.render(payload),payload,element};
 }
+
+test('held pairs show the original entry status even after earlier groups close',()=>{
+  const f=fixture(),s=f.payload.view.snapshot;
+  const statuses=()=>{
+    f.render();
+    return Array.from(f.element('lots').innerHTML.matchAll(/data-field="entry_status" data-label="状态"[^>]*>([^<]+)<\/td>/g),m=>m[1]);
+  };
+  s.lots.push({...s.lots[1],id:'c',level:1});
+  assert.deepEqual(statuses(),['开仓','同价加仓','阶梯加仓']);
+  assert.match(f.element('inventory-tables').innerHTML,/data-field="entry_status"[^>]*>状态<\/th>/);
+  assert.doesNotMatch(f.element('inventory-tables').innerHTML,/data-field="direction"|>方向<\/th>/);
+  assert.doesNotMatch(f.element('lots').innerHTML,/Lighter|Entropy/);
+  s.lots.shift();
+  s.lots[0].units=20;
+  s.time_add_lot_ids=[];
+  assert.deepEqual(statuses(),['同价加仓','阶梯加仓']);
+});
+
+test('entry status respects the configured grid, manual and legacy levels and missing data',()=>{
+  const f=fixture(),s=f.payload.view.snapshot;
+  s.config.max_groups=8;
+  s.manual_entry_ids=['0','1002'];
+  s.lots=[0,7,8,12,1002,1000,1001,null,undefined,-1,1003].map(level=>({level,id:String(level)}));
+  f.render();
+  const cells=Array.from(f.element('lots').innerHTML.matchAll(/data-field="entry_status"[^>]*>([^<]+)<\/td>/g),m=>m[1]);
+  assert.deepEqual(cells,['开仓','阶梯加仓','同价加仓','同价加仓','手动加仓','新区间加仓','新区间加仓','—','—','—','—']);
+});
 
 test('net profit marks only a shallow-book valuation and returns to normal when depth recovers',()=>{
   const f=fixture(),v=f.payload.view;
