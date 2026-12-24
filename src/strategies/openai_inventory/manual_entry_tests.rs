@@ -72,7 +72,8 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
         assert_eq!(s.anchor,Some(Decimal::from(30)));
         assert_eq!(s.time_add_clock_ms(),Some(completed));
         assert_eq!(s.time_adds_used,0);
-        assert_eq!(s.next_grid_level(),Some(i+1));
+        assert_eq!(s.next_grid_level(),Some(1)); // A manual fill cannot consume or skip a grid slot.
+        assert_eq!(s.required_entry_spread(Decimal::ZERO,1),Decimal::from(35));
     }
     assert!(s.armed[1]); // Crossed by a manual fill, never booked as a grid order.
     assert_eq!(s.remaining_time_floor(),Some(Decimal::from(36)));
@@ -80,7 +81,7 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
 }
 
 #[test]
-fn manual_opens_and_adds_without_automatic_timing_but_keeps_clock_and_high_water() {
+fn manual_opens_and_adds_keep_the_clock_without_advancing_the_grid() {
     for dir in [Direction::LighterLong, Direction::LighterShort] {
         assert_eq!(trace(Mode::Live,dir),trace(Mode::Paper,dir));
     }

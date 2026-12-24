@@ -156,10 +156,10 @@ pub(super) fn required(s: &Snapshot, dir: Direction, now: u64, level: usize) -> 
 }
 
 /// Confirm a single winner and recheck it immediately before dispatch.
-pub(super) fn candidate(s: &Snapshot, books: &[Book; 2], now: u64, dir: Direction,
-    qty: i64, guarded: Decimal) -> Option<usize> {
+pub(super) fn candidate(s: &Snapshot, now: u64, dir: Direction,
+    spread: Decimal, guarded: Decimal) -> Option<usize> {
     if s.lots.len() >= s.config.max_groups { return None; }
-    let available = dir.entry(books, qty).ok()?.min(guarded);
+    let available = spread.min(guarded);
     let meets = |level| required(s, dir, now, level).is_some_and(|floor| available >= floor);
     if s.lots.is_empty() {
         return (s.anchor.is_none() && meets(0)).then_some(0);

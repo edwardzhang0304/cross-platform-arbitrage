@@ -757,7 +757,7 @@ pub(super) async fn advance_with_hedge_evidence(
         if manual {
             ensure!(quote.tier.is_some_and(|t| Some(t) <= op.entry_slippage_bps), "manual slippage changed");
         } else if s.config.moving_spread {
-            ensure!(moving::candidate(s,books,now,s.direction,op.requested_units,quote.spread)==Some(op.level),
+            ensure!(moving::candidate(s,now,s.direction,entry,quote.spread)==Some(op.level),
                 "direction, inventory or range changed before dispatch");
         }
         Ok((quote.tier, threshold))

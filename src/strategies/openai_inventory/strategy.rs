@@ -111,6 +111,9 @@ pub(super) fn clear_entry_confirmation(s: &mut Snapshot) {
 /// Clear confirmation history without changing inventory, mean samples or risk latches.
 pub fn clear_decision_confirmation(s: &mut Snapshot) {
     clear_entry_confirmation(s);
+    // The worker also calls this while an order is reserved. Keep the
+    // crossing through pre-dispatch revalidation; a restart always drops it.
+    if s.pending.is_none() { s.grid_seen_below.clear(); }
     s.decision_observation = None;
     s.previous_signal = None;
     s.previous_reverse_signal = None;
@@ -333,11 +336,20 @@ fn timed_entry_candidates(s: &mut Snapshot, books: &[Book; 2], accounts: &[Accou
     now: u64, direction: Direction, mean: Decimal) -> Result<[Option<(usize, i64)>; 2]> {
     let entry = direction.top_entry(books);
     if s.config.moving_spread {
-        if entry < s.config.entry_threshold(Decimal::ZERO) { return Ok([None; 2]); }
+        let below_floor = entry < s.config.entry_threshold(Decimal::ZERO);
+        if below_floor && s.waiting_grid_levels().next().is_none() { return Ok([None; 2]); }
         let qty = s.config.common_units(s.config.group_notional,
             (books[0].mid().unwrap() + books[1].mid().unwrap()) / Decimal::TWO)?;
-        let quote = execution::entry_quote(s, books, direction, qty, now, true)?;
-        let Some(level) = moving::candidate(s, books, now, direction, qty, quote.spread)
+        let quote = match execution::entry_quote(s, books, direction, qty, now, true) {
+            Err(_) if below_floor => return Ok([None; 2]),
+            result => result?,
+        };
+        let spread = direction.entry(books, qty)?;
+        // Only an executable full group can establish the lower observation.
+        // A changed slippage tier alone must never manufacture a crossing.
+        s.observe_grid_below(spread);
+        if below_floor { return Ok([None; 2]); }
+        let Some(level) = moving::candidate(s, now, direction, spread, quote.spread)
             else { return Ok([None; 2]); };
         risk_for_direction(s, books, accounts, now, qty, Action::Open, quote.tier, direction)?;
         // Confirm a single winner. A change of priority also restarts the timer.

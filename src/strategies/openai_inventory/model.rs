@@ -475,7 +475,7 @@ pub struct Snapshot {
     /// the last open. Independent of open history and grid-stage quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_add_rebased_ms: Option<u64>,
-    /// Highest completed entry spread in this round, retained for grid entries.
+    /// Highest completed entry spread in this round. Still used by legacy grids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_high_water: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,6 +531,10 @@ pub struct Snapshot {
     pub anchor: Option<Decimal>,
     pub lots: Vec<Lot>,
     pub armed: Vec<bool>,
+    /// For a used, now empty OPENAI grid slot, a live quote below its trigger
+    /// must be seen in this session. Never replay a crossing from disk.
+    #[serde(skip)]
+    pub(super) grid_seen_below: BTreeSet<usize>,
     pub first_armed: bool,
     pub positions: [Position; 2],
     pub pending: Option<Operation>,
@@ -616,7 +620,36 @@ impl Snapshot {
             .chain(self.last_open_completed.map(|(_, spread)| spread))
             .chain(self.lots.iter().map(|l| l.entry_spread)).max()
     }
+    fn reusable_grid(&self) -> bool {
+        self.config.moving_spread && self.config.grid_spacing == GridSpacing::CappedDoubling
+    }
+
+    pub(super) fn waiting_grid_levels(&self) -> impl Iterator<Item = usize> + '_ {
+        (1..self.config.max_groups).filter(|&level| {
+            self.reusable_grid() && self.armed.get(level) == Some(&false)
+                && !self.grid_seen_below.contains(&level)
+                && !self.lots.iter().any(|lot| lot.level == level)
+        })
+    }
+
+    pub(super) fn observe_grid_below(&mut self, spread: Decimal) {
+        let Some(anchor) = self.anchor else { return; };
+        let below: Vec<_> = self.waiting_grid_levels()
+            .filter(|&level| spread < anchor + self.config.grid_offset(level))
+            .collect();
+        self.grid_seen_below.extend(below);
+    }
+
     pub fn next_grid_level(&self) -> Option<usize> {
+        if self.reusable_grid() {
+            self.anchor?;
+            // armed identifies the first use of a slot, even in an rc54 ledger.
+            // A spent slot waiting for a new crossing cannot block a higher slot.
+            return (1..self.config.max_groups).find(|k| {
+                (self.armed.get(*k) == Some(&true) || self.grid_seen_below.contains(k))
+                    && !self.lots.iter().any(|lot| lot.level == *k)
+            });
+        }
         let floor = self.held_entry_floor();
         (0..self.config.max_groups).find(|k| self.armed[*k]
             && !self.lots.iter().any(|l| l.level == *k)
@@ -632,6 +665,7 @@ impl Snapshot {
             return self.held_entry_floor().map_or(last, |floor| last.max(floor));
         }
         let required = base.max(self.anchor.map_or(base,|a|a+self.config.grid_offset(level)));
+        if self.reusable_grid() { return required; }
         self.held_entry_floor().map_or(required, |floor| required.max(floor))
     }
     pub fn new(config: InventoryConfig) -> Result<Self> {
@@ -641,6 +675,7 @@ impl Snapshot {
             manual: Default::default(),
             manual_entry_ids: Default::default(),
             moving: Default::default(),
+            grid_seen_below: BTreeSet::new(),
             trailing_lows: BTreeMap::new(),
             time_adds_used: 0,
             time_add_lot_ids: Self::uses_time_slots(&config).then(BTreeSet::new),
@@ -883,6 +918,10 @@ impl Snapshot {
                 hedge_price - first_price
             };
             if self.anchor.is_none() {
+                if self.reusable_grid() {
+                    self.armed.fill(true);
+                    self.grid_seen_below.clear();
+                }
                 self.anchor = Some(spread);
             }
             if self.config.grid_spacing == GridSpacing::CappedDoubling {
@@ -899,6 +938,7 @@ impl Snapshot {
             let manual = op.level == super::manual_entry::LEVEL;
             if manual { self.manual_entry_ids.insert(op.id.clone()); }
             let level = if manual && self.lots.is_empty() { 0 } else { op.level };
+            let reused = self.reusable_grid() && level > 0 && self.armed.get(level) == Some(&false);
             self.lots.push(Lot {
                 entry_net_spread: known.then_some(opening_net),
                 id: op.id.clone(),
@@ -908,20 +948,18 @@ impl Snapshot {
                 entry_spread: spread,
             });
             if self.config.moving_spread { super::strategy::clear_entry_confirmation(self); }
+            self.grid_seen_below.remove(&level);
             if let Some(armed)=self.armed.get_mut(level) { *armed=false; }
             if let Some(rules) = &self.config.accumulation {
                 if self.config.moving_spread && (manual || super::moving::is_legacy_zone(level)) {
-                    // Manual additions and legacy range fills own neither a
-                    // grid slot nor a timed slot. They restart the 4h clock.
-                    // Their fills still raise the high water mark for the grid.
+                    // Manual additions and historical range fills own neither slot.
                 } else if level >= self.config.max_groups {
                     self.time_adds_used += 1;
                     if Self::uses_time_slots(&self.config) {
                         self.time_add_lot_ids.get_or_insert_with(BTreeSet::new).insert(op.id);
                     }
-                } else if rules.quota_scope == super::config::TimeAddQuotaScope::GridStage {
-                    // Reset only after a positive, reconciled paired grid fill.
-                    // Reservation, rejection and a fully unwound attempt grant no quota.
+                } else if !reused && rules.quota_scope == super::config::TimeAddQuotaScope::GridStage {
+                    // Only the first matched fill of a new stage refreshes timed slots.
                     self.reset_time_quota();
                 }
                 self.last_open_completed=Some((now,spread));
@@ -965,6 +1003,7 @@ impl Snapshot {
                         self.time_adds_used = self.time_adds_used.saturating_sub(1);
                     }
                     if let Some(armed)=self.armed.get_mut(lot.level) { *armed=false; }
+                    self.grid_seen_below.remove(&lot.level);
                     self.closed_groups += 1;
                 }
                 if left == 0 {
@@ -991,6 +1030,7 @@ impl Snapshot {
             self.entry_high_water=None;
             self.anchor = None;
             self.armed.fill(true);
+            self.grid_seen_below.clear();
             if op.action == Action::Close && op.first_filled > 0 {
                 self.trailing_lows.clear();
                 if self.direction == Direction::LighterLong { self.first_armed = false; }
