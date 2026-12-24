@@ -186,11 +186,14 @@ fn stale_funding_breaks_first_confirmation_and_does_not_warm_it_on_recovery() {
 #[test]
 fn no_range_replacement_even_when_old_zone_would_qualify() {
     let mut s=holding(Direction::LighterShort,WIDE);
-    s.armed[1..=2].fill(false); // Both lower steps were used and still await fresh crossings.
-    s.entry_high_water=Some(Decimal::from(54));
+    for (level,px) in [(1,"36"),(2,"46")] {
+        let op=confirm(&mut s,NOW+(level-1)*4000,px).unwrap();
+        assert_eq!(op.level,level as usize);
+        fill(&mut s,op,px);
+    }
+    assert_eq!(s.next_grid_level(),Some(3));
     s.time_adds_used=3;
-    s.last_open_completed=Some((NOW-10000,Decimal::from(54)));
-    assert!(confirm(&mut s,NOW,"54").is_none());
+    assert!(confirm(&mut s,NOW+8000,"54").is_none());
     assert_eq!(s.time_adds_used,3);
 }
 
@@ -211,20 +214,22 @@ fn closed_grid(dir: Direction, mode: Mode, partial: bool) -> Snapshot {
     let size=if partial { exit.requested_units-1000 } else { exit.requested_units };
     finish(&mut s,exit,"30",size);
     assert_eq!(s.lots.len(),if partial { 2 } else { 1 });
-    assert_eq!(s.next_grid_level(),Some(2));
+    assert_eq!(s.next_grid_level(),Some(if partial { 2 } else { 1 }));
     s
 }
 
 fn higher_time_lot(dir: Direction, mode: Mode) -> (Snapshot,u64) {
-    let old=closed_grid(dir,mode,false);
-    let mut s:Snapshot=serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    let mut old=closed_grid(dir,mode,false);
     let t=NOW+36_000_000;
-    history(&mut s,FLAT,t); // Historical lows do not count as live crossings.
-    let timed=confirm(&mut s,t,"41").unwrap();
+    history(&mut old,FLAT,t);
+    // Seed a legacy timed fill above the vacated grid. Only the fill and
+    // occupancy survive deserialization, not any in-session signal.
+    let timed=confirm(&mut old,t,"33").unwrap();
     assert_eq!(timed.level,20);
-    fill(&mut s,timed,"41");
+    fill(&mut old,timed,"41");
+    let s:Snapshot=serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
     assert_eq!(s.time_adds_used,1);
-    assert_eq!(s.next_grid_level(),Some(2));
+    assert_eq!(s.next_grid_level(),Some(1));
     (s,t+4000)
 }
 
@@ -232,7 +237,7 @@ fn recycled_trace(dir: Direction, mode: Mode) -> Vec<serde_json::Value> {
     let (mut s,t)=higher_time_lot(dir,mode);
     let owners=s.time_add_lot_ids.clone();
     let mut trace=Vec::new();
-    for (i,px) in ["41","34","35.01","37","37","37","37","37","47","47","47","47"].iter().enumerate() {
+    for (i,px) in ["41","41","35.01","37","37","37","37","37","47","47","47","47"].iter().enumerate() {
         let op=tick(&mut s,px,t+i as u64*1000);
         let decision=op.as_ref().map(|o| (o.action,o.level,o.min_entry_spread));
         assert_eq!(decision,match i {
@@ -294,14 +299,16 @@ fn five_active_timed_adds_stay_full_across_a_reused_grid_until_a_new_stage() {
 }
 
 #[test]
-fn partial_closes_never_free_a_grid_and_a_higher_step_does_not_wait_for_a_lower_crossing() {
+fn only_a_full_close_frees_the_slot_and_simultaneous_levels_confirm_separately() {
     for dir in DIRECTIONS {
         let mut s=closed_grid(dir,Mode::Paper,true);
         assert_eq!(s.lots[1].units,1000);
         assert!(tick(&mut s,"34",NOW+7000).is_none());
         assert!(confirm(&mut s,NOW+8000,"37").is_none());
         let mut s=closed_grid(dir,Mode::Paper,false);
-        assert!(confirm(&mut s,NOW+7000,"37").is_none());
+        let old=confirm(&mut s,NOW+7000,"46").unwrap();
+        assert_eq!(old.level,1);
+        fill(&mut s,old,"46");
         assert_eq!(confirm(&mut s,NOW+11000,"46").unwrap().level,2);
     }
 }
@@ -311,7 +318,7 @@ async fn reused_grid_survives_worker_recheck_but_not_a_reprice_or_unsent_restart
     use std::sync::{Arc,RwLock,atomic::AtomicU64};
     for dir in DIRECTIONS {
         let (mut s,t)=higher_time_lot(dir,Mode::Paper);
-        assert!(tick(&mut s,"34",t).is_none());
+        assert!(tick(&mut s,"35.01",t).is_none());
         let op=confirm(&mut s,t+1000,"37").unwrap();
         let now=t+4100;
         let b=books(&s,"37",now);
@@ -352,23 +359,39 @@ async fn reused_grid_survives_worker_recheck_but_not_a_reprice_or_unsent_restart
 }
 
 #[test]
-fn reused_slot_needs_a_strict_fresh_crossing_and_still_respects_direction_and_three_seconds() {
+fn reused_slot_needs_no_dip_but_still_respects_guard_trend_and_three_seconds() {
     for dir in DIRECTIONS {
         let mut s=closed_grid(dir,Mode::Paper,false);
         let t=NOW+7000;
-        assert!(tick(&mut s,"35",t).is_none()); // Slippage alone puts the guard below 35.
-        assert!(confirm(&mut s,t+1000,"37").is_none());
-        assert!(tick(&mut s,"34",t+5000).is_none());
+        for i in 0..3 { assert!(tick(&mut s,"37",t+i*1000).is_none()); }
+        assert!(tick(&mut s,"35.01",t+3000).is_none()); // Guarded spread falls below 35.
+        assert_eq!(s.entry_confirmations,[None;2]);
         assert_eq!(s.next_grid_level(),Some(1));
+        for i in 4..7 { assert!(tick(&mut s,"37",t+i*1000).is_none()); }
         let mut restarted:Snapshot=serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
-        assert!(confirm(&mut restarted,t+6000,"37").is_none());
-        for i in 6..9 { assert!(tick(&mut s,"37",t+i*1000).is_none()); }
-        assert!(tick(&mut s,"35.01",t+9000).is_none());
-        assert_eq!(confirm(&mut s,t+10000,"37").unwrap().level,1);
+        strategy::clear_decision_confirmation(&mut restarted);
+        assert_eq!(confirm(&mut restarted,t+7000,"37").unwrap().level,1);
         let later=t+36_000_000;
-        history(&mut restarted,DOWN,later);
-        assert!(tick(&mut restarted,"34",later).is_none());
-        assert!(confirm(&mut restarted,later+1000,"37").is_none());
+        history(&mut s,DOWN,later);
+        assert!(confirm(&mut s,later,"37").is_none());
+        history(&mut s,UP,later+36_000_000);
+        assert_eq!(confirm(&mut s,later+36_000_000,"37").unwrap().level,1);
+    }
+}
+
+#[test]
+fn start_above_closed_step_with_higher_timed_position_no_pullback_or_four_hour_wait() {
+    for dir in DIRECTIONS {
+        let (mut s,t)=higher_time_lot(dir,Mode::Paper);
+        strategy::clear_decision_confirmation(&mut s);
+        assert!(!s.time_add_ready(t));
+        assert_eq!(s.remaining_time_floor(),Some(Decimal::from(41)));
+        let op=confirm(&mut s,t,"37").unwrap();
+        assert_eq!((op.level,op.min_entry_spread),(1,Some(Decimal::from(35))));
+        fill(&mut s,op,"37");
+        assert_eq!(s.time_adds_used,1);
+        assert_eq!(s.next_grid_level(),Some(2));
+        assert!(confirm(&mut s,t+4000,"37").is_none());
     }
 }
 

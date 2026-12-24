@@ -7,8 +7,8 @@ function Assert-CpaCheck([bool]$Valid,[string]$Message) {
     if (!$Valid) { $script:CpaBlocker=$Message; throw 'Upgrade check failed' }
 }
 function Test-CpaInteger($Value) { return ($Value -is [int] -or $Value -is [long]) }
-function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54') }
-function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54') }
+function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55') }
+function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55') }
 function Read-CpaLocal([string]$Route) {
     $req=[Net.HttpWebRequest]::Create("http://127.0.0.1:$Port$Route")
     $req.Method='GET'; $req.Proxy=$null; $req.AllowAutoRedirect=$false
@@ -420,9 +420,16 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc54 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc55 的正式 Windows 实盘包。'
         $singleHost=Test-CpaSingleHost $health.version
+        if ($health.version -ceq '0.2.0-rc.55') {
+            Assert-CpaCheck ($health.build.source_commit -is [string] -and
+                $health.build.source_commit -ceq '5c25c42b107f6a79fd2c6dce99bc14bc80515f2a' -and
+                $health.build.strategy_core_sha256 -is [string] -and
+                $health.build.strategy_core_sha256 -ceq 'b0f212195fe9bd952f3226d858117200446eb5c1cfcb7f52a64bc928c66104a5' -and
+                $health.build.target -is [string] -and $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc55 原版 Windows 构建。'
+        }
         if ($health.version -ceq '0.2.0-rc.54') {
             Assert-CpaCheck ($health.build.source_commit -is [string] -and
                 $health.build.source_commit -ceq '0dfc30c78d0aa3ee93fd41e756bcfdf2c7bbb5dd' -and
