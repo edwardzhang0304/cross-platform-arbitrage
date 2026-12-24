@@ -50,19 +50,22 @@ function Pullback-Sample($sample) {
   if ($null -eq $sample -or $sample -isnot [PSCustomObject]) { return $null }
   # Keep the decision clock from the strategy, never estimate it from the
   # five-second collector interval or the age of a quote.
-  $out=[ordered]@{}
+  # Explicit nulls avoid serializing an empty pipeline as {} in Windows PowerShell 5.1.
+  $out=[ordered]@{ direction=$null; trend=$null; reason_code=$null; reason=$null }
   foreach ($key in @('at_ms','peak_at_ms','confirmation_started_ms','confirmed_ms','required_ms')) {
     $n=$sample.$key
-    $out[$key]=if (($n -is [int] -or $n -is [long]) -and $n -ge 0 -and $n -lt 253402272000000) { $n }
+    $out[$key]=$null
+    if (($n -is [int] -or $n -is [long]) -and $n -ge 0 -and $n -lt 253402272000000) { $out[$key]=$n }
   }
   foreach ($key in @('high_8h','peak','last_filled_peak','next_peak_min','spread','protected_spread','pullback','required_pullback')) {
     $v=$sample.$key
-    $out[$key]=if ($v -is [string] -and $v -cmatch '\A-?[0-9]{1,29}(?:\.[0-9]{1,28})?\z') { $v }
+    $out[$key]=$null
+    if ($v -is [string] -and $v -cmatch '\A-?[0-9]{1,29}(?:\.[0-9]{1,28})?\z') { $out[$key]=$v }
   }
-  $out.direction=if ($sample.direction -is [string] -and $sample.direction -cin @('lighter_short','lighter_long')) { $sample.direction }
-  $out.trend=if ($sample.trend -is [string] -and $sample.trend -cin @('rising','falling','sideways')) { $sample.trend }
-  $out.reason_code=if ($sample.reason_code -is [string] -and $sample.reason_code -cmatch '\A[a-z][a-z0-9_]{0,63}\z') { $sample.reason_code }
-  $out.reason=if ($sample.reason -is [string] -and $sample.reason -match '[一-龥]') { (SafeText $sample.reason) -replace '[\r\n]+',' ' }
+  if ($sample.direction -is [string] -and $sample.direction -cin @('lighter_short','lighter_long')) { $out.direction=$sample.direction }
+  if ($sample.trend -is [string] -and $sample.trend -cin @('rising','falling','sideways')) { $out.trend=$sample.trend }
+  if ($sample.reason_code -is [string] -and $sample.reason_code -cmatch '\A[a-z][a-z0-9_]{0,63}\z') { $out.reason_code=$sample.reason_code }
+  if ($sample.reason -is [string] -and $sample.reason -match '[一-龥]') { $out.reason=(SafeText $sample.reason) -replace '[\r\n]+',' ' }
   return $out
 }
 function Pullback-View($details) {

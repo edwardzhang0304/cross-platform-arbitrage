@@ -81,7 +81,9 @@ try {
         $Current.reason_code -ne 'confirming' -or $Current.reason -ne '回落达标，正在连续确认') { throw 'Missing pullback peak, spread or confirmation evidence' }
     if ($Pullback.last_interruption.reason_code -ne 'depth' -or $Pullback.last_interruption.confirmed_ms -ne 2000 -or
         $null -ne $Pullback.last_interruption.spread -or $Pullback.last_confirmed.confirmed_ms -ne 3000 -or
-        $Pullback.last_confirmed.peak -cne '41' -or $null -ne $Pullback.last_confirmed.last_filled_peak) { throw 'Lost pullback history or null converted to zero' }
+        $Pullback.last_confirmed.peak -cne '41' -or $null -ne $Pullback.last_confirmed.last_filled_peak) {
+      throw ('Lost synthetic pullback history: '+($Pullback | ConvertTo-Json -Depth 4 -Compress))
+    }
     if (!$Summary.Contains('最近确认（确认时间）') -or !$Summary.Contains('峰值 41.00 U，回落 1.00 U，确认 3/3 秒，已完成确认') -or
         !$Summary.Contains('峰值 46.01 U，回落 1.12 U，确认 1.5/3 秒，回落达标，正在连续确认') -or
         !$Summary.Contains('最近中断') -or !$Summary.Contains('回落 —，确认 2/3 秒，本组可成交深度不足')) { throw 'Pullback summary missing or misleading' }
