@@ -2,7 +2,7 @@
 $Root=Join-Path $env:RUNNER_TEMP ('cpa-diagnostic-fixture-'+[guid]::NewGuid().ToString())
 $ExtraId='p-'+('1'*32)
 $ProfileIds=@('openai','anth',$ExtraId)
-$Data=Join-Path $Root '中文路径\原账本数据'
+$Data=Join-Path $Root '中文路径\原账本 数据'
 New-Item -ItemType Directory -Path $Data -Force | Out-Null
 try {
   python (Join-Path $PSScriptRoot 'test-diagnostics-fixtures.py') $Data
@@ -15,6 +15,8 @@ try {
   Expand-Archive $Zip.FullName (Join-Path $Root 'report')
   $Text=Get-Content (Join-Path $Root 'report/report.json') -Raw -Encoding utf8
   $Report=$Text | ConvertFrom-Json
+  if ($Report.ledgers.$ExtraId.entry_execution_stats.available -ne $false -or
+      $null -ne $Report.ledgers.anth.entry_execution_stats) { throw 'Missing EXE must leave ledger evidence intact and stats unavailable' }
   if ($Text -match 'synthetic-credential|0xaaaaaaaa|private\.invalid|unexpected_secret|private_key|vault-secret|profile-secret') { throw 'Diagnostic leaked synthetic private content' }
   foreach ($Market in $ProfileIds) {
     $Ledger=$Report.ledgers.$Market
@@ -69,13 +71,45 @@ try {
   if (@($Report.profiles | Where-Object { $_.id -eq $ExtraId })[0].capital_multiplier -ne 10) { throw 'Account capital tier lost from catalog' }
   foreach ($Path in $Before.Keys) { if ((Get-FileHash $Path -Algorithm SHA256).Hash -ne $Before[$Path]) { throw 'Read-only collector modified input' } }
   if (@(Get-ChildItem (Join-Path $Root 'report') -File).Count -ne 2) { throw 'Unexpected raw diagnostic attachments' }
+  # Exercise the packaged command contract before the Rust binary is built.
+  # The subsequent Windows smoke test uses the actual packaged EXE.
+  $Tools=Join-Path $Root '诊断 工具'
+  New-Item -ItemType Directory -Path $Tools | Out-Null
+  foreach ($file in 'Read-Diagnostics.ps1','DiagnosticsSqlite.cs') { Copy-Item (Join-Path $PSScriptRoot $file) $Tools }
+  $FixtureCollector=Join-Path $Tools 'Read-Diagnostics.ps1'
+  $Stub=Join-Path $Tools 'Fixture.cs'
+  @'
+using System;
+using System.IO;
+class Fixture {
+    public static int Main(string[] args) {
+        if (args.Length != 3 || args[0] != "entry-stats" || args[1] != "--source" || !File.Exists(args[2])) return 2;
+        string file = Path.GetFileName(args[2]);
+        File.AppendAllText("calls.txt", file + Environment.NewLine);
+        Console.Error.WriteLine("synthetic-credential");
+        Console.WriteLine(File.ReadAllText(file + ".json"));
+        return 0;
+    }
+}
+'@ | Set-Content -LiteralPath $Stub -Encoding ascii
+  $Compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+  $MockExe=Join-Path $Tools 'Cross-Platform-Arbitrage.exe'
+  & $Compiler /nologo /target:exe "/out:$MockExe" $Stub
+  if ($LASTEXITCODE) { throw 'Unable to compile diagnostic CLI fixture' }
+  $Empty=@{started=1;samples=0;unfilled=0;pending=1;incomplete=0;first_pair_count=0;partial_pair_count=0;needs_completion_count=0;completion_filled_count=0;rollback_count=0
+    first_pair_pct=$null;needs_completion_pct=$null;mean_unhedged_ms=$null;rollback_net_loss_u=$null;rollback_loss_per_100_u=$null}
+  $Complete=@{started=7;samples=4;unfilled=1;pending=1;incomplete=1;first_pair_count=2;partial_pair_count=1;needs_completion_count=2;completion_filled_count=1;rollback_count=1
+    first_pair_pct='50.00';needs_completion_pct='50.00';mean_unhedged_ms='512.25';rollback_net_loss_u='-0.05000000';rollback_loss_per_100_u='-1.25000000';unexpected_secret='synthetic-credential'}
+  $Reply=Join-Path $Tools 'inventory.sqlite.json'
+  @{available=$true;sequential=$Empty;parallel=$Complete;unclassified=3;unexpected_secret='synthetic-credential'} | ConvertTo-Json | Set-Content -LiteralPath $Reply -Encoding ascii
+  @{available=$true;sequential=$Complete;parallel=$Empty;unclassified=0} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Tools 'live.sqlite.json') -Encoding ascii
   $OnlineOutput=Join-Path $Root 'online-output'
   New-Item -ItemType Directory -Path $OnlineOutput | Out-Null
   $Server=Start-Process -FilePath (Get-Command python).Source -ArgumentList @(('"{0}"' -f (Join-Path $PSScriptRoot 'test-diagnostics-fixtures.py')),('"{0}"' -f $Data),'--serve') -PassThru
   try {
     for ($i=0; $i -lt 50 -and !(Test-Path (Join-Path $Data 'server-ready')); $i++) { Start-Sleep -Milliseconds 100 }
     if (!(Test-Path (Join-Path $Data 'server-ready'))) { throw 'Synthetic API failed to bind' }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Read-Diagnostics.ps1') -Port 19998 -DataDirectory $Data -OutputDirectory $OnlineOutput -Samples 1 -IntervalSeconds 0 -SkipNetwork
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $FixtureCollector -Port 19998 -DataDirectory $Data -OutputDirectory $OnlineOutput -Samples 1 -IntervalSeconds 0 -SkipNetwork
     if ($LASTEXITCODE) { throw 'Loaded-account collector failed' }
     $OnlineZip=Get-ChildItem $OnlineOutput -Filter '*.zip' | Select-Object -First 1
     Expand-Archive $OnlineZip.FullName (Join-Path $OnlineOutput 'report')
@@ -92,7 +126,18 @@ try {
         $Entry.spread_concession -ne '1' -or $Entry.spread_floor -ne '5') { throw 'Parallel entry policy missing from diagnostics' }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
     $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
-    if ($OnlineReport.tool_version -ne 'rc60' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    if ($OnlineReport.tool_version -ne 'rc61' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    $Stats=$OnlineReport.ledgers.$ExtraId.entry_execution_stats
+    if (!$Stats.available -or $Stats.unclassified -ne 3 -or $Stats.sequential.samples -ne 0 -or
+        $null -ne $Stats.sequential.first_pair_pct -or $Stats.parallel.samples -ne 4 -or
+        $Stats.parallel.needs_completion_count -ne 2 -or $Stats.parallel.completion_filled_count -ne 1 -or
+        $Stats.parallel.rollback_loss_per_100_u -cne '-1.25000000' -or
+        $OnlineReport.ledgers.openai.entry_execution_stats.sequential.samples -ne 4 -or
+        $null -ne $OnlineReport.ledgers.anth.entry_execution_stats -or
+        @(Get-Content -LiteralPath (Join-Path $Tools 'calls.txt')).Count -ne 2) { throw 'Entry stats lost or mixed accounts or dispatch modes' }
+    foreach ($marker in '先后发单','同时发单','暂无有效样本','首轮配对成功率 50.00%','需补单比例 50.00%','实际补腿有成交 1 次','平均单边持仓 512.25 毫秒','回滚净损失 -1.25 U','无法归类 3 次') {
+      if (!$Summary.Contains($marker)) { throw "Missing entry stats summary: $marker" }
+    }
     $Pullback=$Extra.pullback_diagnostics
     $Current=$Pullback.current
     if ($Current.peak -cne '46.01' -or $Current.high_8h -cne '46.01' -or $Current.at_ms-$Current.peak_at_ms -ne 7000 -or
@@ -134,13 +179,16 @@ try {
     $SingleOutput=Join-Path $Root 'single-output'
     New-Item -ItemType Directory -Path $SingleOutput | Out-Null
     New-Item -ItemType File -Path (Join-Path $Data 'single-profile') | Out-Null
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Read-Diagnostics.ps1') -Port 19998 -DataDirectory $Data -OutputDirectory $SingleOutput -Samples 1 -IntervalSeconds 0 -SkipNetwork
+    $Complete.first_pair_pct='synthetic-credential'
+    @{available=$true;sequential=$Empty;parallel=$Complete;unclassified=0} | ConvertTo-Json | Set-Content -LiteralPath $Reply -Encoding ascii
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $FixtureCollector -Port 19998 -DataDirectory $Data -OutputDirectory $SingleOutput -Samples 1 -IntervalSeconds 0 -SkipNetwork
     if ($LASTEXITCODE) { throw 'Single-account collector failed' }
     $SingleZip=Get-ChildItem $SingleOutput -Filter '*.zip' | Select-Object -First 1
     Expand-Archive $SingleZip.FullName (Join-Path $SingleOutput 'report')
     $SingleText=Get-Content (Join-Path $SingleOutput 'report/report.json') -Raw -Encoding utf8
     $Single=$SingleText | ConvertFrom-Json
     $SingleSummary=Get-Content (Join-Path $SingleOutput 'report/说明.txt') -Raw -Encoding utf8
+    if ($Single.ledgers.$ExtraId.entry_execution_stats.available -ne $false -or !$SingleSummary.Contains('统计不可用')) { throw 'Invalid stats must fail closed' }
     $FirstPeak=$Single.observations[0].pullback_diagnostics
     if (($SingleText+$SingleSummary) -match 'synthetic-credential|unexpected_secret|private_key' -or
         $null -ne $FirstPeak.current.peak -or $null -ne $FirstPeak.current.pullback -or $null -ne $FirstPeak.current.confirmation_started_ms -or

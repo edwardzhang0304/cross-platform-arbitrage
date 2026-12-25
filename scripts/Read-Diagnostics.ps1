@@ -76,7 +76,7 @@ function Pullback-View($details) {
     last_confirmed=(Pullback-Sample $details.last_confirmed)
   }
 }
-function Pullback-Amount($value) {
+function Format-Amount($value) {
   $amount=[decimal]0
   $culture=[Globalization.CultureInfo]::InvariantCulture
   if ($null -eq $value -or ![decimal]::TryParse($value,[Globalization.NumberStyles]::Number,$culture,[ref]$amount)) { return '—' }
@@ -85,8 +85,8 @@ function Pullback-Amount($value) {
 }
 function Pullback-Text($sample) {
   $at=if ($null -ne $sample.at_ms) { [DateTimeOffset]::FromUnixTimeMilliseconds($sample.at_ms).ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm:ss') } else { '时间未知' }
-  $peak=Pullback-Amount $sample.peak
-  $drop=Pullback-Amount $sample.pullback
+  $peak=Format-Amount $sample.peak
+  $drop=Format-Amount $sample.pullback
   $progress=if ($null -ne $sample.confirmed_ms -and $null -ne $sample.required_ms) {
     [string]::Format([Globalization.CultureInfo]::InvariantCulture,'{0:0.###}/{1:0.###} 秒',($sample.confirmed_ms/1000.0),($sample.required_ms/1000.0))
   } else { '—' }
@@ -287,6 +287,61 @@ function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1,[switch]$Parallel
   })
   return [ordered]@{limit=$limit; capped=($rows.Count -eq $limit); events=$events}
 }
+function Read-EntryStats([string]$Path) {
+  # The packaged CLI reads one consistent SQLite snapshot. It exits before host startup.
+  if ($Path.Contains('"')) { throw 'Invalid ledger path' }
+  $pi=New-Object Diagnostics.ProcessStartInfo
+  $pi.FileName=Join-Path $PSScriptRoot 'Cross-Platform-Arbitrage.exe'
+  $pi.WorkingDirectory=$PSScriptRoot
+  $pi.Arguments='entry-stats --source "{0}"' -f $Path
+  $pi.UseShellExecute=$false; $pi.CreateNoWindow=$true
+  $pi.RedirectStandardOutput=$true; $pi.RedirectStandardError=$true
+  $child=[Diagnostics.Process]::Start($pi)
+  try {
+    $stdout=$child.StandardOutput.ReadToEndAsync()
+    $stderr=$child.StandardError.ReadToEndAsync()
+    if (!$child.WaitForExit(20000)) { $child.Kill(); throw 'Entry stats timed out' }
+    if ($child.ExitCode -ne 0 -or $stdout.Result.Length -gt 4096) { throw 'Entry stats unavailable' }
+    $raw=$stdout.Result | ConvertFrom-Json
+  } finally { $child.Dispose() }
+  # Project only numeric aggregate fields. Never include raw stdout, stderr or exception details.
+  if ($raw.available -isnot [bool] -or !$raw.available -or
+      ($raw.unclassified -isnot [int] -and $raw.unclassified -isnot [long]) -or $raw.unclassified -lt 0) {
+    throw 'No valid entry statistics'
+  }
+  $result=[ordered]@{available=$true; unclassified=$raw.unclassified}
+  foreach ($mode in 'sequential','parallel') {
+    $bucket=[ordered]@{}
+    foreach ($key in 'started','samples','unfilled','pending','incomplete','first_pair_count','partial_pair_count','needs_completion_count','completion_filled_count','rollback_count') {
+      $n=$raw.$mode.$key
+      if (($n -isnot [int] -and $n -isnot [long]) -or $n -lt 0) { throw 'Invalid entry count' }
+      $bucket[$key]=$n
+    }
+    foreach ($key in 'first_pair_pct','needs_completion_pct','mean_unhedged_ms','rollback_net_loss_u','rollback_loss_per_100_u') {
+      $v=$raw.$mode.$key
+      if ($null -eq $v -and $bucket.samples -eq 0) { $bucket[$key]=$null; continue }
+      if ($v -isnot [string] -or $v -cnotmatch '\A-?[0-9]{1,20}(?:\.[0-9]{1,8})?\z') { throw 'Invalid entry metric' }
+      $bucket[$key]=$v
+    }
+    $result[$mode]=$bucket
+  }
+  return $result
+}
+function EntryStats-Text($stats) {
+  if (!$stats.available) { return '统计不可用，请查看采集问题。' }
+  $labels=[ordered]@{sequential='先后发单'; parallel='同时发单'}
+  foreach ($mode in $labels.Keys) {
+    $b=$stats[$mode]
+    "$($labels[$mode])  发起 $($b.started) 次，有效 $($b.samples) 次，未成交 $($b.unfilled) 次，未完成 $($b.pending) 次，记录不全 $($b.incomplete) 次"
+    if (!$b.samples) { '  暂无有效样本。'; continue }
+    "  首轮配对成功率 $($b.first_pair_pct)%（$($b.first_pair_count) 次，含部分等量配成 $($b.partial_pair_count) 次）"
+    "  需补单比例 $($b.needs_completion_pct)%（$($b.needs_completion_count) 次），实际补腿有成交 $($b.completion_filled_count) 次"
+    "  平均单边持仓 $($b.mean_unhedged_ms) 毫秒，回滚 $($b.rollback_count) 次，每 100 次有效开仓的回滚净损失 $(Format-Amount $b.rollback_loss_per_100_u)"
+  }
+  "无法归类 $($stats.unclassified) 次。仅统计有成交、已结束且记录完整的开仓和加仓，每次只计一笔。"
+  '首轮两边成交量不等即需补单，包含直接回滚。单边时长按实际成交时间累计两边数量不等的时段。'
+  '回滚净损失含对应手续费，不含资金费，负数表示净赚。'
+}
 function Market-Evidence($e) {
   if ($null -eq $e) { return $null }
   return [ordered]@{
@@ -382,7 +437,11 @@ try {
     $market=[string]$profile.id
     $relative=if ($market -eq 'openai') { 'runtime\openai-inventory\live.sqlite' } else { "profiles\$market-live\runtime\inventory.sqlite" }
     $path=Join-Path $root $relative
-    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { $disk[$market]=@{available=$false; reason='ledger not found'}; continue }
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+      $disk[$market]=@{available=$false; reason='ledger not found'}
+      if ($profile.market -eq 'openai') { $disk[$market].entry_execution_stats=@{available=$false} }
+      continue
+    }
     $entry=[ordered]@{profile_id=$market; market=$profile.market; profile_label=(SafeText $profile.label); available=$true; readonly=$true; bytes=(Get-Item -LiteralPath $path).Length}
     try {
       $raw=@([CpaDiagnosticsSqlite]::State($path)); $state=if ($raw.Count) { $raw[0] | ConvertFrom-Json } else { $null }
@@ -414,6 +473,13 @@ try {
         catch { $entry.parallel_entry_events_error='Parallel entry query incomplete or bounded timeout'; $script:Problems.Add("Parallel entry query incomplete: $market") }
       }
     } catch { $entry.error='Readonly ledger query failed'; $script:Problems.Add("Readonly ledger query failed: $market ($($_.Exception.GetType().Name))") }
+    if ($profile.market -eq 'openai') {
+      try { $entry.entry_execution_stats=Read-EntryStats $path }
+      catch {
+        $entry.entry_execution_stats=[ordered]@{available=$false}
+        $script:Problems.Add("Historical entry statistics unavailable: $market")
+      }
+    }
     $disk[$market]=$entry
   }
 } catch { $script:Problems.Add("System SQLite bridge unavailable ($($_.Exception.GetType().Name))") }
@@ -428,10 +494,10 @@ if (!$SkipNetwork) { $clock.public_references=@((Public-Clock 'https://api.hyper
 $space=$null
 try { $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($root)); $space=[ordered]@{available_bytes=$drive.AvailableFreeSpace; total_bytes=$drive.TotalSize} } catch {}
 $report=[ordered]@{
-  schema=1; tool_version='rc60'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
+  schema=1; tool_version='rc61'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
   health=$health; requested_data_dir=$DataDirectory; active_data_dir=$root; processes=$processes
   profiles=$profiles; observations=$captured.ToArray(); ledgers=$disk; clock=$clock; disk_space=$space; collection_problems=$script:Problems.ToArray()
-  limits='Separate readonly observations. Each event query allows 2 seconds. Parallel entries cover up to 30 rows from the last 65536 sequence numbers. Other event queries and fills cap at 120 rows each. Null means unavailable. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
+  limits='Separate readonly observations. OPENAI entry_execution_stats uses all retained history in a separate snapshot with a 20 second timeout. Detail event queries allow 2 seconds. Parallel entries cover up to 30 rows from the last 65536 sequence numbers. Other detail event queries and fills cap at 120 rows each. Null means unavailable. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
 }
 $name='CPA-Diagnostics-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6)
 $tmp=Join-Path ([IO.Path]::GetTempPath()) $name
@@ -444,6 +510,12 @@ try {
   $lines=@('多平台套利：只读诊断包','将整个 ZIP 发给排查人员，不需要再发送 data 或密钥。',"生成时间：$($report.generated_utc)","版本：$($health.version)","数据目录：$root",'')
   foreach ($o in $captured) { $lines+="$($o.profile_label) [$($o.profile_id)] $($o.market): available=$($o.available), loaded=$($o.loaded), status=$($o.snapshot.status), flags=$($o.flags -join ',')" }
   foreach ($profile in $profiles) {
+    if ($profile.market -eq 'openai') {
+      $lines+=@('',"$($profile.label) 开仓执行统计（含加仓，账本全部历史）")
+      if ($disk[$profile.id].reason -eq 'ledger not found') { $lines+='未找到该账户账本。' }
+      else { $lines+=@(EntryStats-Text ($disk[$profile.id].entry_execution_stats)) }
+      $lines+=''
+    }
     $last=$captured | Where-Object { $_.profile_id -eq $profile.id -and $null -ne $_.pullback_diagnostics.current } | Select-Object -Last 1
     if ($null -eq $last) { continue }
     $diag=$last.pullback_diagnostics

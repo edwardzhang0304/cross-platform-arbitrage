@@ -4,6 +4,8 @@
 
 源码仓库：[edwardzhang0304/cross-platform-arbitrage](https://github.com/edwardzhang0304/cross-platform-arbitrage)。原仓库名为 `openai-paired-trader`。
 
+rc.61 的诊断包按先后发单、同时发单分开统计 OPENAI 开仓和加仓，包含原账本中可核对的历史记录。实盘策略不变。[从 rc.60 复制 data 升级](docs/rc61升级步骤.txt)，包内文件为「rc61升级说明.txt」。
+
 rc.60 的 OPENAI 首次开仓和加仓改为两边同时发单。核对成交后，最多补一次差额，仍未配对的部分走回滚。原开仓门槛、止盈、止损和紧急平仓规则不变。[从 rc.59 复制 data 升级](docs/rc60升级步骤.txt)，包内文件为「rc60升级说明.txt」。
 
 rc.59 按同一笔 Lighter 市价单的成交数量加权均价核对价格，支持接续正常平仓时低于最低下单金额的 Lighter 差额。**加载原账本后即可能自动发出真实配平订单。** [从 rc.58 复制 data 升级](docs/rc59升级步骤.txt)，包内文件为「rc59升级说明.txt」。
@@ -72,11 +74,17 @@ rc.26 统一控制中心、账户管理和实盘监控的毛玻璃界面与共�
 
 1. 从本仓库成功的 GitHub Actions 运行中下载 `verified-windows`，使用其中的 `Cross-Platform-Arbitrage-Windows-x64.zip`。目前只交付 Windows 包；发布前验证 Windows live/paper 的同一核心、参数和决策轨迹。
 2. **解压整个文件夹**到本机，例如 `D:\Cross-Platform-Arbitrage`。不要在压缩包内直接运行。
-3. 从 rc.59 升级时，请按 [rc.60 升级步骤](docs/rc60升级步骤.txt) 核对旧后台。确认旧进程已退出并备份后，复制整个 `data`，再双击新目录的 `Cross-Platform-Arbitrage.exe`。
+3. 从 rc.60 升级时，请按 [rc.61 升级步骤](docs/rc61升级步骤.txt) 核对旧后台。确认旧进程已退出并备份后，复制整个 `data`，再双击新目录的 `Cross-Platform-Arbitrage.exe`。
 4. 核对账户管理中的「OPENAI 账户」和原账本。若升级后出现未配置的默认账户，先核对目录，切勿新建账本。全新安装才需要填写公开账户信息和**交易 API 私钥**。
 5. 解锁 → 只读检查 → 确认旧电脑程序已关闭 → 加载账户和账本 → 查看实盘监控 → 本人点击启动实盘策略。
 
 用户电脑不需要安装 Rust、Python、Node 或 Visual C++ 运行库。目标系统为 Windows 10/11 **x64**（Intel/AMD）；ARM64 不作为本版本的已验证目标。
+
+## 对比先后发单与同时发单
+
+在 rc.61 目录双击 `Run-Diagnostics.cmd`，打开诊断包里的 `说明.txt` 查看两组统计。每次开仓或加仓只算一次，按原单的发单方式归组。统计读取该账户原账本中可核对的全部历史，包含升级前的操作。没有样本时指标留空。
+
+四项指标为首轮配对成功率、需补单比例、平均单边持仓时间、每 100 次有效开仓的回滚净损失。样本数与排除情况见 `report.json` 中各账户的 `entry_execution_stats`。[查看统计口径](docs/故障排查与处理流程.md#开仓和加仓统计)。
 
 ## 排查回落加仓
 

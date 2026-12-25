@@ -3,6 +3,7 @@ compile_error!("Build paper and live executables separately; do not enable both 
 pub mod config;
 pub mod build_info;
 pub mod domain;
+pub mod entry_stats;
 pub mod hyperliquid;
 pub mod lighter;
 mod lighter_keepalive;

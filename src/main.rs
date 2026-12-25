@@ -16,6 +16,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Read one OPENAI ledger for Run-Diagnostics. Never open a trading session.
+    EntryStats { #[arg(long)] source: PathBuf },
     /// Only copies account configuration and consistent ledger; never reads keys.
     ExportLegacy { #[arg(long)] source: PathBuf, #[arg(long)] account_config: PathBuf, #[arg(long)] output: PathBuf },
 }
@@ -39,8 +41,18 @@ async fn run() -> Result<()> {
         println!("{}", openai_paired_trader::build_info::current());
         return Ok(());
     }
-    if let Some(Command::ExportLegacy {source, account_config, output}) = cli.command {
-        return portable::export_legacy(&source, &account_config, &output);
+    match cli.command {
+        Some(Command::EntryStats { source }) => {
+            // Even on failure, do not print database errors or show the startup dialog.
+            let report = openai_paired_trader::entry_stats::read(&source)
+                .unwrap_or_else(|_| serde_json::json!({"available":false}));
+            println!("{report}");
+            return Ok(());
+        }
+        Some(Command::ExportLegacy {source, account_config, output}) => {
+            return portable::export_legacy(&source, &account_config, &output);
+        }
+        None => {}
     }
     let exe = std::env::current_exe()?;
     let data = cli.data_dir.unwrap_or_else(|| exe.parent().unwrap().join("data"));

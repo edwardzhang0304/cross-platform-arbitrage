@@ -83,9 +83,34 @@ try {
   if ($PreviewReply.ok -ne $false -or $PreviewReply.data.ticket) { throw 'Unloaded account received a manual trade quote' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc60升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc61升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
+  # No loaded account. Give the bundled collector a synthetic, empty history
+  # while the EXE is already serving HTTP, so CLI routing is exercised too.
+  $StatsId=$ExtraProfile.id
+  $StatsSource=Join-Path $Root "profiles\$StatsId-live\runtime\inventory.sqlite"
+  $StatsExe=(Resolve-Path -LiteralPath $Exe).Path
+  @'
+import json, pathlib, sqlite3, subprocess, sys
+path = pathlib.Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+missing = path.with_name("missing ledger.sqlite")
+probe = subprocess.run([sys.argv[2], "entry-stats", "--source", str(missing)],
+                       capture_output=True, timeout=15)
+if missing.exists() or probe.returncode != 0 or json.loads(probe.stdout) != {"available": False}:
+    raise RuntimeError("Missing ledger created or misreported as a valid sample")
+path.touch(exist_ok=False)
+state = dict(config=dict(market="openai"), fills={}, pending=None, lots=[],
+             positions=[dict(units=0), dict(units=0)])
+with sqlite3.connect(path) as db:
+    db.execute("CREATE TABLE state(id INTEGER PRIMARY KEY, body TEXT)")
+    db.execute("INSERT INTO state VALUES(1, ?)", (json.dumps(state),))
+    db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, at_ms INTEGER, kind TEXT, body TEXT)")
+db.close()
+'@ | python - $StatsSource $StatsExe
+  if ($LASTEXITCODE) { throw 'Entry statistics fixture failed' }
+  $BeforeStats=(Get-FileHash -LiteralPath $StatsSource -Algorithm SHA256).Hash
   $Collector=Join-Path (Split-Path $Exe) 'Read-Diagnostics.ps1'
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Collector -Port $Port -DataDirectory $Root -OutputDirectory $Root -Samples 1 -IntervalSeconds 0 -SkipNetwork
   if ($LASTEXITCODE) { throw 'Packaged diagnostics failed on Windows PowerShell' }
@@ -94,6 +119,17 @@ try {
   $ReportText=Get-Content (Join-Path $Root 'diagnostics-check/report.json') -Raw -Encoding utf8
   $Report=$ReportText | ConvertFrom-Json
   if ($ReportText.Contains($Status.csrf) -or !$Report.read_only -or $Report.observations.Count -ne 3) { throw 'Diagnostic redaction or schema failed' }
+  $Stats=$Report.ledgers.$StatsId.entry_execution_stats
+  if (!$Stats.available -or (Get-FileHash -LiteralPath $StatsSource -Algorithm SHA256).Hash -ne $BeforeStats) {
+    throw 'Packaged entry statistics unavailable or changed the ledger'
+  }
+  foreach ($Mode in 'sequential','parallel') {
+    if ($Stats.$Mode.samples -ne 0) { throw "Expected no $Mode samples" }
+    foreach ($Field in 'first_pair_pct','needs_completion_pct','mean_unhedged_ms','rollback_net_loss_u','rollback_loss_per_100_u') {
+      if (!$Stats.$Mode.PSObject.Properties[$Field] -or $null -ne $Stats.$Mode.$Field) { throw "Empty $Mode metric $Field must be null" }
+    }
+  }
+  Remove-Item -LiteralPath $StatsSource
   foreach ($Observation in $Report.observations) {
     Assert-OpenaiEntryPolicy $Observation.recovery_policy.openai_entry
     if (!$Observation.available -or $Observation.loaded -or $null -ne $Observation.snapshot) { throw 'Unloaded account misreported as a position' }
