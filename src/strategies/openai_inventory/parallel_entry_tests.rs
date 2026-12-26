@@ -38,7 +38,11 @@ struct Backend {
 }
 
 impl VenueBackend for Backend {
-    fn submit_checked(&mut self, r: OrderRequest, expected: Option<i64>) -> BoxFuture<'_, OrderResult> {
+    fn submit_checked(
+        &mut self,
+        r: OrderRequest,
+        expected: Option<i64>,
+    ) -> BoxFuture<'_, OrderResult> {
         assert_eq!(
             expected,
             Some(self.exchange.lock().unwrap().account.position_units)
@@ -48,6 +52,14 @@ impl VenueBackend for Backend {
 
     fn submit(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
         Box::pin(async move {
+            if !r.reduce_only && !r.id.contains("-v2-min-") {
+                assert_eq!(
+                    venue::entry_preflight_ms().is_some(),
+                    r.venue == Venue::Lighter
+                );
+                venue::timed_entry_step(venue::EntryStep::Preflight, async {}).await;
+                venue::timed_entry_step(venue::EntryStep::Send, async {}).await;
+            }
             if let Some(gate) = self.gate.take() {
                 // Neither venue can acknowledge until both receive their IOC.
                 gate.wait().await;
@@ -68,7 +80,8 @@ impl VenueBackend for Backend {
                 }
             }
             ex.account.position_units += units * r.side.sign();
-            let price = MarketPair::Openai.protected_price(r.venue, r.limit, r.side == Side::Buy)?;
+            let price =
+                MarketPair::Openai.protected_price(r.venue, r.limit, r.side == Side::Buy)?;
             let fee = if r.id.contains("-v2-min-") {
                 Decimal::new(1, 4)
             } else {
@@ -113,8 +126,14 @@ impl VenueBackend for Backend {
 
     fn lookup(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
         Box::pin(async move {
+            assert!(venue::entry_preflight_ms().is_none());
+            venue::timed_entry_step(venue::EntryStep::Orders, async {}).await;
+            venue::timed_entry_step(venue::EntryStep::Fills, async {}).await;
             let mut ex = self.exchange.lock().unwrap();
-            let (id, receipt) = ex.unresolved.take().expect("queried an already terminal order");
+            let (id, receipt) = ex
+                .unresolved
+                .take()
+                .expect("queried an already terminal order");
             assert_eq!(id, r.id);
             ex.lookups.push(id);
             Ok(receipt)
@@ -263,7 +282,13 @@ impl Run {
         self.exchanges[i].lock().unwrap().sent.clone()
     }
     fn entry(&self) -> &ParallelEntry {
-        self.s.pending.as_ref().unwrap().parallel_entry.as_ref().unwrap()
+        self.s
+            .pending
+            .as_ref()
+            .unwrap()
+            .parallel_entry
+            .as_ref()
+            .unwrap()
     }
     fn assert_balanced(&self, n: i64) {
         assert!(self.s.pending.is_none(), "{}", self.s.reason);
@@ -314,7 +339,8 @@ async fn seven_thousandths_above_minimum_complete_only_the_difference_on_either_
             let mut b = quotes(&r.s, "30", r.now);
             // Reprice only the unfilled leg by 0.8 U. The strict initial budget
             // no longer works, but completion can concede up to 1 U per unit.
-            let delta = Decimal::new(8, 1) * Decimal::from(r.s.direction.open_side(b_venue(missing)).sign());
+            let delta = Decimal::new(8, 1)
+                * Decimal::from(r.s.direction.open_side(b_venue(missing)).sign());
             b[missing].asks[0].price += delta;
             b[missing].bids[0].price += delta;
             r.drive(b, r.now).await;
@@ -323,7 +349,10 @@ async fn seven_thousandths_above_minimum_complete_only_the_difference_on_either_
                 (req.venue.index(), req.units, req.reduce_only),
                 (missing, 70, false)
             );
-            assert!(req.expires_ms <= r.entry().started_ms + 5000);
+            assert_eq!(
+                req.expires_ms,
+                (req.created_ms + 3000).min(r.entry().started_ms + 10000)
+            );
             assert!(r.s.config.quantity(req.units) * req.limit >= Decimal::TEN);
             r.tick("30").await;
             r.assert_balanced(QTY);
@@ -363,7 +392,7 @@ async fn deadline_and_pause_and_cost_never_repeat_the_original_hedge_or_close_th
         let mut r = Run::new(false, [vec![Done(900)], vec![Done(QTY), Lost(70)]]);
         r.tick("30").await;
         match reason {
-            "deadline" => r.now = r.entry().started_ms + 5000,
+            "deadline" => r.now = r.entry().started_ms + 10000,
             "pause" => r.s.paused = true,
             "funding" => r.s.funding_synced_ms = 0,
             _ => {}
@@ -395,7 +424,13 @@ async fn subminimum_gap_is_never_rounded_up_as_a_completion() {
         }
         r.drive(b.clone(), t).await;
         assert!(r.entry().rollback && r.entry().completion.is_none());
-        let m = r.s.pending.as_ref().unwrap().minimum_recovery.as_ref().unwrap();
+        let m =
+            r.s.pending
+                .as_ref()
+                .unwrap()
+                .minimum_recovery
+                .as_ref()
+                .unwrap();
         assert_eq!(m.original_units, 70);
         assert_eq!(usize::from(!m.lighter), 1 - missing);
         assert_eq!((r.sent(0).len(), r.sent(1).len()), (1, 1));
@@ -415,9 +450,11 @@ async fn subminimum_gap_is_never_rounded_up_as_a_completion() {
         let mut a = None;
         let books = std::sync::RwLock::new(b);
         for _ in 0..3 {
-            execution::minimum_recovery::advance(&mut r.s, &mut r.db, &r.workers, &books, &mut a, &mut note)
-                .await
-                .unwrap();
+            execution::minimum_recovery::advance(
+                &mut r.s, &mut r.db, &r.workers, &books, &mut a, &mut note,
+            )
+            .await
+            .unwrap();
             assert!(note.is_empty(), "{note}");
         }
         let orders = r.sent(i);
@@ -487,6 +524,8 @@ pub(crate) fn trace(mode: Mode) -> Vec<serde_json::Value> {
             let b = quotes(&s, "30", start);
             let mut op = s.pending.take().unwrap();
             op.parallel_entry = Some(ParallelEntry {
+                completion_cutoff_ms: Some(start + 10_000),
+                timing: None,
                 started_ms: start,
                 observed_ms: start,
                 completion: None,
@@ -520,15 +559,19 @@ pub(crate) fn trace(mode: Mode) -> Vec<serde_json::Value> {
                 }
             }
             s.pending = Some(op);
-            for (elapsed, drift, eligible) in
-                [(1, 0, true), (4999, 1, true), (5000, 0, false), (50, 2, false)]
-            {
+            for (elapsed, drift, eligible) in [
+                (1, 0, true),
+                (7920, 1, true),
+                (10000, 0, false),
+                (50, 2, false),
+            ] {
                 let t = start + elapsed;
                 let mut books = quotes(&s, "30", t);
                 let delta = Decimal::from(drift * s.direction.open_side(b_venue(i)).sign());
                 books[i].asks[0].price += delta;
                 books[i].bids[0].price += delta;
-                let request = execution::parallel_entry::completion(&s, &books, &accounts(&s, t), t).ok();
+                let request =
+                    execution::parallel_entry::completion(&s, &books, &accounts(&s, t), t).ok();
                 assert_eq!(request.is_some(), eligible);
                 trace.push(serde_json::json!({"parallel_entry":request,"ms":elapsed,"move":drift,"reverse":reverse,"missing":i}));
             }
@@ -563,4 +606,155 @@ async fn concession_never_crosses_five_or_a_reconciled_limit_after_restart() {
         .unwrap()
         .completion = Some(complete);
     assert!(execution::parallel_entry::verify(&r.s, r.s.pending.as_ref().unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn separate_three_second_completion_window_is_capped_at_ten_and_legacy_expiry_is_unchanged() {
+    use execution::parallel_entry::{completion, valid_completion_time, verify};
+    for reverse in [false, true] {
+        for missing in 0..2 {
+            let mut script = [vec![Done(QTY)], vec![Done(QTY)]];
+            script[missing] = vec![Done(900)];
+            let mut r = Run::new(reverse, script);
+            r.tick("30").await;
+            let start = r.entry().started_ms;
+            assert_eq!(r.entry().completion_cutoff_ms, Some(start + 10000));
+            for elapsed in [4500, 5000, 6000, 7000, 7920, 9999, 10_000, 10300] {
+                let now = start + elapsed;
+                let a = accounts(&r.s, now);
+                let b = quotes(&r.s, "30", now);
+                let got = completion(&r.s, &b, &a, now);
+                if elapsed >= 10000 {
+                    assert_eq!(got.unwrap_err().to_string(), "补差时间已过");
+                    continue;
+                }
+                let mut order = got.unwrap();
+                assert_eq!(order.created_ms, now);
+                assert_eq!(order.expires_ms - now, 3000.min(10000 - elapsed));
+                assert_eq!(order.units, 70);
+                assert!(valid_completion_time(r.entry(), &order));
+                order.expires_ms += 1;
+                assert!(!valid_completion_time(r.entry(), &order));
+                let mut modified = r.s.pending.clone().unwrap();
+                modified.parallel_entry.as_mut().unwrap().completion = Some(order);
+                assert!(verify(&r.s, &modified).is_err());
+            }
+            let mut legacy = serde_json::to_value(r.s.pending.take().unwrap()).unwrap();
+            let pe = legacy["parallel_entry"].as_object_mut().unwrap();
+            pe.remove("timing");
+            pe.remove("completion_cutoff_ms");
+            r.s.pending = Some(serde_json::from_value(legacy).unwrap());
+            let at = start + 5000;
+            assert!(completion(&r.s, &quotes(&r.s, "30", at), &accounts(&r.s, at), at).is_err());
+            let at = start + 4900;
+            let old = completion(&r.s, &quotes(&r.s, "30", at), &accounts(&r.s, at), at).unwrap();
+            assert_eq!(old.expires_ms, start + 5000);
+            assert!(valid_completion_time(
+                r.entry(),
+                &OrderRequest {
+                    created_ms: start,
+                    ..old
+                }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_originals_can_complete_once_and_keep_timings_after_a_lost_receipt_and_restart() {
+    let mut r = Run::new(false, [vec![Done(QTY)], vec![Lost(420), Lost(550)]]);
+    r.tick("30").await;
+    // Simulate an earlier dispatch without using a timer or live exchange.
+    let op = r.s.pending.as_mut().unwrap();
+    let shift = 7200;
+    op.created_ms -= shift;
+    for orig in [op.first.as_mut().unwrap(), op.hedge.as_mut().unwrap()] {
+        orig.created_ms -= shift;
+        orig.expires_ms -= shift;
+        if let Some(s) = orig.signed_expires_ms.as_mut() {
+            *s -= shift;
+        }
+    }
+    let pe = op.parallel_entry.as_mut().unwrap();
+    pe.started_ms -= shift;
+    *pe.completion_cutoff_ms.as_mut().unwrap() -= shift;
+    pe.timing.as_mut().unwrap().started_ms -= shift;
+    let start = pe.started_ms;
+    r.tick("30").await;
+    assert!(r.entry().completion.is_none());
+    r.tick("30").await;
+    let completion = r.entry().completion.as_ref().unwrap().clone();
+    assert_eq!(completion.units, 550);
+    assert_eq!(completion.expires_ms, start + 10_000);
+    assert!(completion.created_ms >= start + shift);
+    assert!(!r.entry().completion_terminal);
+    assert_eq!(r.sent(1).len(), 2);
+    let t = r.entry().timing.as_ref().unwrap();
+    assert!(t.originals_confirmed_ms.unwrap() >= shift);
+    assert!(t.accounts_verified_ms >= t.originals_confirmed_ms);
+    assert_eq!(
+        t.completion_window_ms,
+        Some(completion.expires_ms - completion.created_ms)
+    );
+    assert!(t.completion_submit_ms.is_some());
+    let temp = Temp::new();
+    temp.restart(&mut r);
+    r.now = start + 11_000;
+    r.tick("30").await;
+    r.tick("30").await;
+    r.assert_balanced(QTY);
+    assert_eq!((r.sent(0).len(), r.sent(1).len()), (1, 2));
+    assert_eq!(
+        r.exchanges[1].lock().unwrap().lookups.last(),
+        Some(&completion.id)
+    );
+    r.db = Store::offline_replay(&r.s.config).unwrap().0;
+    let db = rusqlite::Connection::open(temp.0.join("state.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM events WHERE kind='parallel_entry_reconciled'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(event["pending"].is_null());
+    let t = &event["entry_timing"];
+    assert!(t["total_ms"].as_u64().unwrap() >= 11000);
+    assert!(t["rollback_submit_ms"].is_null());
+    assert_eq!(t["entropy"]["lookup_count"], 2);
+    assert_eq!(t["lighter"]["lookup_count"], 0);
+    for k in [
+        "orders_ms",
+        "fills_ms",
+        "send_ms",
+        "preflight_ms",
+        "accounts_ms",
+        "submit_ms",
+        "lookup_ms",
+    ] {
+        assert!(t["entropy"][k].is_u64(), "{k} {t}");
+    }
+    assert!(t["lighter"]["lookup_ms"].is_null());
+}
+
+#[tokio::test]
+async fn expired_unknown_is_only_looked_up_and_rollback_does_not_reopen_completion() {
+    let mut r = Run::new(false, [vec![Lost(QTY), Lost(70)], vec![Done(900)]]);
+    r.tick("30").await;
+    r.now = r.entry().started_ms + 12000;
+    r.tick("30").await;
+    assert_eq!((r.sent(0).len(), r.sent(1).len()), (1, 1));
+    r.tick("30").await;
+    assert!(r.entry().rollback && r.entry().completion.is_none());
+    assert_eq!(
+        r.entry().timing.as_ref().unwrap().completion_window_ms,
+        Some(0)
+    );
+    assert!(r.sent(0)[1].reduce_only);
+    Temp::new().restart(&mut r);
+    r.tick("30").await;
+    r.tick("30").await;
+    r.assert_balanced(900);
+    assert_eq!((r.sent(0).len(), r.sent(1).len()), (2, 1));
 }

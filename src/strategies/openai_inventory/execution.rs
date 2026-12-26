@@ -33,7 +33,9 @@ pub fn recovery_policy(config: Option<&InventoryConfig>) -> serde_json::Value {
         "step_slippage_bps":1,"max_slippage_bps":RECOVERY_MAX_SLIPPAGE_BPS,
         "unknown_order_action":"lookup_only",
         "openai_entry":{"dispatch":"parallel_ioc","completion_attempts":1,
-            "completion_window_ms":parallel_entry::WINDOW_MS,"completion_slippage_bps":ENTRY_MAX_BPS,
+            "original_window_ms":parallel_entry::ORIGINAL_WINDOW_MS,
+            "completion_window_ms":parallel_entry::COMPLETION_WINDOW_MS,
+            "total_window_ms":parallel_entry::TOTAL_WINDOW_MS,"completion_slippage_bps":ENTRY_MAX_BPS,
             "spread_concession":"1","spread_floor":"5"},
         "openai_trailing_exit":{"dispatch":"parallel_ioc","repair":"verified_position_gap_only"},
         "close_alignment":"remaining_original_close_budget",
@@ -840,7 +842,7 @@ pub(super) async fn advance_with_hedge_evidence(
             op.min_entry_spread = Some(floor);
         }
         if s.config.market.is_openai() && s.config.moving_spread {
-            return parallel_entry::start(s, store, workers, books, now).await;
+            return parallel_entry::start(s, store, workers, books, now, a[0].observed_ms).await;
         }
     }
     if parallel_entry::active(s) {

@@ -100,13 +100,32 @@ function Request-View($r) {
     reduce_only=$r.reduce_only; created_ms=$r.created_ms; expires_ms=$r.expires_ms; signed_expires_ms=$r.signed_expires_ms
   }
 }
+function Timing-Fields($source,[string[]]$names) {
+  if ($source -isnot [PSCustomObject]) { return $null }
+  $out=[ordered]@{}
+  foreach ($name in $names) {
+    $n=$source.$name
+    $out[$name]=$null
+    if (($n -is [int] -or $n -is [long]) -and $n -ge 0 -and $n -lt 253402272000000) { $out[$name]=$n }
+  }
+  return $out
+}
+function Entry-TimingView($timing) {
+  $out=Timing-Fields $timing @('started_ms','reserved_ms','originals_confirmed_ms','accounts_verified_ms','completion_window_ms','completion_submit_ms','rollback_submit_ms','total_ms')
+  if ($null -eq $out) { return $null }
+  foreach ($venue in 'lighter','entropy') {
+    $out[$venue]=Timing-Fields $timing.$venue @('submit_ms','lookup_ms','lookup_count','preflight_ms','send_ms','orders_ms','fills_ms','accounts_ms')
+  }
+  return $out
+}
 function Parallel-EntryView($entry) {
   if ($entry -isnot [PSCustomObject]) { return $null }
   $out=[ordered]@{
     completion=(Request-View $entry.completion)
     reason=(SafeText $entry.reason)
+    timing=(Entry-TimingView $entry.timing)
   }
-  foreach ($key in @('started_ms','observed_ms')) {
+  foreach ($key in @('started_ms','observed_ms','completion_cutoff_ms')) {
     $n=$entry.$key
     $out[$key]=$null
     if (($n -is [int] -or $n -is [long]) -and $n -ge 0 -and $n -lt 253402272000000) { $out[$key]=$n }
@@ -248,7 +267,7 @@ function Capture-Market($Profile) {
       startup_failure=$(if ($null -ne $d.startup_failure) { [ordered]@{at_ms=$d.startup_failure.at_ms; operation=(SafeText $d.startup_failure.operation); issue=[ordered]@{stage=(SafeText $d.startup_failure.issue.stage); code=(SafeText $d.startup_failure.issue.code); message=(SafeText $d.startup_failure.issue.message)}} })
       snapshot=(Snapshot-View $s)
       pullback_diagnostics=(Pullback-View $v.pullback_diagnostics)
-      recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,lighter_parallel_close,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}},@{Name='openai_entry';Expression={$_.openai_entry | Select-Object dispatch,completion_attempts,completion_window_ms,completion_slippage_bps,spread_concession,spread_floor}})
+      recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,lighter_parallel_close,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}},@{Name='openai_entry';Expression={$_.openai_entry | Select-Object dispatch,completion_attempts,original_window_ms,completion_window_ms,total_window_ms,completion_slippage_bps,spread_concession,spread_floor}})
       accounts=@($v.accounts | Select-Object venue,position_units,open_orders,authenticated,observed_ms,equity,free_margin,isolated,leverage,@{Name='entry_margin';Expression={$_.entry_margin | Select-Object reported_available,collateral,allocated_margin,unrealized_pnl,position_value,initial_margin_fraction,mark_price,isolated_only}})
       books=@($v.books | Where-Object { $null -ne $_ } | ForEach-Object { Book-View $_ })
       risk_valuation=($v.risk_valuation | Select-Object estimated_total_pnl,depth_complete,unseen_exit_units)
@@ -267,11 +286,10 @@ function Capture-Market($Profile) {
 function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1,[switch]$ParallelEntry) {
   if ($ParallelEntry) {
     $rows=@([CpaDiagnosticsSqlite]::ParallelEntries($Path))
-    $limit=30
   } else {
     $rows=@([CpaDiagnosticsSqlite]::Events($Path,$From,$To))
-    $limit=120
   }
+  $limit=120
   $events=@(foreach ($row in $rows) {
     $part=$row -split "`t",3
     $e=$part[2] | ConvertFrom-Json
@@ -283,9 +301,80 @@ function Read-Events([string]$Path,[long]$From=-1,[long]$To=-1,[switch]$Parallel
     $sequence=$null
     if (($e.sequence -is [int] -or $e.sequence -is [long]) -and $e.sequence -ge 0) { $sequence=$e.sequence }
     $kind=if ($part[1] -cmatch '\Aparallel_entry_(started|observed|deferred|reconciled|completion|minimum|rollback)\z') { $part[1] } else { SafeText $part[1] }
-    [ordered]@{at_ms=[long]$part[0]; kind=$kind; sequence=$sequence; status=$e.status; reason=(SafeText $e.reason); reason_ref=(Ref $e.reason); pending=(Pending-View $e.pending); groups=$e.groups; manual_recovery=$recovery}
+    $event=[ordered]@{at_ms=[long]$part[0]; kind=$kind; sequence=$sequence; status=$e.status; reason=(SafeText $e.reason); reason_ref=(Ref $e.reason); pending=(Pending-View $e.pending); groups=$e.groups; manual_recovery=$recovery}
+    if ($kind -ceq 'parallel_entry_reconciled') { $event.entry_timing=Entry-TimingView $e.entry_timing }
+    $event
   })
   return [ordered]@{limit=$limit; capped=($rows.Count -eq $limit); events=$events}
+}
+function Recent-EntryTimings($events) {
+  # Rows are in reverse journal order. An observed event may be a retry or
+  # a rollback. Never use the last observed time as the first reply.
+  $groups=[ordered]@{}
+  foreach ($event in $events) {
+    if ($null -eq $event.sequence) { continue }
+    $key=[string]$event.sequence
+    if (!$groups.Contains($key)) {
+      if ($groups.Count -ge 10) { continue }
+      $groups[$key]=[ordered]@{
+        sequence=$event.sequence; started_ms=$null; reconciled_ms=$null; total_ms=$null
+        start_seen=$false; first_response_ms=$null; timing=$null
+        completion_recorded=$null; rollback=$null; no_completion_reason=$null
+      }
+    }
+    $row=$groups[$key]
+    $pair=$event.pending.parallel_entry
+    if ($event.kind -ceq 'parallel_entry_reconciled') {
+      $row.reconciled_ms=$event.at_ms
+      $row.timing=$event.entry_timing
+    }
+    if ($event.kind -ceq 'parallel_entry_started') { $row.start_seen=$true }
+    if ($null -eq $pair) { continue }
+    if ($null -eq $row.timing -and $null -ne $pair.timing) { $row.timing=$pair.timing }
+    if ($null -eq $row.started_ms) { $row.started_ms=$pair.started_ms }
+    if ($null -eq $row.completion_recorded) {
+      $row.completion_recorded=($null -ne $pair.completion)
+      $row.rollback=$pair.rollback
+      if ($pair.rollback -and !$row.completion_recorded -and $pair.reason) {
+        $row.no_completion_reason=$pair.reason -replace '[\r\n]+',' '
+      }
+    }
+    if ($event.kind -ceq 'parallel_entry_observed' -and !$pair.rollback -and $null -eq $pair.completion -and
+        $null -ne $pair.started_ms -and $event.at_ms -ge $pair.started_ms) {
+      $row.first_response_ms=$event.at_ms-$pair.started_ms
+    }
+  }
+  foreach ($row in $groups.Values) {
+    if (!$row.start_seen) { $row.first_response_ms=$null }
+    if ($null -ne $row.timing.started_ms) { $row.started_ms=$row.timing.started_ms }
+    if ($null -ne $row.timing.total_ms) { $row.total_ms=$row.timing.total_ms }
+    elseif ($null -ne $row.started_ms -and $null -ne $row.reconciled_ms -and $row.reconciled_ms -ge $row.started_ms) {
+      $row.total_ms=$row.reconciled_ms-$row.started_ms
+    }
+    $row
+  }
+}
+function Timing-Number($value) {
+  if ($null -eq $value) { return '—' }
+  return [string]$value
+}
+function EntryTimings-Text($rows) {
+  if (!$rows.Count) { return }
+  '最近同时发单耗时（含加仓，北京时间，单位毫秒）'
+  '原单确认、首次持仓核对和最终核对均从原单启动计时。并行耗时不可相加，缺失项显示 —。'
+  foreach ($row in $rows) {
+    $t=$row.timing
+    $at=if ($null -ne $row.started_ms) { [DateTimeOffset]::FromUnixTimeMilliseconds($row.started_ms).ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm:ss') } else { '时间未知' }
+    "#$($row.sequence)  $at  预留至启动 $(Timing-Number $t.reserved_ms)，首轮返回 $(Timing-Number $row.first_response_ms)，原单确认 $(Timing-Number $t.originals_confirmed_ms)，首次持仓核对 $(Timing-Number $t.accounts_verified_ms)，最终核对 $(Timing-Number $row.total_ms)"
+    foreach ($venue in 'Lighter','Entropy') {
+      $v=$t.$venue
+      if ($null -eq $v) { continue }
+      "  $venue  原单提交含首查 $(Timing-Number $v.submit_ms)，后续查单 $(Timing-Number $v.lookup_count) 次共 $(Timing-Number $v.lookup_ms)，预检 $(Timing-Number $v.preflight_ms)，发单 $(Timing-Number $v.send_ms)，查订单 $(Timing-Number $v.orders_ms)，查成交 $(Timing-Number $v.fills_ms)，查持仓 $(Timing-Number $v.accounts_ms)"
+    }
+    "  可用补差窗口 $(Timing-Number $t.completion_window_ms)，补差提交 $(Timing-Number $t.completion_submit_ms)，回滚提交 $(Timing-Number $t.rollback_submit_ms)"
+    if ($row.no_completion_reason) { "  未补差原因 $($row.no_completion_reason)" }
+    if (!$row.start_seen) { '  未取得起始事件，无法确定首轮返回耗时。' }
+  }
 }
 function Read-EntryStats([string]$Path) {
   # The packaged CLI reads one consistent SQLite snapshot. It exits before host startup.
@@ -469,7 +558,10 @@ try {
       }
       try { $entry.recent_events=Read-Events $path } catch { $entry.recent_events_error='Recent events incomplete or bounded timeout'; $entry.recent_events_error_type=$_.Exception.GetType().Name; $entry.recent_events_error_id=(SafeText $_.FullyQualifiedErrorId); $script:Problems.Add("Recent event query incomplete: $market") }
       if ($profile.market -eq 'openai') {
-        try { $entry.parallel_entry_events=Read-Events -Path $path -ParallelEntry }
+        try {
+          $entry.parallel_entry_events=Read-Events -Path $path -ParallelEntry
+          $entry.entry_timings=@(Recent-EntryTimings $entry.parallel_entry_events.events)
+        }
         catch { $entry.parallel_entry_events_error='Parallel entry query incomplete or bounded timeout'; $script:Problems.Add("Parallel entry query incomplete: $market") }
       }
     } catch { $entry.error='Readonly ledger query failed'; $script:Problems.Add("Readonly ledger query failed: $market ($($_.Exception.GetType().Name))") }
@@ -494,17 +586,17 @@ if (!$SkipNetwork) { $clock.public_references=@((Public-Clock 'https://api.hyper
 $space=$null
 try { $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($root)); $space=[ordered]@{available_bytes=$drive.AvailableFreeSpace; total_bytes=$drive.TotalSize} } catch {}
 $report=[ordered]@{
-  schema=1; tool_version='rc62'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
+  schema=1; tool_version='rc63'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
   health=$health; requested_data_dir=$DataDirectory; active_data_dir=$root; processes=$processes
   profiles=$profiles; observations=$captured.ToArray(); ledgers=$disk; clock=$clock; disk_space=$space; collection_problems=$script:Problems.ToArray()
-  limits='Separate readonly observations. OPENAI entry_execution_stats uses all retained history in a separate snapshot with a 20 second timeout. Detail event queries allow 2 seconds. Parallel entries cover up to 30 rows from the last 65536 sequence numbers. Other detail event queries and fills cap at 120 rows each. Null means unavailable. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
+  limits='Separate readonly observations. OPENAI entry_execution_stats uses all retained history in a separate snapshot with a 20 second timeout. Detail event queries allow 2 seconds. Parallel entries cover up to 120 rows from the last 65536 sequence numbers. Entry timings summarize up to 10 recent operations. Other detail event queries and fills cap at 120 rows each. Null means unavailable. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'
 }
 $name='CPA-Diagnostics-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6)
 $tmp=Join-Path ([IO.Path]::GetTempPath()) $name
 $zip=Join-Path $OutputDirectory ($name+'.zip')
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-  $json=$report | ConvertTo-Json -Depth 24
+  $json=$report | ConvertTo-Json -Depth 24 -Compress
   if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 8388608) { throw 'Diagnostic bundle exceeds 8 MiB limit' }
   [IO.File]::WriteAllText((Join-Path $tmp 'report.json'),$json,(New-Object Text.UTF8Encoding($false)))
   $lines=@('多平台套利：只读诊断包','将整个 ZIP 发给排查人员，不需要再发送 data 或密钥。',"生成时间：$($report.generated_utc)","版本：$($health.version)","数据目录：$root",'')
@@ -514,6 +606,7 @@ try {
       $lines+=@('',"$($profile.label) 开仓执行统计（含加仓，账本全部历史）")
       if ($disk[$profile.id].reason -eq 'ledger not found') { $lines+='未找到该账户账本。' }
       else { $lines+=@(EntryStats-Text ($disk[$profile.id].entry_execution_stats)) }
+      $lines+=@(EntryTimings-Text ($disk[$profile.id].entry_timings))
       $lines+=''
     }
     $last=$captured | Where-Object { $_.profile_id -eq $profile.id -and $null -ne $_.pullback_diagnostics.current } | Select-Object -Last 1

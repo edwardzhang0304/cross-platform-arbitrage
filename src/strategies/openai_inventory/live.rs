@@ -1,6 +1,6 @@
 //! Production venue adapters. Constructed only by the live-enabled control-plane bootstrap.
 use super::{
-    venue::{BoxFuture, VenueBackend},
+    venue::{BoxFuture, EntryStep, VenueBackend, timed_entry_step},
     *,
 };
 use crate::{
@@ -451,6 +451,7 @@ async fn build_backends(
             nonce,
             feed: lfeed,
             margin_recheck: Default::default(),
+            preflight_account: None,
             last_rest: 0,
             leverage_confirmed: false,
             clock_evidence: None,
@@ -473,7 +474,11 @@ async fn build_backends(
 #[path = "lighter_margin_recheck.rs"]
 mod lighter_margin_recheck;
 
+#[path = "live_entry_reads.rs"]
+mod live_entry_reads;
+
 struct LighterLive {
+    preflight_account: Option<AccountEvidence>,
     margin_recheck: lighter_margin_recheck::MarginRecheck,
     config: InventoryConfig,
     client: LighterClient,
@@ -487,32 +492,44 @@ struct LighterLive {
     clock_evidence: Option<(u64, u64, u64)>,
 }
 impl LighterLive {
-    async fn inspect(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>) -> Result<OrderResult> {
+    async fn inspect(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>, expected: Option<i64>) -> Result<OrderResult> {
         let started = crate::domain::now_ms();
+        let fast = live_entry_reads::fast_lookup(&self.config, r, expected, started);
         let parallel = evidence.filter(|e| e.parallel_lighter_account.is_some());
         let auth = self.credential.auth_token(600)?;
         let cid = client_id(r);
-        let active = self
-            .client
-            .account_active_orders(&auth, self.credential.account_index, self.market.market_id)
-            .await?;
-        let mut order = bound_lighter_order(&active, &self.config, self.credential.account_index, r)?;
+        let index = self.credential.account_index;
+        let market = self.market.market_id;
+        let active_read = self.client.account_active_orders(&auth, index, market);
+        let (active, mut order, mut first_trades) = if fast {
+            let orders = async {
+                let (active, latest) = tokio::try_join!(
+                    active_read, self.client.inventory_history_page(&auth, index, market, false, None)
+                )?;
+                let order = live_entry_reads::latest_lighter_order(&active, &latest, &self.config, index, r)?;
+                Ok((active, order))
+            };
+            let ((active, order), rows) = live_entry_reads::read_pair(
+                orders, self.client.inventory_history_page(&auth, index, market, true, None),
+                |(_, order)| order.as_ref().is_some_and(|o| o.filled_units > 0),
+            ).await?;
+            (active, order, rows)
+        } else {
+            let active = timed_entry_step(EntryStep::Orders, active_read).await?;
+            let order = bound_lighter_order(&active, &self.config, index, r)?;
+            (active, order, None)
+        };
         let mut inactive = Vec::new();
         let mut cursor = None;
         for _ in 0..32 {
-            if order.is_some() {
+            // A just-sent IOC can still be propagating. Do not spend the
+            // entry window walking old pages. A miss stays unresolved.
+            if fast || order.is_some() {
                 break;
             }
-            let page = self
-                .client
-                .inventory_history_page(
-                    &auth,
-                    self.credential.account_index,
-                    self.market.market_id,
-                    false,
-                    cursor,
-                )
-                .await?;
+            let page = timed_entry_step(EntryStep::Orders,
+                self.client.inventory_history_page(&auth, index, market, false, cursor)
+            ).await?;
             order = bound_lighter_order(&page, &self.config, self.credential.account_index, r)?;
             cursor = page["next_cursor"]
                 .as_str()
@@ -524,7 +541,7 @@ impl LighterLive {
             }
         }
         let Some(order) = order else {
-            if crate::domain::now_ms() > r.signed_expiry().saturating_add(30_000)
+            if !fast && crate::domain::now_ms() > r.signed_expiry().saturating_add(30_000)
                 && active["orders"].as_array().is_some_and(|a| a.is_empty())
             {
                 // A temporary Lighter top-up or its exit may never fall back
@@ -533,26 +550,22 @@ impl LighterLive {
                     && !r.id.ends_with("-v2-entry-complete")
                     && !evidence.is_some_and(|e|e.parallel_lighter_entry)),
                     "missing journal evidence for Lighter execution");
-                let history = self
-                    .client
-                    .inventory_history_page(
-                        &auth,
-                        self.credential.account_index,
-                        self.market.market_id,
-                        true,
-                        None,
-                    )
-                    .await?;
+                let history = timed_entry_step(EntryStep::Fills,
+                    self.client.inventory_history_page(&auth, index, market, true, None)
+                ).await?;
                 let mut trades = vec![history];
                 if parallel.is_some() {
                     while trades.len() < 32 {
                         let Some(next) = trades.last().and_then(|page| page["next_cursor"].as_str())
                             .filter(|v| !v.is_empty()).map(str::to_owned) else { break };
-                        trades.push(self.client.inventory_history_page(&auth, self.credential.account_index,
-                            self.market.market_id, true, Some(next)).await?);
+                        trades.push(timed_entry_step(EntryStep::Fills,
+                            self.client.inventory_history_page(&auth, index, market, true, Some(next))
+                        ).await?);
                     }
                 }
-                let (server_ms, account) = self.client.inventory_dated_account(self.credential.account_index).await?;
+                let (server_ms, account) = timed_entry_step(EntryStep::Orders,
+                    self.client.inventory_dated_account(index)
+                ).await?;
                 let absent = if let Some(proof) = parallel {
                     ensure!(self.config.market.lighter_market_id() == self.market.market_id, "RH lookup market changed");
                     verify_parallel_lighter_absence(&self.config, r, proof, self.credential.account_index,
@@ -584,16 +597,12 @@ impl LighterLive {
             if matched == reported {
                 break;
             }
-            let page = self
-                .client
-                .inventory_history_page(
-                    &auth,
-                    self.credential.account_index,
-                    self.market.market_id,
-                    true,
-                    cursor,
-                )
-                .await?;
+            let page = match first_trades.take() {
+                Some(page) => page,
+                None => timed_entry_step(EntryStep::Fills,
+                    self.client.inventory_history_page(&auth, index, market, true, cursor)
+                ).await?,
+            };
             for row in page["trades"].as_array().context("missing trades list")? {
                 let ask = integer(&row["ask_account_id"]) == Some(self.credential.account_index);
                 let bid = integer(&row["bid_account_id"]) == Some(self.credential.account_index);
@@ -654,7 +663,9 @@ impl LighterLive {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if cursor.is_none() {
+            // Only continue pagination for a newly sent order when the first
+            // page actually contains matching trades. Never infer a zero fill.
+            if cursor.is_none() || (fast && matched == 0) {
                 break;
             }
         }
@@ -744,11 +755,19 @@ impl VenueBackend for LighterLive {
         })
     }
     fn reconcile_account(&mut self) -> BoxFuture<'_, AccountEvidence> {
+        self.preflight_account = None;
         self.last_rest = 0;
-        self.account()
+        Box::pin(async move {
+            let a = self.account().await?;
+            // Only mandatory, complete account reads can be handed to a
+            // following dispatch. Optional collateral rechecks never qualify.
+            self.preflight_account = Some(a.clone());
+            Ok(a)
+        })
     }
 
     fn funding(&mut self, start: u64, end: u64) -> BoxFuture<'_, Vec<Funding>> {
+        self.preflight_account = None;
         Box::pin(async move {
             let auth = self.credential.auth_token(600)?;
             let mut cursor = None;
@@ -804,9 +823,21 @@ impl VenueBackend for LighterLive {
         Box::pin(async move {
             ensure!(cfg!(feature = "openai-inventory-live"), "live gate closed");
             let entry = venue::checked_entry(&r,expected);
-            let account = if entry {
-                lighter_entry_preflight(self.reconcile_account(),r.expires_ms).await
-            } else { self.reconcile_account().await };
+            let account = timed_entry_step(EntryStep::Preflight, async {
+                let handoff = venue::entry_preflight_ms().filter(|_| entry);
+                if let Some(a) = live_entry_reads::take_lighter_preflight(
+                    &mut self.preflight_account, &self.config, &r, handoff,
+                    self.clock_evidence, crate::domain::now_ms(),
+                ) {
+                    return Ok(a);
+                }
+                // Preflight fallback remains a forced server-dated REST
+                // read, never a stream or a previous order's snapshot.
+                self.last_rest = 0;
+                if entry {
+                    lighter_entry_preflight(self.account(), r.expires_ms).await
+                } else { self.account().await }
+            }).await;
             let a = match account {
                 Ok(a) => a,
                 Err(e) => return Ok(rejected(e)),
@@ -856,7 +887,7 @@ impl VenueBackend for LighterLive {
             if self.nonce.refresh_required() {
                 let read = self.client.next_nonce(self.credential.account_index, self.credential.api_key_index);
                 let nonce = if entry {
-                    match lighter_entry_preflight(read, r.expires_ms).await {
+                    match timed_entry_step(EntryStep::Preflight, lighter_entry_preflight(read, r.expires_ms)).await {
                         Ok(v) => v,
                         Err(_) => return Ok(rejected("Lighter nonce unavailable; entry not submitted")),
                     }
@@ -883,7 +914,8 @@ impl VenueBackend for LighterLive {
                 return Ok(rejected("entry or account evidence expired before Lighter dispatch"));
             }
             reservation.dispatching();
-            match lighter_submission(&r,expected,self.client.submit_signed_transaction(&signed).await) {
+            let reply = timed_entry_step(EntryStep::Send, self.client.submit_signed_transaction(&signed)).await;
+            match lighter_submission(&r,expected,reply) {
                 LighterSubmitDisposition::Accepted(_) => reservation.accepted()?,
                 LighterSubmitDisposition::Rejected(e) => {
                     return Ok(rejected(e));
@@ -892,16 +924,20 @@ impl VenueBackend for LighterLive {
                     return Err(e.context("RH submission uncertain; reconcile client id"));
                 }
             }
-            self.inspect(&r, None).await
+            self.inspect(&r, None, expected).await
         })
     }
     fn lookup(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
-        Box::pin(async move { self.inspect(&r, None).await })
+        self.preflight_account = None;
+        Box::pin(async move { self.inspect(&r, None, None).await })
     }
     fn lookup_reconciled(&mut self, r: OrderRequest, evidence: venue::LookupEvidence) -> BoxFuture<'_, OrderResult> {
-        Box::pin(async move { self.inspect(&r, Some(&evidence)).await })
+        self.preflight_account = None;
+        let expected = evidence.parallel_lighter_entry.then_some(evidence.position_units);
+        Box::pin(async move { self.inspect(&r, Some(&evidence), expected).await })
     }
     fn account(&mut self) -> BoxFuture<'_, AccountEvidence> {
+        self.preflight_account = None;
         Box::pin(async move {
             let streamed = (|| -> Result<Value> {
                 let (_, p) = self
@@ -1265,35 +1301,48 @@ fn entropy_result(config: &InventoryConfig, r: &OrderRequest,
             else { format!("Entropy order {summary}") } })
 }
 impl EntropyLive {
-    async fn inspect(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>) -> Result<OrderResult> {
-        hyperliquid::trading_info(true, self.inspect_inner(r, evidence)).await
+    async fn inspect(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>, expected: Option<i64>) -> Result<OrderResult> {
+        let fast = live_entry_reads::fast_lookup(&self.config, r, expected, crate::domain::now_ms());
+        hyperliquid::trading_info(true, self.inspect_inner(r, evidence, fast)).await
     }
-    async fn inspect_inner(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>) -> Result<OrderResult> {
+    async fn inspect_inner(&self, r: &OrderRequest, evidence: Option<&venue::LookupEvidence>, fast: bool) -> Result<OrderResult> {
         let cloid = format!("0x{}", id(r).simple());
         let status = hyperliquid::fetch_order_status_by_cloid(
             "mainnet",
             &self.config.entropy_address,
             &cloid,
-        )
-        .await?;
+        );
+        let (status, prefetched) = if fast {
+            // The actual creation time must be within 300 s of local creation.
+            // Query the superset in parallel, then apply the original lower
+            // bound only after authenticating the exchange order.
+            live_entry_reads::read_pair(
+                status, hyperliquid::fetch_user_fills_by_time_unfiltered(
+                    "mainnet", &self.config.entropy_address, r.created_ms.saturating_sub(301_000),
+                ),
+                |status| status.order.is_some(),
+            ).await?
+        } else {
+            (timed_entry_step(EntryStep::Orders, status).await?, None)
+        };
         let Some(order) = status.order else {
-            if status.status == "unknownOid"
+            if !fast && status.status == "unknownOid"
                 && crate::domain::now_ms() > r.expires_ms.saturating_add(30_000)
             {
                 // Unknown cloid alone is never a rejection. Bind fresh chain
                 // position and complete fill history to the durable ledger.
-                let (chain, orders, fills) = tokio::try_join!(
-                    hyperliquid::fetch_clearinghouse_state(
-                        "mainnet",
-                        "io",
-                        &self.config.entropy_address
-                    ),
-                    hyperliquid::fetch_open_orders("mainnet", "io", &self.config.entropy_address),
-                    hyperliquid::fetch_user_fills_by_time_unfiltered(
+                let ((chain, orders), fills) = tokio::try_join!(
+                    timed_entry_step(EntryStep::Orders, async {
+                        tokio::try_join!(
+                            hyperliquid::fetch_clearinghouse_state("mainnet","io",&self.config.entropy_address),
+                            hyperliquid::fetch_open_orders("mainnet","io",&self.config.entropy_address),
+                        )
+                    }),
+                    timed_entry_step(EntryStep::Fills, hyperliquid::fetch_user_fills_by_time_unfiltered(
                         "mainnet",
                         &self.config.entropy_address,
                         r.created_ms.saturating_sub(300_000),
-                    )
+                    ))
                 )?;
                 return Ok(match entropy_absence_result(&self.config, r, evidence, &chain,
                     &orders, &fills, crate::domain::now_ms()) {
@@ -1310,12 +1359,19 @@ impl EntropyLive {
             });
         };
         let created_ms = bound_entropy_created(&self.config, r, &order)?;
-        let rows = hyperliquid::fetch_user_fills_by_time_unfiltered(
-            "mainnet",
-            &self.config.entropy_address,
-            created_ms.saturating_sub(1000),
-        )
-        .await?;
+        let from = created_ms.saturating_sub(1000);
+        // A full page may exclude the latest executions. Retry with the
+        // exact window instead of treating a truncated prefetch as complete.
+        let rows = match prefetched.filter(|rows| rows.len() < 2000) {
+            Some(mut rows) => {
+                rows.retain(|f| f.time >= from);
+                rows
+            }
+            None => timed_entry_step(EntryStep::Fills, hyperliquid::fetch_user_fills_by_time_unfiltered(
+                "mainnet", &self.config.entropy_address, from,
+            )).await?,
+        };
+        ensure!(!fast || rows.len() < 2000, "fill history page is full; completeness is unknown");
         entropy_result(&self.config, r, &order, &rows)
     }
 }
@@ -1396,12 +1452,17 @@ impl VenueBackend for EntropyLive {
             // Reserve time for signing/dispatch. A read-only preflight timeout
             // is a proven non-submission, not an unknown exchange order.
             let remaining = r.expires_ms.saturating_sub(crate::domain::now_ms());
-            let a = match take_entropy_preflight(&mut self.preflight_account, &self.config, crate::domain::now_ms()) {
-                Some(a) => a,
-                None => match entropy_preflight(self.reconcile_account(), remaining).await {
-                    Ok(a) => { self.preflight_account = None; a },
-                    Err(e) => return Ok(rejected(format!("{e:#}"))),
-                },
+            let account = timed_entry_step(EntryStep::Preflight, async {
+                if let Some(a) = take_entropy_preflight(&mut self.preflight_account, &self.config, crate::domain::now_ms()) {
+                    return Ok(a);
+                }
+                let result = entropy_preflight(self.reconcile_account(), remaining).await;
+                self.preflight_account = None;
+                result
+            }).await;
+            let a = match account {
+                Ok(a) => a,
+                Err(e) => return Ok(rejected(format!("{e:#}"))),
             };
             if let Err(e) = venue::check_dispatch_position(&r,expected,a.position_units) {
                 return Ok(rejected(e));
@@ -1452,12 +1513,14 @@ impl VenueBackend for EntropyLive {
             let response = if entry {
                 // A reconnect must not turn stale risk evidence into a late opening.
                 let fresh_until = a.observed_ms.saturating_add(self.config.account_max_age_ms).saturating_add(1);
-                match channel.post_action_before(payload,r.expires_ms.min(fresh_until)).await {
+                match timed_entry_step(EntryStep::Send,
+                    channel.post_action_before(payload,r.expires_ms.min(fresh_until))
+                ).await {
                     Err(e) if e.is::<crate::ws_post::WsPostNotDispatched>() => return Ok(rejected(e)),
                     other => other?,
                 }
             } else {
-                channel.post_action(payload).await?
+                timed_entry_step(EntryStep::Send, channel.post_action(payload)).await?
             };
             if response["status"] == "err" {
                 return Ok(entropy_rejection(&response["response"]));
@@ -1465,16 +1528,16 @@ impl VenueBackend for EntropyLive {
             if let Some(error) = response.pointer("/response/data/statuses/0/error") {
                 return Ok(entropy_rejection(error));
             }
-            self.inspect(&r, None).await
+            self.inspect(&r, None, expected).await
         })
     }
     fn lookup(&mut self, r: OrderRequest) -> BoxFuture<'_, OrderResult> {
         self.preflight_account = None;
-        Box::pin(async move { self.inspect(&r, None).await })
+        Box::pin(async move { self.inspect(&r, None, None).await })
     }
     fn lookup_reconciled(&mut self, r: OrderRequest, evidence: venue::LookupEvidence) -> BoxFuture<'_, OrderResult> {
         self.preflight_account = None;
-        Box::pin(async move { self.inspect(&r, Some(&evidence)).await })
+        Box::pin(async move { self.inspect(&r, Some(&evidence), Some(evidence.position_units)).await })
     }
     fn account(&mut self) -> BoxFuture<'_, AccountEvidence> {
         self.preflight_account = None;

@@ -5,11 +5,42 @@ use super::*;
 use Venue::{Entropy as E, Lighter as L};
 use std::sync::RwLock;
 
-pub(crate) const WINDOW_MS: u64 = 5_000;
+use venue::timing::{Elapsed, measure};
+
+pub(crate) const ORIGINAL_WINDOW_MS: u64 = 5_000;
+pub(crate) const COMPLETION_WINDOW_MS: u64 = 3_000;
+pub(crate) const TOTAL_WINDOW_MS: u64 = 10_000;
+
+// Original and completion sends have separate limits. Expiry never implies
+// an order went unfilled: unresolved requests remain lookup-only indefinitely.
+fn deadline(pe: &ParallelEntry, ready: u64) -> u64 {
+    let local = ready.saturating_add(COMPLETION_WINDOW_MS);
+    local.min(
+        pe.completion_cutoff_ms
+            .unwrap_or_else(|| pe.started_ms.saturating_add(ORIGINAL_WINDOW_MS)),
+    )
+}
+
+pub(crate) fn valid_completion_time(pe: &ParallelEntry, r: &OrderRequest) -> bool {
+    if r.created_ms < pe.started_ms || r.expires_ms <= r.created_ms {
+        return false;
+    }
+    match pe.completion_cutoff_ms {
+        // Previously journaled requests could use all five seconds. They
+        // can still be looked up, never sent again or granted a new window.
+        None => r.expires_ms <= pe.started_ms.saturating_add(ORIGINAL_WINDOW_MS),
+        Some(cap) => {
+            pe.started_ms.checked_add(TOTAL_WINDOW_MS) == Some(cap)
+                && r.expires_ms <= deadline(pe, r.created_ms)
+        }
+    }
+}
 const CHECK_AGAIN_MS: u64 = 1_000;
 
 pub(crate) fn active(s: &Snapshot) -> bool {
-    s.pending.as_ref().is_some_and(|p| p.parallel_entry.is_some())
+    s.pending
+        .as_ref()
+        .is_some_and(|p| p.parallel_entry.is_some())
 }
 
 fn save(s: &mut Snapshot, db: &mut Store, next: Snapshot, at: u64, event: &str) -> Result<()> {
@@ -41,7 +72,14 @@ fn outstanding(p: &Operation) -> bool {
         || (p.unwind_hedge.is_some() && !p.unwind_hedge_terminal)
 }
 
-fn request_ok(s: &Snapshot, p: &Operation, r: &OrderRequest, v: Venue, suffix: &str, reduce: bool) -> bool {
+fn request_ok(
+    s: &Snapshot,
+    p: &Operation,
+    r: &OrderRequest,
+    v: Venue,
+    suffix: &str,
+    reduce: bool,
+) -> bool {
     r.id == format!("{}-v2-{suffix}", p.id)
         && r.venue == v
         && r.reduce_only == reduce
@@ -58,7 +96,10 @@ fn request_ok(s: &Snapshot, p: &Operation, r: &OrderRequest, v: Venue, suffix: &
 // Validate from deduplicated executions, never from the observed account delta.
 // The position includes earlier lots; none of those units belong to this entry.
 pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
-    let pe = p.parallel_entry.as_ref().context("missing parallel entry")?;
+    let pe = p
+        .parallel_entry
+        .as_ref()
+        .context("missing parallel entry")?;
     ensure!(
         s.config.market.is_openai()
             && p.action == Action::Open
@@ -73,19 +114,28 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
             && p.requested_units % s.config.common_step() == 0
             && pe.started_ms >= p.created_ms
             && pe.started_ms > 0
+            && pe
+                .completion_cutoff_ms
+                .is_none_or(|cap| pe.started_ms.checked_add(TOTAL_WINDOW_MS) == Some(cap))
             && pe.observed_ms >= pe.started_ms
             && !s.closed_lot_allocations.contains_key(&p.id)
             && !s.lots.iter().any(|lot| lot.id == p.id),
         "invalid parallel entry reservation"
     );
-    let first = p.first.as_ref().context("missing initial Entropy request")?;
-    let hedge = p.hedge.as_ref().context("missing initial Lighter request")?;
+    let first = p
+        .first
+        .as_ref()
+        .context("missing initial Entropy request")?;
+    let hedge = p
+        .hedge
+        .as_ref()
+        .context("missing initial Lighter request")?;
     ensure!(
         request_ok(s, p, first, E, "first", false)
             && request_ok(s, p, hedge, L, "hedge", false)
             && [first, hedge].iter().all(|r| r.units == p.requested_units
                 && r.created_ms == pe.started_ms
-                && r.expires_ms <= pe.started_ms.saturating_add(WINDOW_MS)),
+                && r.expires_ms <= pe.started_ms.saturating_add(ORIGINAL_WINDOW_MS)),
         "invalid parallel entry originals"
     );
     let floor = p.min_entry_spread.context("missing entry threshold")?;
@@ -99,8 +149,7 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
             p.first_terminal
                 && p.hedge_terminal
                 && request_ok(s, p, r, r.venue, "entry-complete", false)
-                && r.created_ms >= pe.started_ms
-                && r.expires_ms <= pe.started_ms.saturating_add(WINDOW_MS),
+                && valid_completion_time(pe, r),
             "invalid completion reservation"
         );
     } else {
@@ -108,7 +157,9 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
     }
     ensure!(
         !pe.rollback
-            || (p.first_terminal && p.hedge_terminal && (pe.completion.is_none() || pe.completion_terminal)),
+            || (p.first_terminal
+                && p.hedge_terminal
+                && (pe.completion.is_none() || pe.completion_terminal)),
         "rollback with unresolved orders"
     );
     ensure!(
@@ -142,7 +193,9 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
             "hedge" => (L, false),
             "entry-complete" => {
                 let r = pe.completion.as_ref().context("unreserved completion")?;
-                completed = completed.checked_add(f.units).context("completion overflow")?;
+                completed = completed
+                    .checked_add(f.units)
+                    .context("completion overflow")?;
                 ensure!(completed <= r.units, "completion overfilled");
                 (r.venue, false)
             }
@@ -166,7 +219,9 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
         );
         let i = v.index();
         if reduce {
-            reduced[i] = reduced[i].checked_add(f.units).context("reduction overflow")?;
+            reduced[i] = reduced[i]
+                .checked_add(f.units)
+                .context("reduction overflow")?;
         } else {
             ensure!(f.units <= p.requested_units - opened[i], "entry overfilled");
             opened[i] += f.units;
@@ -187,7 +242,9 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
         let i = r.venue.index();
         let missing = opened[1 - i] - (opened[i] - completed);
         ensure!(
-            r.units <= missing && opened[1 - i] > 0 && r.units >= s.config.market.minimum_units(r.venue),
+            r.units <= missing
+                && opened[1 - i] > 0
+                && r.units >= s.config.market.minimum_units(r.venue),
             "completion exceeds original deficit"
         );
         let opposite_avg = values[1 - i] / Decimal::from(opened[1 - i]);
@@ -197,7 +254,8 @@ pub(crate) fn verify(s: &Snapshot, p: &Operation) -> Result<()> {
             .protected_price(r.venue, r.limit, r.side == Side::Buy)?;
         let protected = (opposite_avg - wire) * Decimal::from(r.side.sign());
         ensure!(
-            protected >= completion_floor(s, p)? && wire * s.config.quantity(r.units) >= Decimal::TEN,
+            protected >= completion_floor(s, p)?
+                && wire * s.config.quantity(r.units) >= Decimal::TEN,
             "invalid completion price protection"
         );
     }
@@ -255,6 +313,7 @@ pub(super) async fn start(
     workers: &[AccountWorker; 2],
     books: &[Book; 2],
     now: u64,
+    lighter_preflight: u64,
 ) -> Result<()> {
     let p = s.pending.as_ref().context("missing parallel reservation")?;
     ensure!(
@@ -294,13 +353,22 @@ pub(super) async fn start(
         now,
     )?;
     for r in [&mut lighter, &mut entropy] {
-        r.expires_ms = r.expires_ms.min(now.saturating_add(WINDOW_MS));
+        r.expires_ms = r.expires_ms.min(now.saturating_add(ORIGINAL_WINDOW_MS));
     }
     lighter.id = format!("{}-v2-hedge", p.id);
     let mut next = s.clone();
     let op = next.pending.as_mut().unwrap();
     op.entry_hedge_retry = None;
     op.parallel_entry = Some(ParallelEntry {
+        completion_cutoff_ms: Some(
+            now.checked_add(TOTAL_WINDOW_MS)
+                .context("entry deadline overflow")?,
+        ),
+        timing: Some(EntryTiming {
+            started_ms: now,
+            reserved_ms: now.saturating_sub(op.created_ms),
+            ..Default::default()
+        }),
         started_ms: now,
         observed_ms: now,
         completion: None,
@@ -315,8 +383,14 @@ pub(super) async fn start(
     verify(&next, next.pending.as_ref().unwrap())?;
     save(s, db, next, now, "parallel_entry_started")?;
     let (l, e) = tokio::join!(
-        workers[0].submit_checked(lighter.clone(), Some(s.positions[0].units)),
-        workers[1].submit_checked(entropy.clone(), Some(s.positions[1].units))
+        measure(
+            Some(lighter_preflight),
+            workers[0].submit_checked(lighter.clone(), Some(s.positions[0].units))
+        ),
+        measure(
+            None,
+            workers[1].submit_checked(entropy.clone(), Some(s.positions[1].units))
+        )
     );
     observe(
         s,
@@ -353,8 +427,10 @@ fn receipt(s: &mut Snapshot, slot: usize, r: &OrderRequest, reply: OrderResult) 
             "invalid Entropy execution"
         );
     }
-    let rejected =
-        reply.terminal && reply.fills.is_empty() && r.reduce_only && minimum_order_failure(&reply.reason);
+    let rejected = reply.terminal
+        && reply.fills.is_empty()
+        && r.reduce_only
+        && minimum_order_failure(&reply.reason);
     apply(s, slot, r, reply)?;
     if rejected {
         let wire = s
@@ -375,14 +451,22 @@ fn receipt(s: &mut Snapshot, slot: usize, r: &OrderRequest, reply: OrderResult) 
 fn observe(
     s: &mut Snapshot,
     db: &mut Store,
-    replies: impl IntoIterator<Item = (usize, OrderRequest, Result<OrderResult>)>,
+    replies: impl IntoIterator<Item = (usize, OrderRequest, (Result<OrderResult>, Elapsed))>,
     now: u64,
     lookup: bool,
 ) -> Result<()> {
     let mut next = s.clone();
     let mut notes = Vec::new();
     let mut retreat = false;
-    for (slot, r, result) in replies {
+    for (slot, r, (result, elapsed)) in replies {
+        if let Some(t) = next
+            .pending
+            .as_mut()
+            .and_then(|p| p.parallel_entry.as_mut())
+            .and_then(|pe| pe.timing.as_mut())
+        {
+            t.record(&r, lookup, elapsed);
+        }
         retreat |= r.reduce_only;
         let mut checked = next.clone();
         match result.and_then(|o| receipt(&mut checked, slot, &r, o)) {
@@ -397,6 +481,13 @@ fn observe(
     let waiting = outstanding(p);
     let pe = p.parallel_entry.as_mut().unwrap();
     pe.observed_ms = now;
+    if p.first_terminal
+        && p.hedge_terminal
+        && let Some(t) = &mut pe.timing
+    {
+        t.originals_confirmed_ms
+            .get_or_insert(now.saturating_sub(pe.started_ms));
+    }
     let note = notes.join(" / ");
     if !pe.rollback {
         pe.reason = note.clone();
@@ -430,7 +521,12 @@ fn completion_slot(v: Venue) -> usize {
     if v == E { 5 } else { 6 }
 }
 
-async fn lookup(s: &mut Snapshot, db: &mut Store, workers: &[AccountWorker; 2], now: u64) -> Result<()> {
+async fn lookup(
+    s: &mut Snapshot,
+    db: &mut Store,
+    workers: &[AccountWorker; 2],
+    now: u64,
+) -> Result<()> {
     let p = s.pending.as_ref().unwrap();
     let pe = p.parallel_entry.as_ref().unwrap();
     let query = |v: Venue| {
@@ -458,10 +554,15 @@ async fn lookup(s: &mut Snapshot, db: &mut Store, workers: &[AccountWorker; 2], 
                 request = Some((3, r));
             }
         }
-        let item = request.map(|(slot, r)| (slot, r.clone(), venue::LookupEvidence::from_snapshot(s, r)));
+        let item =
+            request.map(|(slot, r)| (slot, r.clone(), venue::LookupEvidence::from_snapshot(s, r)));
         async move {
             let (slot, r, evidence) = item?;
-            let result = workers[v.index()].lookup_reconciled(r.clone(), evidence).await;
+            let result = measure(
+                None,
+                workers[v.index()].lookup_reconciled(r.clone(), evidence),
+            )
+            .await;
             Some((slot, r, result))
         }
     };
@@ -485,8 +586,11 @@ pub(crate) fn completion(
 ) -> Result<OrderRequest> {
     let p = s.pending.as_ref().unwrap();
     let pe = p.parallel_entry.as_ref().unwrap();
-    let deadline = pe.started_ms.saturating_add(WINDOW_MS);
-    ensure!(now >= pe.started_ms && now < deadline, "补差时间已过");
+    let deadline = deadline(pe, now);
+    ensure!(
+        now >= pe.observed_ms && now >= pe.started_ms && now < deadline,
+        "补差时间已过"
+    );
     ensure!(
         !pe.rollback && pe.completion.is_none() && !outstanding(p),
         "已使用补差机会"
@@ -547,7 +651,10 @@ pub(crate) fn completion(
         Side::Sell => r.limit.max(price + floor),
     };
     let (px, worst) = books[v.index()].vwap(side, qty)?;
-    let wire = s.config.market.protected_price(v, r.limit, side == Side::Buy)?;
+    let wire = s
+        .config
+        .market
+        .protected_price(v, r.limit, side == Side::Buy)?;
     ensure!(
         (price - wire) * Decimal::from(side.sign()) >= floor,
         "价差取整后低于补差底线"
@@ -582,7 +689,8 @@ pub(crate) fn completion(
     };
     ensure!(
         s.config.quantity(a.position_units.abs() + qty) * risk <= s.config.max_notional_per_venue
-            && a.free_margin - ntl / Decimal::from(s.config.leverage) - ntl * fee >= s.config.min_free_margin,
+            && a.free_margin - ntl / Decimal::from(s.config.leverage) - ntl * fee
+                >= s.config.min_free_margin,
         "补差保证金或持仓额度不足"
     );
     r.expires_ms = r.expires_ms.min(deadline);
@@ -591,7 +699,13 @@ pub(crate) fn completion(
 
 // Price the reduction against the current book, never the original spread.
 // A partial slice must leave a tradable tail unless the venue itself partially fills.
-fn reduction(s: &Snapshot, books: &[Book; 2], now: u64, v: Venue, wanted: i64) -> Result<OrderRequest> {
+fn reduction(
+    s: &Snapshot,
+    books: &[Book; 2],
+    now: u64,
+    v: Venue,
+    wanted: i64,
+) -> Result<OrderRequest> {
     let p = s.pending.as_ref().unwrap();
     let b = &books[v.index()];
     b.validate(now, s.config.book_max_age_ms)?;
@@ -629,7 +743,10 @@ fn reduction(s: &Snapshot, books: &[Book; 2], now: u64, v: Venue, wanted: i64) -
     let name = if v == L { "unwind-hedge" } else { "repair" };
     let r = request_with_slippage(s, books, v, side, qty, true, name, now, bps)?;
     if let Some((venue, prior)) = p.parallel_entry.as_ref().unwrap().rejected_minimum {
-        let wire = s.config.market.protected_price(v, r.limit, side == Side::Buy)?;
+        let wire = s
+            .config
+            .market
+            .protected_price(v, r.limit, side == Side::Buy)?;
         ensure!(
             venue != v || wire * s.config.quantity(r.units) > prior.max(Decimal::TEN),
             "回滚被平台最低金额限制，等待可合法减仓"
@@ -642,7 +759,13 @@ fn reduction(s: &Snapshot, books: &[Book; 2], now: u64, v: Venue, wanted: i64) -
     Ok(r)
 }
 
-fn defer(s: &mut Snapshot, db: &mut Store, mut next: Snapshot, now: u64, reason: String) -> Result<()> {
+fn defer(
+    s: &mut Snapshot,
+    db: &mut Store,
+    mut next: Snapshot,
+    now: u64,
+    reason: String,
+) -> Result<()> {
     let p = next.pending.as_mut().unwrap();
     p.repair_retry_after_ms = Some(now.saturating_add(CHECK_AGAIN_MS));
     p.recovery_wait_reason = reason.clone();
@@ -679,8 +802,24 @@ pub(crate) async fn advance(
         return lookup(s, db, workers, now).await;
     }
     let pe = p.parallel_entry.as_ref().unwrap();
-    let (l, e) = tokio::join!(workers[0].reconcile_account(), workers[1].reconcile_account());
+    let ((l, lt), (e, et)) = tokio::join!(
+        measure(None, workers[0].reconcile_account()),
+        measure(None, workers[1].reconcile_account())
+    );
     let checked = workers[0].now_ms().max(now);
+    let mut next = s.clone();
+    if let Some(t) = &mut next
+        .pending
+        .as_mut()
+        .unwrap()
+        .parallel_entry
+        .as_mut()
+        .unwrap()
+        .timing
+    {
+        t.account(L, lt);
+        t.account(E, et);
+    }
     let verified = (|| -> Result<_> {
         let a = [l?, e?];
         minimum_close::verified_accounts(s, &a, checked)?;
@@ -692,10 +831,24 @@ pub(crate) async fn advance(
     })();
     let accounts = match verified {
         Ok(a) => a,
-        Err(e) => return defer(s, db, s.clone(), checked, e.to_string()),
+        Err(e) => return defer(s, db, next, checked, e.to_string()),
     };
     let gaps = excess(s, p);
-    let mut next = s.clone();
+    if let Some(t) = &mut next
+        .pending
+        .as_mut()
+        .unwrap()
+        .parallel_entry
+        .as_mut()
+        .unwrap()
+        .timing
+    {
+        t.accounts_verified_ms
+            .get_or_insert(checked.saturating_sub(pe.started_ms));
+        if gaps != [0, 0] && !pe.rollback && pe.completion.is_none() {
+            t.completion_window_ms = Some(deadline(pe, checked).saturating_sub(checked));
+        }
+    }
     if gaps == [0, 0] {
         next.reason = if target(s, p) > 0 {
             "两平台开仓成交与持仓已核对"
@@ -703,9 +856,23 @@ pub(crate) async fn advance(
             "本次未形成配对仓位"
         }
         .into();
+        let mut timing = next
+            .pending
+            .as_mut()
+            .unwrap()
+            .parallel_entry
+            .as_mut()
+            .unwrap()
+            .timing
+            .take();
+        if let Some(t) = &mut timing {
+            t.total_ms = Some(checked.saturating_sub(pe.started_ms));
+        }
         next.finish_operation(checked)?;
         next.assert_reconciled(&accounts)?;
-        return save(s, db, next, checked, "parallel_entry_reconciled");
+        db.commit_timed(&next, checked, "parallel_entry_reconciled", timing.as_ref())?;
+        *s = next;
+        return Ok(());
     }
     ensure!(s.config.auto_neutralize, "parallel entry recovery disabled");
     let fresh = shared.map(|lock| lock.read().unwrap().clone());
@@ -725,9 +892,11 @@ pub(crate) async fn advance(
                     next.reason = "仅补已核对的开仓差额一次".into();
                     verify(&next, next.pending.as_ref().unwrap())?;
                     save(s, db, next, checked, "parallel_entry_completion")?;
-                    let result = workers[i]
-                        .submit_checked(r.clone(), Some(accounts[i].position_units))
-                        .await;
+                    let result = measure(
+                        (i == L.index()).then_some(accounts[i].observed_ms),
+                        workers[i].submit_checked(r.clone(), Some(accounts[i].position_units)),
+                    )
+                    .await;
                     return observe(
                         s,
                         db,
@@ -779,9 +948,11 @@ pub(crate) async fn advance(
     next.reason = format!("只回退本次开仓多出的数量。{}", pe.reason);
     verify(&next, next.pending.as_ref().unwrap())?;
     save(s, db, next, checked, "parallel_entry_rollback")?;
-    let result = workers[i]
-        .submit_checked(r.clone(), Some(accounts[i].position_units))
-        .await;
+    let result = measure(
+        None,
+        workers[i].submit_checked(r.clone(), Some(accounts[i].position_units)),
+    )
+    .await;
     observe(
         s,
         db,

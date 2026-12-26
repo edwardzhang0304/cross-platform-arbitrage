@@ -41,7 +41,8 @@ if len(sys.argv)>2 and sys.argv[2]=='--serve':
                 if profile['id']==extra_id:
                     secret='synthetic-credential-NOT-FOR-EXPORT'
                     value['data']['recovery_policy']=dict(openai_entry=dict(
-                        dispatch='parallel_ioc',completion_attempts=1,completion_window_ms=5000,
+                        dispatch='parallel_ioc',completion_attempts=1,original_window_ms=5000,
+                        completion_window_ms=3000,total_window_ms=10000,
                         completion_slippage_bps=5,spread_concession='1',spread_floor='5',unexpected_secret=secret))
                     sample=dict(at_ms=stamp,direction='lighter_short',trend='sideways',high_8h='46.01',
                         peak='46.01',peak_at_ms=stamp-7000,last_filled_peak='41',next_peak_min='46',
@@ -152,13 +153,51 @@ for profile in profiles:
         db.execute("INSERT INTO market_notification_history VALUES(1,?)", (json.dumps(dict(kind='delivered',at_ms=now,evidence=evidence,unexpected_secret=secret)),))
         db.executescript("CREATE TABLE notification_once(incident_key TEXT PRIMARY KEY,outbox_id TEXT,delivered_ms INTEGER); CREATE TABLE notification_outbox(id TEXT PRIMARY KEY);")
         db.execute("INSERT INTO notification_once VALUES(?,?,?)",(secret,'synthetic-notice',now))
+        if profile['id']==extra_id:
+            def record(sequence,at,phase,op=None,timing=None):
+                event=dict(sequence=sequence,pending=op,entry_timing=timing,private_key=secret)
+                db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                           (None,at,'parallel_entry_'+phase,json.dumps(event)))
+            # More than the old 30-event limit. These terminal-only rows have
+            # insufficient evidence to infer a window or a first response.
+            for n in range(10,40):
+                record(n,start-600000+n*1000,'reconciled')
+            old=start-400000
+            record(40,old+6100,'observed',dict(pending,parallel_entry=dict(
+                started_ms=old,observed_ms=old+6100,completion=None,rollback=False)))
+            record(40,old+6700,'reconciled')
+
+            earlier=start-300000
+            late=dict(started_ms=earlier,reserved_ms=181,originals_confirmed_ms=9760,
+                      accounts_verified_ms=10010,completion_window_ms=0,
+                      lighter=dict(lookup_count=3,lookup_ms=5350,send_ms=-1,orders_ms=secret),
+                      entropy=dict(lookup_count=0,lookup_ms=0,preflight_ms={'secret':secret}))
+            for offset,phase in [(0,'started'),(3100,'observed'),(9760,'observed'),(10010,'rollback')]:
+                pair=dict(started_ms=earlier,observed_ms=earlier+offset,
+                          completion=None,rollback=phase=='rollback')
+                if phase=='rollback':
+                    pair.update(timing=late,reason=f'补差时间已过 Bearer {secret}')
+                record(41,earlier+offset,phase,dict(pending,parallel_entry=pair))
+            pair.update(timing=dict(late,rollback_submit_ms=440),observed_ms=earlier+10450)
+            record(41,earlier+10450,'observed',dict(pending,parallel_entry=pair))
+            record(41,earlier+12000,'reconciled')
+
+            timing=dict(started_ms=start,reserved_ms=126,originals_confirmed_ms=750,
+                        accounts_verified_ms=1000,completion_window_ms=3000,
+                        lighter=dict(submit_ms=601,lookup_count=1,lookup_ms=139,preflight_ms=10,send_ms=52,
+                                     orders_ms=179,fills_ms=82,accounts_ms=250,unexpected_secret=secret),
+                        entropy=dict(submit_ms=310,lookup_count=0,lookup_ms=0,preflight_ms=5,send_ms=51,
+                                     orders_ms=110,fills_ms=75,accounts_ms=217,unexpected_secret=secret),
+                        unexpected_secret=secret)
         for seq, at, kind in [(1,start,"operation_reserved"),(2,start+1000,"order_observed"),(3,now,"reconciliation_blocked")]:
             event_pending=pending
             if seq==2 and profile['id']==extra_id:
                 kind='parallel_entry_completion'
                 event_pending=dict(pending,entry_hedge_retry=None,parallel_entry=dict(
-                    started_ms=start,observed_ms=at,completion_terminal=False,rollback=False,
-                    completion=dict(request,id=secret,venue='lighter',side='sell',unexpected_secret=secret),
+                    started_ms=start,observed_ms=at,completion_cutoff_ms=start+10000,
+                    completion_terminal=False,rollback=False,timing=timing,
+                    completion=dict(request,id=secret,venue='lighter',side='sell',created_ms=at,
+                                    expires_ms=at+3000,unexpected_secret=secret),
                     reason=f'checking completion Bearer {secret}',unexpected_secret=secret))
             if seq==3:
                 minimum=dict(original_units=30,added_units=0,exited_units=0,unexpected_secret=secret)
@@ -167,7 +206,7 @@ for profile in profiles:
                 event_pending=dict(id='synthetic-close',action='close',minimum_recovery=minimum)
             db.execute("INSERT INTO events VALUES(?,?,?,?)",(None,at,kind,json.dumps(dict(status=state['status'],sequence=42 if seq<3 else 43,reason=state['reason'],pending=event_pending,private_key=secret,groups=7))))
             if kind=='parallel_entry_completion':
-                db.execute("INSERT INTO events VALUES(?,?,?,?)",(None,at+1000,'parallel_entry_reconciled',json.dumps(dict(sequence=42,pending=None,groups=7))))
+                record(42,at+1000,'reconciled',timing=dict(timing,completion_submit_ms=430,total_ms=2000))
         recovery=dict(command='"confirm_rollback_recovery"',id=secret,evidence=dict(previous_rollbacks=3,unexpected_secret=secret,
             accounts=[dict(venue=v,position_units=n,open_orders=0,authenticated=True,observed_ms=now,account=secret) for v,n in [('lighter',-4900),('entropy',4900)]]))
         db.execute("INSERT INTO events VALUES(?,?,?,?)",(None,now+1,'command',json.dumps(recovery)))

@@ -128,6 +128,8 @@ fn fixture(lighter: i64, entropy: i64, held: bool) -> (Store, Snapshot) {
     }))
     .unwrap();
     p.parallel_entry = Some(ParallelEntry {
+        completion_cutoff_ms: None,
+        timing: None,
         started_ms: T - 9000,
         observed_ms: T - 1000,
         completion: None,

@@ -73,6 +73,6 @@ public static class CpaDiagnosticsSqlite {
         // Bound the scan as well as the result, even for pre-upgrade ledgers with no matching events.
         return Query(path,"SELECT CAST(at_ms AS TEXT)||char(9)||kind||char(9)||body FROM events "+
             "WHERE seq > (SELECT MAX(seq) FROM events) - 65536 AND kind GLOB 'parallel_entry_*' "+
-            "ORDER BY seq DESC LIMIT 30",30,1024*1024);
+            "ORDER BY seq DESC LIMIT 120",120,4*1024*1024);
     }
 }

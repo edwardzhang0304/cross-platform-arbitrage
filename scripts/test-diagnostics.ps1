@@ -34,7 +34,8 @@ try {
     if ($Ledger.snapshot.pending.entry_hedge_retry.attempt -ne 2 -or $Ledger.snapshot.pending.entry_hedge_retry.reason -notmatch 'hedge retry waiting') { throw 'Entry hedge retry diagnostics missing' }
     if ($Ledger.snapshot.pending.recovery_slippage_bps -ne 3 -or $Ledger.snapshot.pending.recovery_wait_reason -notmatch 'depth exceeds protected execution price') { throw 'Recovery price diagnostics were lost' }
     $Finished=if ($Market -eq $ExtraId) { 1 } else { 0 }
-    if ($Ledger.operation_events.events.Count -ne (2+$Finished) -or $Ledger.recent_events.events.Count -ne (4+$Finished)) {
+    $History=if ($Market -eq $ExtraId) { 38 } else { 0 }
+    if ($Ledger.operation_events.events.Count -ne (2+$Finished) -or $Ledger.recent_events.events.Count -ne (4+$Finished+$History)) {
       # Only synthetic, already redaction-checked evidence is printed on CI failure.
       Write-Output ($Ledger | ConvertTo-Json -Depth 16)
       Write-Output ($Report.collection_problems | ConvertTo-Json)
@@ -53,7 +54,7 @@ try {
   if ($Report.profiles.Count -ne 3 -or $Report.ledgers.$ExtraId.snapshot.closed_groups -ne 99) { throw 'Offline same-market account discovery or isolation failed' }
   $LargeRules=$Report.ledgers.$ExtraId.snapshot.rules
   $Parallel=$Report.ledgers.$ExtraId.parallel_entry_events
-  if ($Parallel.limit -ne 30 -or $Parallel.capped -or $Parallel.events.Count -ne 2 -or
+  if ($Parallel.limit -ne 120 -or $Parallel.capped -or $Parallel.events.Count -ne 40 -or
       $Parallel.events[0].kind -cne 'parallel_entry_reconciled' -or $null -ne $Parallel.events[0].pending -or
       $Parallel.events[0].sequence -ne 42 -or $Parallel.events[0].sequence -ne $Parallel.events[1].sequence -or
       $Parallel.events[1].kind -cne 'parallel_entry_completion' -or $Report.ledgers.openai.parallel_entry_events.events.Count -ne 0 -or
@@ -61,11 +62,40 @@ try {
     throw 'Parallel entry history missing or mixed across accounts'
   }
   $Pair=$Parallel.events[1].pending.parallel_entry
-  if (($Pair.observed_ms - $Pair.started_ms) -ne 1000 -or $Pair.completion_terminal -isnot [bool] -or $Pair.completion_terminal -or
+  if (($Pair.observed_ms - $Pair.started_ms) -ne 1000 -or ($Pair.completion_cutoff_ms - $Pair.started_ms) -ne 10000 -or
+      $Pair.completion_terminal -isnot [bool] -or $Pair.completion_terminal -or
       $Pair.rollback -isnot [bool] -or $Pair.rollback -or $Pair.completion.order_ref -cnotmatch '^[a-f0-9]{20}$' -or
       $Pair.completion.venue -ne 'lighter' -or $Pair.completion.units -ne 700 -or $Pair.reason -cne 'checking completion [token omitted]' -or
       $Pair.completion.order_ref -cne $Report.ledgers.$ExtraId.operation_events.events[1].pending.parallel_entry.completion.order_ref) {
     throw 'Parallel entry evidence or redaction is incorrect'
+  }
+  $Timings=$Report.ledgers.$ExtraId.entry_timings
+  $Latest=$Timings[0]
+  $Late=$Timings[1]
+  $Legacy=$Timings[2]
+  if ($Timings.Count -ne 10 -or $Report.ledgers.openai.entry_timings.Count -ne 0 -or
+      $null -ne $Report.ledgers.anth.entry_timings -or $Latest.sequence -ne 42 -or
+      $Latest.start_seen -or $null -ne $Latest.first_response_ms -or $Latest.total_ms -ne 2000 -or
+      !$Latest.completion_recorded -or $Latest.rollback -or $Latest.timing.completion_submit_ms -ne 430 -or
+      $null -ne $Pair.timing.completion_submit_ms -or $Pair.timing.completion_window_ms -ne 3000 -or
+      $Latest.timing.reserved_ms -ne 126 -or $Latest.timing.originals_confirmed_ms -ne 750 -or
+      $Latest.timing.accounts_verified_ms -ne 1000 -or $Latest.timing.entropy.submit_ms -ne 310 -or
+      $Latest.timing.lighter.submit_ms -ne 601 -or $Latest.timing.lighter.lookup_count -ne 1 -or
+      $Latest.timing.lighter.lookup_ms -ne 139 -or $Latest.timing.lighter.preflight_ms -ne 10 -or
+      $Latest.timing.lighter.send_ms -ne 52 -or $Latest.timing.lighter.orders_ms -ne 179 -or
+      $Latest.timing.lighter.fills_ms -ne 82 -or $Latest.timing.entropy.accounts_ms -ne 217) {
+    throw 'Final per-operation or per-venue timings missing, stale or misattributed'
+  }
+  if ($Late.sequence -ne 41 -or !$Late.start_seen -or $Late.first_response_ms -ne 3100 -or
+      $Late.total_ms -ne 12000 -or $Late.timing.originals_confirmed_ms -ne 9760 -or
+      $Late.timing.accounts_verified_ms -ne 10010 -or $null -eq $Late.timing.completion_window_ms -or
+      $Late.timing.completion_window_ms -ne 0 -or $Late.timing.rollback_submit_ms -ne 440 -or
+      $Late.completion_recorded -or !$Late.rollback -or $Late.no_completion_reason -cne '补差时间已过 [token omitted]' -or
+      $null -ne $Late.timing.lighter.send_ms -or $null -ne $Late.timing.lighter.orders_ms -or
+      $null -ne $Late.timing.entropy.preflight_ms -or $Legacy.sequence -ne 40 -or
+      $Legacy.total_ms -ne 6700 -or $null -ne $Legacy.first_response_ms -or
+      $null -ne $Legacy.timing -or $null -ne $Timings[3].total_ms) {
+    throw 'Expired, incomplete or legacy entry timing was lost or invented'
   }
   if ($LargeRules.capital_multiplier -ne 10 -or $LargeRules.group_notional -ne '150' -or $LargeRules.leverage -ne 3 -or $LargeRules.max_loss_usdc -ne '300') { throw '50U account capital evidence missing' }
   if (@($Report.profiles | Where-Object { $_.id -eq $ExtraId })[0].capital_multiplier -ne 10) { throw 'Account capital tier lost from catalog' }
@@ -122,11 +152,18 @@ class Fixture {
     $Extra=$OnlineReport.observations | Where-Object { $_.profile_id -eq $ExtraId }
     $Entry=$Extra.recovery_policy.openai_entry
     if ($Entry.dispatch -cne 'parallel_ioc' -or $Entry.completion_attempts -ne 1 -or
-        $Entry.completion_window_ms -ne 5000 -or $Entry.completion_slippage_bps -ne 5 -or
+        $Entry.original_window_ms -ne 5000 -or $Entry.completion_window_ms -ne 3000 -or
+        $Entry.total_window_ms -ne 10000 -or $Entry.completion_slippage_bps -ne 5 -or
         $Entry.spread_concession -ne '1' -or $Entry.spread_floor -ne '5') { throw 'Parallel entry policy missing from diagnostics' }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
     $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
-    if ($OnlineReport.tool_version -ne 'rc62' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    if ($OnlineReport.tool_version -ne 'rc63' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    foreach ($marker in '最近同时发单耗时','原单确认 9760','首次持仓核对 10010','首轮返回 3100',
+      'Lighter  原单提交含首查 601','Entropy  原单提交含首查 310','后续查单 1 次共 139',
+      '可用补差窗口 3000，补差提交 430','可用补差窗口 0，补差提交 —，回滚提交 440',
+      '未补差原因 补差时间已过','未取得起始事件') {
+      if (!$Summary.Contains($marker)) { throw "Missing entry timing summary: $marker" }
+    }
     $Stats=$OnlineReport.ledgers.$ExtraId.entry_execution_stats
     if (!$Stats.available -or $Stats.unclassified -ne 3 -or $Stats.sequential.samples -ne 0 -or
         $null -ne $Stats.sequential.first_pair_pct -or $Stats.parallel.samples -ne 4 -or

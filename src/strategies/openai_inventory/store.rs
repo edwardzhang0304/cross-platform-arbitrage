@@ -300,16 +300,22 @@ impl Store {
         Ok((out, state))
     }
     pub fn commit(&mut self, s: &Snapshot, at: u64, kind: &str) -> Result<()> {
-        self.commit_inner(s, at, kind)
+        self.commit_timed(s, at, kind, None)
+    }
+    pub(crate) fn commit_timed(&mut self, s: &Snapshot, at: u64, kind: &str, timing: Option<&EntryTiming>) -> Result<()> {
+        self.commit_inner(s, at, kind, timing)
             .context("inventory persistence failure")
     }
-    fn commit_inner(&mut self, s: &Snapshot, at: u64, kind: &str) -> Result<()> {
+    fn commit_inner(&mut self, s: &Snapshot, at: u64, kind: &str, timing: Option<&EntryTiming>) -> Result<()> {
         let body = serde_json::to_string(s)?;
         let tx = self.db.transaction()?;
         tx.execute("INSERT INTO state(id,body) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body",[&body])?;
         // Full durable state in one row; compact event log avoids duplicating long fill/sample histories.
-        let event = serde_json::json!({"status":s.status,"sequence":s.sequence,"pending":s.pending,"reason":s.reason,"groups":s.lots.len()});
         if kind != "sample" {
+            let mut event = serde_json::json!({"status":s.status,"sequence":s.sequence,"pending":s.pending,"reason":s.reason,"groups":s.lots.len()});
+            if let Some(t) = timing {
+                event["entry_timing"] = serde_json::to_value(t)?;
+            }
             tx.execute(
                 "INSERT INTO events(at_ms,kind,body) VALUES(?1,?2,?3)",
                 params![at, kind, event.to_string()],

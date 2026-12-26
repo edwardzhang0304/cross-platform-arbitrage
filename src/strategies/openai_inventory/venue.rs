@@ -10,6 +10,11 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "entry_timing.rs"]
+pub(crate) mod timing;
+#[allow(unused_imports)]
+pub(crate) use timing::{EntryStep, entry_preflight_ms, timed_entry_step};
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 /// Durable, already reconciled facts. These are not an instruction to submit or
 /// infer a fill from a position delta; adapters may only use them to prove absence.
@@ -58,7 +63,7 @@ impl LookupEvidence {
                             None => !op.hedge_terminal && op.hedge.as_ref().is_some_and(same),
                             Some(saved) => op.first_terminal && op.hedge_terminal && !pe.completion_terminal
                                 && r.id == format!("{}-v2-entry-complete",op.id) && same(saved)
-                                && r.expires_ms <= pe.started_ms.saturating_add(execution::parallel_entry::WINDOW_MS),
+                                && execution::parallel_entry::valid_completion_time(pe, r),
                         };
                     }
                     if !op.first_terminal || !op.hedge_terminal
@@ -141,8 +146,8 @@ pub trait VenueBackend: Send + 'static {
 }
 enum Message {
     Liquidations(oneshot::Sender<Result<Vec<Fill>>>),
-    Submit(OrderRequest, Option<i64>, oneshot::Sender<Result<OrderResult>>),
-    Lookup(OrderRequest, Option<LookupEvidence>, oneshot::Sender<Result<OrderResult>>),
+    Submit(OrderRequest, Option<i64>, Option<timing::Context>, oneshot::Sender<Result<OrderResult>>),
+    Lookup(OrderRequest, Option<LookupEvidence>, Option<timing::Context>, oneshot::Sender<Result<OrderResult>>),
     Funding(u64, u64, oneshot::Sender<Result<Vec<Funding>>>),
     Account(bool, oneshot::Sender<Result<AccountEvidence>>),
 }
@@ -180,8 +185,13 @@ pub(super) fn checked_entry(r:&OrderRequest, expected:Option<i64>) -> bool {
 /// Absolute *send* deadline. Lighter's later signature expiry is only for
 /// resolving ambiguous transport outcomes and never extends this interval.
 pub(super) fn entry_send_expired(r:&OrderRequest, now:u64) -> bool {
+    let limit = if r.id.ends_with("-v2-entry-complete") {
+        execution::parallel_entry::COMPLETION_WINDOW_MS
+    } else {
+        execution::parallel_entry::ORIGINAL_WINDOW_MS
+    };
     now >= r.expires_ms || now < r.created_ms
-        || r.expires_ms > r.created_ms.saturating_add(execution::parallel_entry::WINDOW_MS)
+        || r.expires_ms > r.created_ms.saturating_add(limit)
 }
 
 impl AccountWorker {
@@ -229,7 +239,7 @@ impl AccountWorker {
                     Message::Liquidations(reply) => {
                         let _=reply.send(label_request(venue,"liquidation lookup",bounded(backend.liquidations(),3000,lease.clone()).await));
                     }
-                    Message::Submit(r, expected, reply) => {
+                    Message::Submit(r, expected, trace, reply) => {
                         let now = replay_clock.as_ref().map_or_else(crate::domain::now_ms,
                             |c|c.load(std::sync::atomic::Ordering::SeqCst));
                         let result = if r.venue == venue && checked_entry(&r, expected) && entry_send_expired(&r, now) {
@@ -247,11 +257,11 @@ impl AccountWorker {
                             ))
                         } else {
                             let deadline = r.expires_ms.saturating_sub(now).min(10_000).max(1);
-                            bounded(backend.submit_checked(r, expected), deadline, lease.clone()).await
+                            timing::in_worker(trace, bounded(backend.submit_checked(r, expected), deadline, lease.clone())).await
                         };
                         let _ = reply.send(label_request(venue,"submit",result));
                     }
-                    Message::Lookup(r, evidence, reply) => {
+                    Message::Lookup(r, evidence, trace, reply) => {
                         // Absence reconciliation can require multiple read-only
                         // order, account and trade queries. Submission deadlines
                         // stay unchanged.
@@ -264,7 +274,7 @@ impl AccountWorker {
                         let lookup = if let Some(evidence) = evidence {
                             backend.lookup_reconciled(r, evidence)
                         } else { backend.lookup(r) };
-                        let _ = reply.send(label_request(venue,"order lookup",bounded(lookup, deadline, lease.clone()).await));
+                        let _ = reply.send(label_request(venue,"order lookup",timing::in_worker(trace, bounded(lookup, deadline, lease.clone())).await));
                     }
                     Message::Funding(start, end, reply) => {
                         let _ = reply
@@ -309,7 +319,7 @@ impl AccountWorker {
     pub(super) async fn submit_checked(&self, r: OrderRequest, expected: Option<i64>) -> Result<OrderResult> {
         let (tx, rx) = oneshot::channel();
         let entry = checked_entry(&r, expected);
-        if self.tx.try_send(Message::Submit(r, expected, tx)).is_err() {
+        if self.tx.try_send(Message::Submit(r, expected, timing::current(), tx)).is_err() {
             // A failed enqueue cannot have reached the adapter. Once the
             // message is accepted, losing the receiver is an unknown outcome.
             if entry {
@@ -329,7 +339,7 @@ impl AccountWorker {
     async fn lookup_with_evidence(&self, r: OrderRequest, evidence: Option<LookupEvidence>) -> Result<OrderResult> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .try_send(Message::Lookup(r, evidence, tx))
+            .try_send(Message::Lookup(r, evidence, timing::current(), tx))
             .context("account worker unavailable or full")?;
         rx.await.context("account worker stopped")?
     }
@@ -777,7 +787,7 @@ mod checked_entry_tests {
         OrderRequest {
             id: "p-v2-entry-complete".into(), venue, side: Direction::LighterShort.open_side(venue),
             units: 100, limit: Decimal::from(1500), arrival_mid: None, reduce_only: false,
-            created_ms: 1000, expires_ms: 6000,
+            created_ms: 1000, expires_ms: 4000,
             signed_expires_ms: (venue == Venue::Lighter).then_some(600_000),
         }
     }
@@ -799,7 +809,7 @@ mod checked_entry_tests {
             assert!(entry_send_expired(&r,r.created_ms-1));
             assert!(!entry_send_expired(&r,r.expires_ms-1));
             assert!(entry_send_expired(&r,r.expires_ms));
-            let malformed = OrderRequest { expires_ms: 6001, ..r };
+            let malformed = OrderRequest { expires_ms: 4001, ..r };
             assert!(entry_send_expired(&malformed,2000));
         }
     }
@@ -831,7 +841,7 @@ mod checked_entry_tests {
             assert!(outcome.terminal && outcome.fills.is_empty() && outcome.reason.contains("not sent"));
             assert!(!worker.lookup(r.clone()).await.unwrap().terminal);
             let next = OrderRequest { id: "p2-v2-entry-complete".into(),
-                created_ms: r.expires_ms, expires_ms: r.expires_ms+5000, ..r };
+                created_ms: r.expires_ms, expires_ms: r.expires_ms+3000, ..r };
             let outcome = worker.submit_checked(next.clone(),Some(next.side.sign()*100)).await.unwrap();
             assert!(outcome.terminal && outcome.fills.is_empty() && outcome.reason.contains("position changed"));
             assert!(worker.lookup(next).await.unwrap().terminal);

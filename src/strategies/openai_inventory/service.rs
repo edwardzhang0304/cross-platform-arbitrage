@@ -362,6 +362,12 @@ impl InventoryService {
                             } else if !minimum && execution::parallel_entry::active(&state) {
                                 execution::parallel_entry::advance(&mut state,&mut store,&workers,
                                     &current,now,Some(&books)).await?;
+                                // After an order becomes terminal, start the mandatory position
+                                // check immediately. Preserve lookup backoff and biased controls.
+                                if state.pending.as_ref().is_some_and(|p|p.parallel_entry.is_some()
+                                    && p.repair_retry_after_ms.is_none() && p.minimum_recovery.is_none()) {
+                                    timer.reset_immediately();
+                                }
                                 last_accounts=0;
                             } else if !minimum && parallel && execution::parallel_close::due(&state,now) {
                                 execution::parallel_close::advance(&mut state,&mut store,&workers,
@@ -388,6 +394,9 @@ impl InventoryService {
                                         let fresh_books = books.read().unwrap().clone();
                                         execution::advance_with_hedge_evidence(&mut state,&mut store,&workers,
                                             &fresh_books,checked_at,Some(&verified)).await?;
+                                        if execution::parallel_entry::active(&state) {
+                                            timer.reset_immediately();
+                                        }
                                         accounts = Some(verified);
                                     }
                                     Err(error) => execution::defer_reserved_entry(&mut state,&mut store,checked_at,error.to_string())?,

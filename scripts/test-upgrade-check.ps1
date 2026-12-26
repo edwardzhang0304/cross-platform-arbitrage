@@ -115,9 +115,9 @@ function Read-CpaDormantState([string]$Root,[string]$Id,[bool]$Configured) {
     return $fixture.dormant
 }
 function Read-CpaCatalog([string]$Root) {
-    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing','rc44CatalogMissing','rc45CatalogMissing','rc46CatalogMissing','rc47CatalogMissing','rc48CatalogMissing','rc49CatalogMissing','rc50CatalogMissing','rc51CatalogMissing','rc52CatalogMissing','rc53CatalogMissing','rc54CatalogMissing','rc55CatalogMissing','rc56CatalogMissing','rc57CatalogMissing','rc58CatalogMissing','rc59CatalogMissing','rc60CatalogMissing','rc61CatalogMissing') { return $null }
+    if ($scenario -in 'rc38CatalogMissing','rc43CatalogMissing','rc44CatalogMissing','rc45CatalogMissing','rc46CatalogMissing','rc47CatalogMissing','rc48CatalogMissing','rc49CatalogMissing','rc50CatalogMissing','rc51CatalogMissing','rc52CatalogMissing','rc53CatalogMissing','rc54CatalogMissing','rc55CatalogMissing','rc56CatalogMissing','rc57CatalogMissing','rc58CatalogMissing','rc59CatalogMissing','rc60CatalogMissing','rc61CatalogMissing','rc62CatalogMissing') { return $null }
     if ($singleFixture) {
-        if ($scenario -in 'rc44CatalogChanged','rc45CatalogChanged','rc46CatalogChanged','rc47CatalogChanged','rc48CatalogChanged','rc49CatalogChanged','rc50CatalogChanged','rc51CatalogChanged','rc52CatalogChanged','rc53CatalogChanged','rc54CatalogChanged','rc55CatalogChanged','rc56CatalogChanged','rc57CatalogChanged','rc58CatalogChanged','rc59CatalogChanged','rc60CatalogChanged','rc61CatalogChanged' -and $script:round -eq 2) { $fixture.catalog[2].id='p-'+('2'*32) }
+        if ($scenario -in 'rc44CatalogChanged','rc45CatalogChanged','rc46CatalogChanged','rc47CatalogChanged','rc48CatalogChanged','rc49CatalogChanged','rc50CatalogChanged','rc51CatalogChanged','rc52CatalogChanged','rc53CatalogChanged','rc54CatalogChanged','rc55CatalogChanged','rc56CatalogChanged','rc57CatalogChanged','rc58CatalogChanged','rc59CatalogChanged','rc60CatalogChanged','rc61CatalogChanged','rc62CatalogChanged' -and $script:round -eq 2) { $fixture.catalog[2].id='p-'+('2'*32) }
         return [pscustomobject]@{schema=1;profiles=$fixture.catalog}
     }
     $profiles=$fixture.health.profiles | ConvertTo-Json | ConvertFrom-Json
@@ -202,6 +202,11 @@ function New-Fixture {
     if ($scenario -like 'rc43*') {
         $build.version='0.2.0-rc.43'; $build.target='x86_64-pc-windows-msvc'
         $build.source_commit='0885f1640b2c031ea8d91c6e1f68c2eefa9f4381'
+    }
+    if ($scenario -like 'rc62*') {
+        $build.version='0.2.0-rc.62'; $build.target='x86_64-pc-windows-msvc'
+        $build.strategy_core_sha256='a9fc92a75a3b313cba378546db879b09c939ef5fce100dd2f710d0bd699a2719'
+        $build.source_commit='babd6412a6591d4dd4a594e8ec4abc92602f79c9'
     }
     if ($scenario -like 'rc61*') {
         $build.version='0.2.0-rc.61'; $build.target='x86_64-pc-windows-msvc'
@@ -308,7 +313,7 @@ function New-Fixture {
         if ($item.id -eq $extra) {
             $cfg.capital_multiplier=10
             if ($singleFixture) { $s.deferred_rules_recovery=$false }
-            if (($scenario -notmatch '^rc(?:4[3-9]|5[0-9]|6[01])' -or $scenario -in 'rc43Tail','rc44Tail','rc45Tail','rc46Tail','rc47Tail','rc48Tail','rc49Tail','rc50Tail','rc51Tail','rc52Tail','rc53Tail','rc54Tail','rc55Tail','rc56Tail','rc57Tail','rc58Tail','rc59Tail','rc60Tail','rc61Tail') -and
+            if (($scenario -notmatch '^rc(?:4[3-9]|5[0-9]|6[012])' -or $scenario -in 'rc43Tail','rc44Tail','rc45Tail','rc46Tail','rc47Tail','rc48Tail','rc49Tail','rc50Tail','rc51Tail','rc52Tail','rc53Tail','rc54Tail','rc55Tail','rc56Tail','rc57Tail','rc58Tail','rc59Tail','rc60Tail','rc61Tail','rc62Tail') -and
                 $scenario -notin 'clean','rc38Clean','rc39Clean','rc39Build','rc39Target','rc40Clean','rc40Build','rc40Target','rc40Running','rc40Dirty',
                 'rc41Clean','rc41Build','rc41Target','rc41Running','rc41Dirty',
                 'rc42Clean','rc42Build','rc42Target','rc42Running','rc42Dirty') {
@@ -519,7 +524,7 @@ $cases=[ordered]@{
 # Exercise the full single-account suite on every permitted single-account build.
 foreach ($name in @($cases.Keys)) {
     if ($name -like 'rc44*') {
-        foreach ($prefix in 'rc45','rc46','rc47','rc48','rc49','rc50','rc51','rc52','rc53','rc54','rc55','rc56','rc57','rc58','rc59','rc60','rc61') { $cases.Add(($prefix + $name.Substring(4)), $cases[$name]) }
+        foreach ($prefix in 'rc45','rc46','rc47','rc48','rc49','rc50','rc51','rc52','rc53','rc54','rc55','rc56','rc57','rc58','rc59','rc60','rc61','rc62') { $cases.Add(($prefix + $name.Substring(4)), $cases[$name]) }
     }
 }
 $cases.Add('rc45WrongCommit', { $fixture.health.build.source_commit='10d063e6c07b7d2975f681fd6fb65cdf7e032c60' })
@@ -607,14 +612,27 @@ $cases.Add('rc61EntryPauseOnly', {
 $cases.Add('rc61StoppedMissingCollateral', {
     $view.accounts[0] | Add-Member -NotePropertyName entry_margin -NotePropertyValue @{reported_available='600';collateral=$null;isolated_only=$true}
 })
+$cases.Add('rc62WrongCommit', { $fixture.health.build.source_commit='458f31e8037d6e7698c6a20c6a0d1abbd9795436' })
+$cases.Add('rc62WrongCore', { $fixture.health.build.strategy_core_sha256='00abe191ec7d7e30b97cba0378c9aaa1fb17078f7a6ac1c7f91236b674825d30' })
+foreach ($suffix in 'CommitArray','TargetArray','CoreArray','UnfinishedEntry','UnfinishedClose','EntryPauseOnly','StoppedMissingCollateral') {
+    $cases.Add(('rc62' + $suffix), $cases[('rc61' + $suffix)])
+}
+foreach ($prefix in 'rc61','rc62') {
+    $cases.Add(($prefix+'UnresolvedCompletion'), {
+        $state.pending=@{action='open'; parallel_entry=@{completion=@{units=100};completion_terminal=$false}}
+    })
+    $cases.Add(($prefix+'UnresolvedRollback'), {
+        $state.pending=@{action='open'; parallel_entry=@{rollback=$true};repair_terminal=$false}
+    })
+}
 foreach ($scenario in $cases.Keys) {
-    $singleFixture=$scenario -match '^rc(?:4[4-9]|5[0-9]|6[01])'
+    $singleFixture=$scenario -match '^rc(?:4[4-9]|5[0-9]|6[012])'
     $script:round=0; $script:reads=0; $script:polled=0; $script:ledgerReads=0; $script:questions=0
     $fixture=New-Fixture
     $view=$fixture.replies[2].data.view
     $state=$view.snapshot
     & $cases[$scenario]
-    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded','rc44Clean','rc44Flat','rc44CatalogReordered','rc45Clean','rc45Flat','rc45CatalogReordered','rc46Clean','rc46Flat','rc46CatalogReordered','rc47Clean','rc47Flat','rc47CatalogReordered','rc48Clean','rc48Flat','rc48CatalogReordered','rc49Clean','rc49Flat','rc49CatalogReordered','rc50Clean','rc50Flat','rc50CatalogReordered','rc51Clean','rc51Flat','rc51CatalogReordered','rc52Clean','rc52Flat','rc52CatalogReordered','rc53Clean','rc53Flat','rc53CatalogReordered','rc54Clean','rc54Flat','rc54CatalogReordered','rc55Clean','rc55Flat','rc55CatalogReordered','rc56Clean','rc56Flat','rc56CatalogReordered','rc57Clean','rc57Flat','rc57CatalogReordered','rc58Clean','rc58Flat','rc58CatalogReordered','rc58Parallel','rc59Clean','rc59Flat','rc59CatalogReordered','rc60Clean','rc60Flat','rc60CatalogReordered','rc61Clean','rc61Flat','rc61CatalogReordered','rc61StoppedMissingCollateral'
+    $pass=$scenario -in 'clean','tail','tail37','rc38Clean','rc38Tail','rc39Clean','rc40Clean','rc41Clean','rc42Clean','rc43Clean','rc43CatalogReordered','rc43RetiredDormant','rc43AllLoaded','rc44Clean','rc44Flat','rc44CatalogReordered','rc45Clean','rc45Flat','rc45CatalogReordered','rc46Clean','rc46Flat','rc46CatalogReordered','rc47Clean','rc47Flat','rc47CatalogReordered','rc48Clean','rc48Flat','rc48CatalogReordered','rc49Clean','rc49Flat','rc49CatalogReordered','rc50Clean','rc50Flat','rc50CatalogReordered','rc51Clean','rc51Flat','rc51CatalogReordered','rc52Clean','rc52Flat','rc52CatalogReordered','rc53Clean','rc53Flat','rc53CatalogReordered','rc54Clean','rc54Flat','rc54CatalogReordered','rc55Clean','rc55Flat','rc55CatalogReordered','rc56Clean','rc56Flat','rc56CatalogReordered','rc57Clean','rc57Flat','rc57CatalogReordered','rc58Clean','rc58Flat','rc58CatalogReordered','rc58Parallel','rc59Clean','rc59Flat','rc59CatalogReordered','rc60Clean','rc60Flat','rc60CatalogReordered','rc61Clean','rc61Flat','rc61CatalogReordered','rc61StoppedMissingCollateral','rc62Clean','rc62Flat','rc62CatalogReordered','rc62StoppedMissingCollateral'
     try { $out=Invoke-CpaUpgradeCheck 6>$null } catch {
         if ($pass) { Write-Host "$scenario $script:CpaPhase $script:CpaBlocker"; throw }
         if ($scenario -like 'rc58ParallelWal*' -and $script:ledgerReads -ne 1) { throw "Missed suspended check for $scenario" }

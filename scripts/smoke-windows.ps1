@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 function Assert-OpenaiEntryPolicy($Entry) {
   if ($Entry.dispatch -cne 'parallel_ioc' -or $Entry.completion_attempts -ne 1 -or
-      $Entry.completion_window_ms -ne 5000 -or $Entry.completion_slippage_bps -ne 5 -or
+      $Entry.original_window_ms -ne 5000 -or $Entry.completion_window_ms -ne 3000 -or
+      $Entry.total_window_ms -ne 10000 -or $Entry.completion_slippage_bps -ne 5 -or
       $Entry.spread_concession -ne '1' -or $Entry.spread_floor -ne '5') {
     throw 'Parallel entry policy is missing or incorrect'
   }
@@ -83,7 +84,7 @@ try {
   if ($PreviewReply.ok -ne $false -or $PreviewReply.data.ticket) { throw 'Unloaded account received a manual trade quote' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc62升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc63升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   # No loaded account. Give the bundled collector a synthetic, empty history

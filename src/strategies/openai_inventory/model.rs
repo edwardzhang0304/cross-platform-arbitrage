@@ -354,8 +354,43 @@ pub struct ParallelClose {
     pub rejected_minimum: Option<(Venue, Decimal)>,
 }
 
+/// Diagnostic durations, independent of all expiry decisions. An unobserved
+/// stage stays absent rather than being reported as a zero-duration request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EntryLegTiming {
+    pub submit_ms: Option<u64>,
+    pub lookup_ms: Option<u64>,
+    pub lookup_count: u32,
+    pub preflight_ms: Option<u64>,
+    pub send_ms: Option<u64>,
+    pub orders_ms: Option<u64>,
+    pub fills_ms: Option<u64>,
+    pub accounts_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EntryTiming {
+    pub started_ms: u64,
+    pub reserved_ms: u64,
+    pub lighter: EntryLegTiming,
+    pub entropy: EntryLegTiming,
+    pub originals_confirmed_ms: Option<u64>,
+    pub accounts_verified_ms: Option<u64>,
+    pub completion_window_ms: Option<u64>,
+    pub completion_submit_ms: Option<u64>,
+    pub rollback_submit_ms: Option<u64>,
+    pub total_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParallelEntry {
+    /// Absent for pre-rc63 journals. Those retain their original five second cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_cutoff_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<EntryTiming>,
     pub started_ms: u64,
     pub observed_ms: u64,
     /// One durable slot for the entire operation, including partial or zero executions.
