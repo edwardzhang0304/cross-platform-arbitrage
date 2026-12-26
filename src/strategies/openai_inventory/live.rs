@@ -450,6 +450,7 @@ async fn build_backends(
             _guard: guard,
             nonce,
             feed: lfeed,
+            margin_recheck: Default::default(),
             last_rest: 0,
             leverage_confirmed: false,
             clock_evidence: None,
@@ -469,7 +470,11 @@ async fn build_backends(
     ])
 }
 
+#[path = "lighter_margin_recheck.rs"]
+mod lighter_margin_recheck;
+
 struct LighterLive {
+    margin_recheck: lighter_margin_recheck::MarginRecheck,
     config: InventoryConfig,
     client: LighterClient,
     market: LighterMarket,
@@ -907,72 +912,88 @@ impl VenueBackend for LighterLive {
                     .get("user_stats", self.config.account_max_age_ms)?;
                 lighter_stream_account(&p,&stats)
             })();
-            let (observed_ms, a) = if self.last_rest != 0 && streamed.is_ok() {
-                // AccountFeed validates continuity even when an unchanged
-                // position has no delta. REST evidence ages from request start.
-                (crate::domain::now_ms(), streamed?)
-            } else {
-                let now = crate::domain::now_ms();
-                ensure!(
-                    self.last_rest == 0 || now.saturating_sub(self.last_rest) >= 15_000,
-                    "account stream unavailable; bounded REST fallback cooling down"
-                );
-                self.last_rest = now;
-                let started = crate::domain::now_ms();
-                let (server_ms, data) = self.client.inventory_dated_account(self.credential.account_index).await?;
-                self.clock_evidence = Some((started, server_ms, crate::domain::now_ms()));
-                let account = data["accounts"]
-                    .as_array()
-                    .context("missing accounts")?
-                    .iter()
-                    .find(|x| integer(&x["index"]) == Some(self.credential.account_index))
-                    .context("RH account index mismatch")?
-                    .clone();
-                (started, account)
-            };
-            let p = a["positions"]
+            if self.last_rest != 0 && let Ok(a) = streamed {
+                let stream = lighter_account_evidence(
+                    &self.config, self.leverage_confirmed, crate::domain::now_ms(), &a,
+                ).inspect_err(|_| self.margin_recheck.clear())?;
+                if !lighter_margin_recheck::eligible_positions(&a) {
+                    self.margin_recheck.clear();
+                    return Ok(stream);
+                }
+                let index = self.credential.account_index;
+                return Ok(self.margin_recheck.observe(&self.config, stream, || {
+                    let client = self.client.clone();
+                    async move { client.inventory_dated_account(index).await }
+                }));
+            }
+
+            // Initial reads, lost streams, order reconciliation and submission
+            // preflights always require their own server-dated REST response.
+            self.margin_recheck.clear();
+            let started = crate::domain::now_ms();
+            ensure!(
+                self.last_rest == 0 || started.saturating_sub(self.last_rest) >= 15_000,
+                "account stream unavailable; bounded REST fallback cooling down"
+            );
+            self.last_rest = started;
+            let index = self.credential.account_index;
+            let (server_ms, data) = self.client.inventory_dated_account(index).await?;
+            self.clock_evidence = Some((started, server_ms, crate::domain::now_ms()));
+            let account = data["accounts"]
                 .as_array()
-                .context("missing positions")?
+                .context("missing accounts")?
                 .iter()
-                .find(|p| integer(&p["market_id"]) == Some(self.market.market_id as i64));
-            let (position_units, leverage, isolated) = if let Some(p) = p {
-                let q = self.config.units(decimal(&p["position"])?)?
-                    * integer(&p["sign"]).context("missing position sign")?;
-                (q, lighter_leverage(&p["initial_margin_fraction"])?,
-                    integer(&p["margin_mode"]) == Some(1))
-            } else {
-                (
-                    0,
-                    if self.leverage_confirmed {
-                        self.config.leverage
-                    } else {
-                        0
-                    },
-                    false,
-                )
-            };
-            // Do not fabricate a leverage setting from config when the flat account lacks evidence.
-            Ok(AccountEvidence {
-                venue: Venue::Lighter,
-                account: self.config.lighter_account.clone(),
-                observed_ms,
-                position_units,
-                free_margin: decimal(&a["available_balance"])?,
-                equity: lighter_account_equity(&a)?,
-                leverage,
-                isolated,
-                open_orders: p
-                    .map(|p| {
-                        integer(&p["pending_order_count"]).unwrap_or(0)
-                            + integer(&p["open_order_count"]).unwrap_or(0)
-                    })
-                    .unwrap_or(0) as usize,
-                authenticated: true,
-                entry_margin: Some(lighter_entry_margin(&a,p)),
-                liquidation_price: p.and_then(|p| decimal(&p["liquidation_price"]).ok()),
-            })
+                .find(|x| integer(&x["index"]) == Some(index))
+                .context("RH account index mismatch")?;
+            lighter_account_evidence(&self.config, self.leverage_confirmed, started, account)
         })
     }
+}
+
+fn lighter_account_evidence(
+    config: &InventoryConfig, leverage_confirmed: bool, observed_ms: u64, a: &Value,
+) -> Result<AccountEvidence> {
+    let p = a["positions"]
+        .as_array()
+        .context("missing positions")?
+        .iter()
+        .find(|p| integer(&p["market_id"]) == Some(config.market.lighter_market_id() as i64));
+    let (position_units, leverage, isolated) = if let Some(p) = p {
+        let q = config.units(decimal(&p["position"])?)?
+            * integer(&p["sign"]).context("missing position sign")?;
+        (q, lighter_leverage(&p["initial_margin_fraction"])?,
+            integer(&p["margin_mode"]) == Some(1))
+    } else {
+        (
+            0,
+            if leverage_confirmed {
+                config.leverage
+            } else {
+                0
+            },
+            false,
+        )
+    };
+    // Do not fabricate a leverage setting from config when the flat account lacks evidence.
+    Ok(AccountEvidence {
+        venue: Venue::Lighter,
+        account: config.lighter_account.clone(),
+        observed_ms,
+        position_units,
+        free_margin: decimal(&a["available_balance"])?,
+        equity: lighter_account_equity(a)?,
+        leverage,
+        isolated,
+        open_orders: p
+            .map(|p| {
+                integer(&p["pending_order_count"]).unwrap_or(0)
+                    + integer(&p["open_order_count"]).unwrap_or(0)
+            })
+            .unwrap_or(0) as usize,
+        authenticated: true,
+        entry_margin: Some(lighter_entry_margin(a, p)),
+        liquidation_price: p.and_then(|p| decimal(&p["liquidation_price"]).ok()),
+    })
 }
 
 // Absence is a stronger assertion than finding a positive order match. Every

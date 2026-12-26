@@ -126,7 +126,7 @@ class Fixture {
         $Entry.spread_concession -ne '1' -or $Entry.spread_floor -ne '5') { throw 'Parallel entry policy missing from diagnostics' }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
     $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
-    if ($OnlineReport.tool_version -ne 'rc61' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    if ($OnlineReport.tool_version -ne 'rc62' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
     $Stats=$OnlineReport.ledgers.$ExtraId.entry_execution_stats
     if (!$Stats.available -or $Stats.unclassified -ne 3 -or $Stats.sequential.samples -ne 0 -or
         $null -ne $Stats.sequential.first_pair_pct -or $Stats.parallel.samples -ne 4 -or

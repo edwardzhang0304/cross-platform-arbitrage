@@ -1,6 +1,6 @@
 [package]
 name = "cross-platform-arbitrage"
-version = "0.2.0-rc.61"
+version = "0.2.0-rc.62"
 edition = "2024"
 
 [lib]
