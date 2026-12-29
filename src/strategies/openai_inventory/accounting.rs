@@ -98,6 +98,8 @@ struct Bucket {
     closing_units: i64,
     opening_cash: Decimal,
     closing_cash: Decimal,
+    // For lifetime group risk only. Closed P&L already counts the bridge separately.
+    minimum_net: Decimal,
 }
 impl Bucket {
     fn fill(&mut self, signed: i64) {
@@ -133,8 +135,6 @@ struct ClosedPortion {
 struct CloseHistory {
     portions: BTreeMap<String, BTreeMap<String, ClosedPortion>>,
     repair_funding: BTreeMap<String, Decimal>,
-    minimum_lot: Option<String>,
-    minimum_total: Decimal,
     days: BTreeMap<u64, Decimal>,
 }
 
@@ -193,6 +193,8 @@ struct MinimumExposure {
     units: i64,
     cash: Decimal,
     funding: Decimal,
+    last_lot: Option<String>,
+    allocated: Decimal,
 }
 
 fn owns(order: &str, operation: &str) -> bool {
@@ -404,7 +406,7 @@ impl ProfitFunding {
         if safe && a.complete {
             for id in s.group_stops.keys() {
                 if let Some(pair) = a.groups.get(id) {
-                    stop_cash.insert(id.clone(), pair.iter().map(|b| b.opening_cash + b.closing_cash + b.total).sum());
+                    stop_cash.insert(id.clone(), pair.iter().map(|b| b.opening_cash + b.closing_cash + b.total + b.minimum_net).sum());
                 }
             }
         }
@@ -512,10 +514,10 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 cash_left -= part;
                 let funding_before = b.remaining;
                 b.fill(take * f.side.sign());
+                if result.minimum.venue == Some(f.venue) && result.minimum.units != 0 {
+                    result.minimum.last_lot = Some(a.lot_id.clone());
+                }
                 if let Some(history) = &mut result.history {
-                    if result.minimum.venue == Some(f.venue) && result.minimum.units != 0 {
-                        history.minimum_lot = Some(a.lot_id.clone());
-                    }
                     let repair = history.repair_funding.remove(&a.lot_id).unwrap_or_default();
                     let p = history.portion(&a.lot_id, if forced.is_some() { "" } else { op });
                     p.units[i] += take;
@@ -540,14 +542,19 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 extra.units += left * f.side.sign();
                 extra.cash += cash_left;
                 if extra.units == 0 {
+                    // The minimum bucket is cumulative across recoveries. Assign
+                    // each completed bridge once, including its funding and fees.
+                    let total = extra.cash + extra.funding;
+                    let delta = total - extra.allocated;
+                    extra.allocated = total;
+                    let last_lot = extra.last_lot.take();
+                    if let Some(lot) = &last_lot {
+                        result.groups.get_mut(lot).unwrap()[i].minimum_net += delta;
+                    }
                     if let Some(history) = &mut result.history {
-                        // The minimum bucket is cumulative across recoveries.
-                        let total = extra.cash + extra.funding;
-                        let delta = total - history.minimum_total;
-                        history.minimum_total = total;
                         // A final top-up retry can cross midnight after the original units
                         // sold. Keep the last allocation and its recovery in the same day.
-                        if let Some(lot) = history.minimum_lot.take() {
+                        if let Some(lot) = last_lot {
                             let p = history.portion(&lot, if extra.emergency { "" } else { &extra.operation });
                             p.cash += delta;
                             p.completed_ms = p.completed_ms.max(f.time_ms);
