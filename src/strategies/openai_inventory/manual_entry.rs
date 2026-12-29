@@ -48,6 +48,8 @@ struct Reservation {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Session {
+    // A rejection before reservation does not advance the ledger sequence.
+    request_no: u64,
     intent: Option<Intent>,
     receipt: Option<(u64, String)>,
     order: Option<Reservation>,
@@ -97,6 +99,7 @@ pub struct Panel {
     reason: String,
     adding: bool,
     confirming: bool,
+    request_no: u64,
     outcome: String,
 }
 
@@ -151,7 +154,8 @@ pub(super) fn panel(s: &Snapshot, books: &[Book;2], accounts: Option<&[AccountEv
     Some(Panel {
         trend, high: window.map(|w| w.1), low: window.map(|w| w.0), first_threshold: window.and_then(|w| w.2),
         direction, spread, allowed: check.is_ok(), reason: check.err().map(|e| e.to_string()).unwrap_or_default(),
-        adding: !s.lots.is_empty(), confirming: s.manual.confirming(), outcome: s.manual.outcome(s, now),
+        adding: !s.lots.is_empty(), confirming: s.manual.confirming(),
+        request_no: s.manual.request_no, outcome: s.manual.outcome(s, now),
     })
 }
 
@@ -238,7 +242,8 @@ pub(super) fn accept(s: &mut Snapshot, expected: &Quote, books: &[Book;2],
     ensure!(!s.manual.confirming(), "手动请求正在确认中");
     recheck(expected, &quote(s, books, accounts, now, Some(expected.units))?)?;
     strategy::clear_entry_confirmation(s);
-    s.manual = Session { intent: Some(Intent { quote: expected.clone(), accepted: now }),
+    s.manual = Session { request_no: s.manual.request_no.saturating_add(1),
+        intent: Some(Intent { quote: expected.clone(), accepted: now }),
         ..Default::default() };
     Ok(())
 }

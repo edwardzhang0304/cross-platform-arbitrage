@@ -233,6 +233,18 @@ test('blocked admission never posts and ambiguous submission never retries',asyn
   await f.preview();f.tick(9000);f.render();assert.equal(f.posts.length,2);
 });
 
+test('identical rejections before reservation remain visible even when polling misses confirmation',async()=>{
+  for(const adding of [false,true]){
+    const f=fixture(adding);
+    f.info.request_no=7;f.info.outcome='行情已变，未下单';f.render();
+    await f.preview();await f.submit();f.render();
+    assert.equal(f.status.textContent,'请求已受理');
+    f.info.request_no=8;f.render();
+    assert.equal(f.status.textContent,'行情已变，未下单');
+    assert.equal(f.posts.length,2);
+  }
+});
+
 test('a previous fill cannot masquerade as the outcome of another manual request',async()=>{
   const f=fixture(true);
   f.info.outcome='手动订单已配对成交';f.render();

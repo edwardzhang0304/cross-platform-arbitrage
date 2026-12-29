@@ -228,6 +228,22 @@ fn confirmation_cannot_survive_pause_reprice_expiry_stale_books_restart_or_a_new
 }
 
 #[test]
+fn repeated_manual_cancellations_have_distinct_receipts_without_trading() {
+    let mut s = seed(Mode::Paper,Direction::LighterShort);
+    let sequence = s.sequence;
+    for i in 1..=2 {
+        let t = NOW + 1000 * i;
+        request(&mut s,"30",t);
+        cancel(&mut s,t + 1,"行情已变，未下单");
+        let p = panel(&s,&books(&s,"30",t),Some(&accounts(&s,t)),t+2,None).unwrap();
+        assert_eq!(p.request_no,i);
+        assert_eq!(p.outcome,"行情已变，未下单");
+        assert_eq!(s.sequence,sequence);
+        assert!(s.pending.is_none());
+    }
+}
+
+#[test]
 fn manual_never_bypasses_protection_and_only_appears_on_the_target_profile() {
     let s = seed(Mode::Paper,Direction::LighterShort);
     for case in ["5gross","thin","stale","funding","side","unpaired","funds","open_orders",

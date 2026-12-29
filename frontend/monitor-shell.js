@@ -88,7 +88,8 @@
       state={key,info:m,sequence:s.sequence,time:Date.now(),eligible,allowed,reason,csrf:payload.csrf};
       // An earlier fill can still be in the monitor cache. It cannot confirm
       // a later request, especially if the second response was lost.
-      if(priorReceipt&&(m.confirming||m.outcome!==priorReceipt.outcome||s.sequence!==priorReceipt.sequence))priorReceipt=null;
+      if(priorReceipt&&(m.confirming||m.request_no!==priorReceipt.requestNo||
+        m.outcome!==priorReceipt.outcome||s.sequence!==priorReceipt.sequence))priorReceipt=null;
       if(m.confirming||m.outcome&&notice?.watch&&!priorReceipt){
         if(m.confirming||notice?.accepted)waitUntil=0;
         notice=null;
@@ -144,7 +145,7 @@
       update();
       if(!dialog.open||!request?.quote||request.sending||!ready()||confirm.disabled)return;
       const attempt=request;
-      priorReceipt=state.info.outcome?{outcome:state.info.outcome,sequence:state.sequence}:null;
+      priorReceipt=state.info.outcome?{outcome:state.info.outcome,sequence:state.sequence,requestNo:state.info.request_no}:null;
       attempt.sending=true;confirm.disabled=true;dialog.close();update();
       try{
         const result=await post({command:'manual_entry',id:attempt.ticket,
