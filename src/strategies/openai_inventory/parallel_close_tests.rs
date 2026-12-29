@@ -749,3 +749,30 @@ async fn venue_minimum_refusal_does_not_repeat_the_same_reduction_after_restart(
     assert!(run.s.pending.as_ref().unwrap().parallel_close.as_ref().unwrap().rejected_minimum.is_some());
     assert_eq!(run.s.closed_groups,0);
 }
+
+#[tokio::test]
+async fn group_loss_stop_uses_parallel_reduction_and_recovers_a_lost_reply_without_resending() {
+    for reverse in [false,true] {
+        let mut run = Run::new(reverse, [vec![Lost(QTY)],vec![Done(QTY)]],true);
+        // Replace the fixture's unsent profit proposal with a fresh stop.
+        run.s.pending = None;
+        run.s.group_stops.insert(run.s.lots[0].id.clone(), false);
+        run.now += 1000;
+        let b=quotes(&run.s,"160",run.now);
+        let a=accounts(&run.s,run.now);
+        let op=strategy::evaluate(&mut run.s,&b,&a,run.now).unwrap().unwrap();
+        assert_eq!(op.action,Action::Close);
+        run.operation_id=op.id.clone();
+        run.s.pending=Some(op);
+        run.db.commit(&run.s,run.now,"operation_reserved").unwrap();
+        tokio::time::timeout(Duration::from_secs(2),run.tick("160")).await.unwrap();
+        assert_eq!(run.orders(),[vec![QTY],vec![QTY]]);
+        for exchange in &run.exchanges {
+            assert!(exchange.lock().unwrap().sent[0].reduce_only);
+        }
+        run.settle().await;
+        assert_eq!(run.orders(),[vec![QTY],vec![QTY]]);
+        run.check_reduction(QTY);
+        assert!(run.s.group_stops.is_empty());
+    }
+}

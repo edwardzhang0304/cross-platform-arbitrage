@@ -41,7 +41,10 @@ fn tick(s:&mut Snapshot, p:&str,t:u64)->Option<Operation>{
 }
 
 fn fill(s:&mut Snapshot, op:Operation,p:&str) {
-    let qty=op.requested_units;
+    // The artificial 100 U price makes a full 150 U group >1 whole unit.
+    // Use matched 0.2-unit openings for signal traces so 20 U rallies test
+    // the grid without crossing the separate 10 U loss stop. Close in full.
+    let qty=if op.action==Action::Open {op.requested_units.min(2_000)} else {op.requested_units};
     finish(s,op,p,qty);
 }
 
@@ -59,6 +62,29 @@ fn holding(dir:Direction, endpoints:[i32;9])->Snapshot{
     fill(&mut s,op,"30");
     history(&mut s,endpoints,NOW);
     s
+}
+
+#[test]
+fn mixed_vintages_only_stop_the_new_addition_after_restart() {
+    for dir in DIRECTIONS {
+        let mut s=holding(dir,FLAT);
+        s.group_stops.clear(); // rc63 had no per-group stops.
+        let old=s.lots[0].id.clone();
+        let add=confirm(&mut s,NOW,"36").unwrap();
+        let new=add.id.clone();
+        fill(&mut s,add,"36");
+        let mut s:Snapshot=serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        // Both groups lose over 10 U at 0.2 units. Only the add may be closed.
+        let close=tick(&mut s,"90",NOW+4000).unwrap();
+        assert_eq!(close.action,Action::Close);
+        assert_eq!(close.close_lot_id.as_ref(),Some(&new));
+        assert_eq!(close.requested_units,2000);
+        assert_eq!(close.close_allocations.len(),1);
+        fill(&mut s,close,"90");
+        assert_eq!(s.lots.len(),1);
+        assert_eq!(s.lots[0].id,old);
+        assert!(s.group_stops.is_empty());
+    }
 }
 
 #[test]
@@ -440,4 +466,24 @@ fn normal_flat_has_no_cooldown_but_requires_new_confirmation_after_restart(){
     assert!(s.lots.is_empty());
     let mut s:Snapshot=serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
     assert_eq!(confirm(&mut s,NOW+3000,"30").unwrap().level,0);
+}
+
+#[test]
+fn full_new_group_crossing_loss_limit_preempts_grid_in_both_runtimes() {
+    for mode in [Mode::Paper, Mode::Live] {
+        for dir in DIRECTIONS {
+            let mut s = fresh(dir, mode);
+            history(&mut s, WIDE, NOW);
+            let open = confirm(&mut s, NOW, "30").unwrap();
+            let qty = open.requested_units;
+            let id = open.id.clone();
+            finish(&mut s,open,"30",qty);
+            assert_eq!(s.group_stops.get(&id), Some(&false));
+            let op = tick(&mut s,"40",NOW+4000).unwrap();
+            assert_eq!(op.action, Action::Close);
+            assert_eq!(op.close_lot_id, Some(id.clone()));
+            assert_eq!(s.group_stops.get(&id), Some(&true));
+            assert!(s.loss_stop.is_none() && !s.close_requested);
+        }
+    }
 }

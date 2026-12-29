@@ -17,6 +17,52 @@ struct Session {
     notification: Option<crate::notifications::FeishuSettings>,
     startup_failure: Option<StartupFailure>,
     manual_ticket: Option<ManualTicket>,
+    manual_diagnostic: Option<ManualDiagnostic>,
+}
+
+// Only the last authenticated request for this profile. Never retain a request,
+// quote, ticket, raw error or account identifier in the diagnostic.
+#[derive(Clone, Copy, serde::Serialize)]
+struct ManualDiagnostic {
+    #[serde(skip)]
+    started: std::time::Instant,
+    at_ms: u64,
+    stage: &'static str,
+    accepted: bool,
+    reason: &'static str,
+}
+impl ManualDiagnostic {
+    fn reason(error: &anyhow::Error) -> &'static str {
+        match error.to_string().as_str() {
+            "仅支持 OPENAI 每边 50 U 的实盘账户" | "仅适用于 OPENAI 每边 50U 策略" => "profile",
+            "请先解锁并加载当前账户" | "账户尚未加载" | "账户连接不可用" | "等待账户核对" => "account",
+            "手动请求已提交或失效，请核对持仓后重新预览" | "请重新预览" => "ticket",
+            "手动报价已过期，请重新预览" | "预览已过期，请重新预览" => "expired",
+            "请先预览，再确认" | "请重新预览并确认开仓或加仓一组" => "confirmation",
+            "手动请求正在确认中" | "已有订单或平仓信号待处理" | "inventory command queue full" => "busy",
+            "策略未运行或已暂停新增仓位" | "当前处于平仓、恢复或风控保护中" |
+                "加仓保护中，请等待资金或盘口核对" => "protection",
+            "持仓已满" => "full",
+            "资金费记录待核对" => "funding",
+            "双边持仓待核对" | "持仓基准待核对" | "交易方向不匹配" | "仓位或方向已变，请重新预览" => "positions",
+            "等待两边有效报价" | "缺少报价" => "stale_quote",
+            "整组盘口深度不足" => "depth",
+            "保护价差未达到开仓底线" => "spread_floor",
+            "账户、保证金或风险检查未通过" => "risk",
+            "每边数量已变，请重新预览" => "quantity",
+            "所需滑点超过预览上限，请重新预览" | "缺少保护档位" => "slippage",
+            "当前保护价差低于预览允许的最低价差，请重新预览" => "reprice",
+            _ => "other",
+        }
+    }
+    fn record(session: &mut Session, started: std::time::Instant, at_ms: u64, preview: bool, result: &Result<Value>) {
+        // A delayed reply must not overwrite a more recent request from a different tab.
+        if session.manual_diagnostic.is_some_and(|last| last.started > started) { return; }
+        session.manual_diagnostic = Some(Self {
+            started, at_ms, stage: if preview { "preview" } else { "submit" },
+            accepted: result.is_ok(), reason: result.as_ref().err().map_or("ok", Self::reason),
+        });
+    }
 }
 #[derive(Clone, serde::Serialize)]
 struct StartupFailure {
@@ -260,6 +306,7 @@ async fn status(State(app): State<App>, h: HeaderMap) -> Json<Value> {
         "live_build":cfg!(feature="openai-inventory-live"),"process_dry_run":false,"kill_switch":false,
         "vault_unlocked":s.password.is_some(),"configured":s.settings.is_some(),
         "vault_exists":app.paths.vault.exists(),"startup_failure":s.startup_failure,
+        "manual_diagnostic":s.manual_diagnostic,
         "notifications":{"saved":notification_path(&app).exists(),"unlocked":s.notification.is_some(),"config":s.notification.as_ref().map(|c|c.public()),"execution_grace_ms":inventory::alerts::EXECUTION_GRACE_MS,"delivery":s.service.as_ref().map(|v|v.notifications.status())},
         "residual_recovery_version":inventory::execution::RESIDUAL_RECOVERY_VERSION,
         "recovery_policy":inventory::execution::recovery_policy(view.as_ref().map(|v|&v.snapshot.config).or(s.settings.as_ref().map(|x|&x.strategy))),
@@ -331,7 +378,8 @@ impl ManualTicket {
         let id = uuid::Uuid::new_v4().to_string();
         let response = json!({"ticket":id,"quote":{
             "adding":quote.adding, "direction":quote.direction, "spread":quote.spread,
-            "protected_spread":quote.protected_spread, "quantity":quote.quantity, "margin":quote.margin,
+            "protected_spread":quote.protected_spread, "minimum_spread":quote.minimum_spread,
+            "quantity":quote.quantity, "margin":quote.margin,
             "leverage":quote.leverage, "estimated_fee":quote.estimated_fee,
             "slippage_bps":quote.slippage_bps, "expires_ms":quote.expires_ms
         }});
@@ -365,15 +413,20 @@ async fn manual_action(app: &App, r: &Request) -> Result<Value> {
         if r.command == "manual_preview" {
             session.manual_ticket = None;
             ensure!(r.confirmation.is_empty(), "请先预览，再确认");
-            let quote = inventory::manual_entry::preview(&view.snapshot, &view.books, view.accounts.as_ref(), now)?;
+            let quote = service.manual_preview(&view)?;
             return Ok(ManualTicket::issue(&mut session.manual_ticket, quote, now));
         }
         (service, ManualTicket::consume(&mut session.manual_ticket, r, now)?)
     };
     // Consume under the session lock, then recheck in the original actor
     // without blocking a concurrent pause or stop on its acknowledgement.
+    let message = if quote.adding {
+        "手动加仓已受理，正在核对行情和账户。请以双腿成交结果为准。"
+    } else {
+        "手动请求已受理，等待连续 3 秒确认和风控检查。请以双腿成交结果为准。"
+    };
     service.control(r.id.clone(), Control::ManualEntry { quote }).await?;
-    Ok(json!({"accepted":true,"message":"手动请求已受理，等待连续 3 秒确认和风控检查。请以双腿成交结果为准。"}))
+    Ok(json!({"accepted":true,"message":message}))
 }
 
 async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
@@ -381,7 +434,12 @@ async fn handle(app: &App, h: &HeaderMap, r: &Request) -> Result<Value> {
     ensure!(h.get("x-inventory-token").and_then(|v|v.to_str().ok()) == Some(app.token.as_str()), "请刷新页面后重试");
     ensure!(!r.id.is_empty() && r.id.len() <=128, "缺少操作编号");
     if matches!(r.command.as_str(), "manual_preview" | "manual_entry") {
-        return manual_action(app, r).await;
+        let started = std::time::Instant::now();
+        let at_ms = crate::domain::now_ms();
+        let result = manual_action(app, r).await;
+        let mut session = app.inner.lock().await;
+        ManualDiagnostic::record(&mut session, started, at_ms, r.command == "manual_preview", &result);
+        return result;
     }
     // Notification HTTP and defensive controls cannot wait for another
     // profile's bootstrap or account preflight while it holds the catalog.
@@ -841,9 +899,11 @@ mod account_host_tests {
         r.command = "manual_entry".into();
         for (adding, correct, wrong) in [(false, "MANUAL_OPEN_ONE", "MANUAL_ADD_ONE"), (true, "MANUAL_ADD_ONE", "MANUAL_OPEN_ONE")] {
             quote.adding = adding;
+            quote.minimum_spread = quote.protected_spread - if adding { Decimal::ONE } else { Decimal::ZERO };
             let issue = |slot: &mut Option<ManualTicket>| {
                 let response = ManualTicket::issue(slot, quote.clone(), now);
                 assert_eq!(response["quote"]["adding"], adding);
+                assert_eq!(response["quote"]["minimum_spread"], json!(quote.minimum_spread));
                 assert_eq!(response["quote"]["quantity"], json!(quote.quantity));
                 assert!(response["quote"].get("instance_id").is_none());
                 response["ticket"].as_str().unwrap().to_owned()
@@ -869,6 +929,25 @@ mod account_host_tests {
         }
     }
 
+    #[test]
+    fn manual_diagnostics_are_allowlisted_and_ignore_late_replies() {
+        let mut session = Session::default();
+        let t = std::time::Instant::now();
+        let next = t + std::time::Duration::from_millis(1);
+        let error = anyhow::anyhow!("sensitive https://example.invalid/secret");
+        ManualDiagnostic::record(&mut session, next, 101, false, &Err(error));
+        ManualDiagnostic::record(&mut session, t, 100, true, &Ok(json!({"ticket":"secret"})));
+        assert_eq!(json!(session.manual_diagnostic), json!({
+            "at_ms":101,"stage":"submit","accepted":false,"reason":"other"
+        }));
+        ManualDiagnostic::record(&mut session, next, 102, true, &Ok(json!({"ticket":"secret"})));
+        assert_eq!(json!(session.manual_diagnostic), json!({
+            "at_ms":102,"stage":"preview","accepted":true,"reason":"ok"
+        }));
+        assert_eq!(ManualDiagnostic::reason(&anyhow::anyhow!("当前保护价差低于预览允许的最低价差，请重新预览")), "reprice");
+        assert_eq!(ManualDiagnostic::reason(&anyhow::anyhow!("等待两边有效报价")), "stale_quote");
+    }
+
     #[tokio::test]
     async fn manual_preview_and_confirmation_require_local_unlocked_live_account() {
         let h = host();
@@ -888,13 +967,23 @@ mod account_host_tests {
             r.command = command.into();
             let mut foreign = headers(&app.token);
             foreign.insert("origin", "https://foreign.example".parse().unwrap());
+            let before=json!(app.inner.lock().await.manual_diagnostic);
             assert!(handle(&app, &foreign, &r).await.unwrap_err().to_string().contains("跨站"));
             assert!(handle(&app, &headers(&h.token), &r).await.unwrap_err().to_string().contains("刷新页面"));
+            assert_eq!(json!(app.inner.lock().await.manual_diagnostic),before);
             assert!(handle(&app, &headers(&app.token), &r).await.unwrap_err().to_string().contains("解锁并加载"));
+            let page=status(State(app.clone()),headers("")).await.0;
+            let diag=&page["data"]["manual_diagnostic"];
+            assert_eq!(diag["stage"],if command=="manual_preview" { "preview" } else { "submit" });
+            assert!(diag["at_ms"].as_u64().unwrap() > 0);
+            assert_eq!(diag["accepted"],false);
+            assert_eq!(diag["reason"],"account");
             for id in ["openai", "anth"] {
                 let other = h.app(id).unwrap();
                 assert!(handle(&other, &headers(&other.token), &r).await.unwrap_err().to_string().contains("50 U"));
+                assert_eq!(other.inner.lock().await.manual_diagnostic.unwrap().reason,"profile");
             }
+            assert_eq!(&json!(app.inner.lock().await.manual_diagnostic),diag);
             assert!(serde_json::from_value::<Request>(json!({"command":command,"id":r.id,"quote":{"quantity":999}})).is_err());
         }
         assert!(app.inner.lock().await.manual_ticket.is_none());

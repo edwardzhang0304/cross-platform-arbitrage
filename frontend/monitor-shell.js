@@ -9,7 +9,7 @@
     if(profile.market!=='openai'||profile.mode!=='live'||profile.capital_multiplier!==10||
        !/^p-[a-f0-9]{32}$/.test(profile.id)||profile.api!==base+'/inventory'||profile.control_api!==base+'/control')return null;
     const panel=$('manual-panel'),button=$('manual-entry'),dialog=$('manual-dialog'),
-      confirm=$('manual-confirm'),status=$('manual-status');
+      confirm=$('manual-confirm'),status=$('manual-status'),terms=$('manual-terms');
     const directions=new Map([['lighter_short','空 Lighter / 多 Entropy'],['lighter_long','多 Lighter / 空 Entropy']]);
     const trends=new Map([['rising','单边上涨'],['falling','单边下跌'],['sideways','震荡']]);
     let state=null,request=null,notice=null,waitUntil=0;
@@ -17,7 +17,8 @@
     const price=ui.amount;
     const action=adding=>adding?'加仓':'开仓';
     const online=()=>root.navigator?.onLine!==false&&!document.hidden;
-    const ready=()=>online()&&state?.allowed&&Date.now()>=state.time&&Date.now()-state.time<4500;
+    const current=()=>online()&&state?.eligible&&Date.now()>=state.time&&Date.now()-state.time<4500;
+    const ready=()=>current()&&state.allowed;
     function show(message,warn=true){
       notice=message?{message,warn,until:Date.now()+8000}:null;
     }
@@ -32,23 +33,36 @@
       if(!state)return;
       const now=Date.now(),m=state.info;
       if(request&&!request.sending){
-        if(!ready()||request.key!==state.key)cancel('账户或行情已变化，请重新预览');
+        if(!current()||request.key!==state.key)cancel('账户或持仓已变化，请重新预览');
+        else if(!m.adding&&!ready())cancel(state.reason+'，请重新预览');
         else if(request.quote){
-          const seconds=Math.ceil((request.quote.expires_ms-now)/1000);
+          const q=request.quote,seconds=Math.ceil((q.expires_ms-now)/1000);
           if(seconds<=0)cancel('报价已过期，请重新预览');
-          else confirm.textContent='确认实盘'+action(m.adding)+'（'+seconds+'s）';
+          else {
+            // Keep the original ticket and deadline through short quote gaps.
+            // A recovery only re-enables the button. It never confirms for the user.
+            const blocked=!ready()?state.reason:
+              q.adding&&Number(m.spread)<Number(q.minimum_spread)?'当前价差低于最低允许价差':'';
+            confirm.disabled=!!blocked;
+            confirm.textContent='确认实盘'+action(m.adding)+'（'+seconds+'s）';
+            const text=blocked||(q.adding?'确认后立即复核。原单保护价差最多回落 1 U，补差可再让 1 U，最低 5 U。':
+              '确认后连续核验 3 秒，满足保护条件才会下单。自动策略会继续运行。');
+            if(terms.textContent!==text)terms.textContent=text;
+            terms.dataset.tone=blocked?'warn':'';
+          }
         }
       }
       const waiting=m.confirming||now<waitUntil;
       button.disabled=!!request||!ready()||waiting;
       button.textContent=request?.sending?'提交中…':waiting?'确认中…':request?'正在预览…':'手动'+action(m.adding)+' 1 组';
+      button.title=button.disabled&&!request&&!waiting?(state.reason||'等待行情和账户更新'):'';
       if(notice&&now>=notice.until)notice=null;
       const message=notice?.message||m.outcome||'';
       if(status.textContent!==message)status.textContent=message;
       status.dataset.tone=notice?.warn?'warn':'';
     }
     function disconnected(){
-      cancel();state=null;button.disabled=true;
+      cancel();state=null;button.disabled=true;button.title='等待重新连接';
       $('entry-trend').textContent='等待更新';$('entry-trend').dataset.trend='';
       status.textContent='';
     }
@@ -61,12 +75,15 @@
       trend.textContent=trends.get(m.trend)||'数据积累中';
       trend.dataset.trend=m.trend||'';
       const key=JSON.stringify([payload.csrf,s.instance_id,s.sequence,m.direction,m.adding,s.lots?.map(l=>[l.id,l.units])]);
-      const allowed=payload.vault_unlocked===true&&m.allowed===true&&m.confirming===false&&paired&&quotesFresh&&
+      const eligible=payload.vault_unlocked===true&&m.confirming===false&&paired&&
         ['warming','running'].includes(s.status)&&!s.paused&&!s.stop_requested&&!s.pending&&
         typeof payload.csrf==='string'&&!!payload.csrf&&typeof root.crypto?.randomUUID==='function'&&
-        directions.has(m.direction)&&numeric(m.spread)&&Number(m.spread)>=5&&
+        directions.has(m.direction)&&
         m.adding===(s.lots?.length>0)&&s.lots?.length<20;
-      state={key,info:m,time:Date.now(),allowed,csrf:payload.csrf};
+      const allowed=eligible&&m.allowed===true&&quotesFresh&&numeric(m.spread)&&Number(m.spread)>=5;
+      const reason=allowed?'':m.reason||(!paired?'等待核对双边持仓':!eligible?'账户状态暂不支持手动交易':
+        !quotesFresh||!numeric(m.spread)?'等待两边有效报价':'保护价差未达到开仓底线');
+      state={key,info:m,time:Date.now(),eligible,allowed,reason,csrf:payload.csrf};
       if(m.confirming||m.outcome&&notice?.accepted&&m.outcome!==notice.previous){
         waitUntil=0;notice=null;
       }
@@ -82,9 +99,11 @@
     }
     function validQuote(q){
       return q&&q.adding===state.info.adding&&q.direction===state.info.direction&&
-        [q.spread,q.protected_spread,q.quantity,q.margin,q.estimated_fee].every(numeric)&&
+        [q.spread,q.protected_spread,q.minimum_spread,q.quantity,q.margin,q.estimated_fee].every(numeric)&&
         Number(q.margin)===50&&q.leverage===3&&Number(q.quantity)>0&&Number(q.estimated_fee)>=0&&
         Number(q.protected_spread)>=5&&Number(q.spread)>=Number(q.protected_spread)&&
+        Number(q.minimum_spread)>=5&&Number(q.minimum_spread)<=Number(q.protected_spread)&&
+        Math.abs(Number(q.minimum_spread)-Math.max(5,Number(q.protected_spread)-(q.adding?1:0)))<1e-8&&
         Number.isInteger(q.slippage_bps)&&q.slippage_bps>=1&&q.slippage_bps<=5&&
         Number.isSafeInteger(q.expires_ms)&&q.expires_ms>Date.now()&&q.expires_ms-Date.now()<=15000;
     }
@@ -95,7 +114,7 @@
       try{
         const {ticket,quote:q}=await post({command:'manual_preview',id:root.crypto.randomUUID()},state.csrf);
         if(request!==attempt)return;
-        if(!ready()||attempt.key!==state.key||typeof ticket!=='string'||!ticket||!validQuote(q))
+        if(!current()||attempt.key!==state.key||typeof ticket!=='string'||!ticket||!validQuote(q))
           throw new Error('报价已失效或账户发生变化，请重新预览');
         Object.assign(attempt,{ticket,quote:q});
         $('manual-title').textContent='手动'+action(q.adding)+' 1 组';
@@ -104,10 +123,10 @@
         $('manual-size').textContent=price(q.margin)+' · '+q.leverage+'×';
         $('manual-quantity').textContent=Number(q.quantity).toFixed(4)+' 份';
         $('manual-price').textContent=price(q.spread);
-        $('manual-floor').textContent=price(q.protected_spread);
+        $('manual-floor').textContent=price(q.minimum_spread);
         $('manual-slip').textContent=(q.slippage_bps/100).toFixed(2)+'%';
         $('manual-fee').textContent=price(q.estimated_fee);
-        confirm.disabled=false;update();
+        update();
         if(request===attempt)dialog.showModal();
       }catch(error){
         if(request===attempt){cancel(error.message||'预览失败，请稍后重试');update();}
@@ -115,7 +134,7 @@
     }
     async function submit(){
       update();
-      if(!dialog.open||!request?.quote||request.sending||!ready())return;
+      if(!dialog.open||!request?.quote||request.sending||!ready()||confirm.disabled)return;
       const attempt=request;
       attempt.sending=true;confirm.disabled=true;dialog.close();update();
       try{

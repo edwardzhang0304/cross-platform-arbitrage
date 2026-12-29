@@ -126,7 +126,8 @@
 #manual-dialog dt{color:var(--muted);flex-shrink:0}
 #manual-dialog dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
 #manual-floor{color:var(--blue)}
-#manual-dialog #manual-terms{font-size:14px;line-height:1.65}
+#manual-dialog #manual-terms{font-size:14px;line-height:1.65;min-height:3.3em}
+#manual-dialog #manual-terms[data-tone="warn"]{color:var(--amber)}
 .manual-actions{display:grid;grid-template-columns:minmax(64px,1fr) minmax(158px,2fr);gap:10px;margin-top:18px}
 .manual-actions button{padding:11px 8px}
 @media(max-width:610px){

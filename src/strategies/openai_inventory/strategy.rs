@@ -248,6 +248,7 @@ pub(super) fn risk_for_direction(
 ) -> Result<()> {
     ensure!(qty > 0 && qty % s.config.common_step() == 0, "invalid common quantity");
     if action == Action::Open {
+        ensure!(!group_stop::active(s), "单组止损待完成，暂停加仓");
         ensure!(s.entry_margin_block.is_none(), "{}", entry_margin::BLOCK_MESSAGE);
         ensure!(
             s.loss_stop.is_none(),
@@ -549,14 +550,23 @@ fn evaluate_inner(
             if s.config.moving_spread {
                 trailing_exit::observe(s, books, now)?;
             }
-            if funding_ready {
+            let funding = funding_ready.then(|| accounting::ProfitFunding::new(s));
+            if let Some(funding) = &funding {
+                group_stop::observe(s, books, now, funding);
+            }
+            if let Some((allocation, guard)) = group_stop::plan(s, books, now)? {
+                s.reason = "单组预计净亏损达到 10 U，正在双边止损".into();
+                close_allocations.push(allocation);
+                profit_slippage_bps = guard;
+            } else if let Some(funding) = &funding {
                 // All price trials share one observation. A wider guard cannot
                 // count as the second confirmation of a tighter one.
                 let mut current = std::collections::BTreeMap::new();
                 (close_allocations, profit_slippage_bps) = plan_profit_exit(
-                    s, books, now, dynamic_profit(s), |bps, funding| {
+                    s, books, now, dynamic_profit(s), funding, |bps, funding| {
                         let mut confirmed = Vec::new();
                         for lot in &s.lots {
+                            if s.group_stops.get(&lot.id) == Some(&true) { continue; }
                             let qty = profit_slice_units(s, books, lot.units, now, bps)?;
                             if qty == 0 { continue; }
                             let eligible = if s.config.shared_exit_conditions {
@@ -629,6 +639,12 @@ fn evaluate_inner(
             }
         }
         }
+    }
+    if action.is_none() && group_stop::active(s) {
+        manual_entry::cancel(s, now, "单组止损待完成，手动请求已取消");
+        clear_entry_confirmation(s);
+        s.reason = "单组止损等待双边可成交深度或最低下单量，暂停加仓".into();
+        return Ok(None);
     }
     let waiting = s.entry_funding_wait.as_ref().is_some_and(|w| now < w.retry_after_ms);
     // Closing and protective actions always win. A manual request and an
@@ -715,7 +731,7 @@ fn evaluate_inner(
     let mut min_entry_spread = None;
     if action == Action::Open {
         let protected = execution::entry_quote(s, books, s.direction, qty, now, true);
-        let required = if let Some(q) = &manual { q.protected_spread }
+        let required = if let Some(q) = &manual { q.minimum_spread }
         else if s.config.moving_spread {
             moving::required(s,s.direction,now,level).ok_or_else(||anyhow::anyhow!("expired entry reference"))?
         } else { s.required_entry_spread(mean, level) };
@@ -746,7 +762,11 @@ fn evaluate_inner(
     clear_entry_confirmation(s);
     let id = format!("openai-{}-{}", s.instance_id, s.sequence);
     s.confirmed_grid_reuse = (action == Action::Open && s.is_grid_reuse(level)).then(|| id.clone());
-    if manual.is_some() { s.manual.reserved(&id, now); }
+    if action == Action::Open && s.config.moving_spread {
+        s.group_stops.retain(|key,_| s.lots.iter().any(|l| &l.id == key));
+        s.group_stops.insert(id.clone(), false);
+    }
+    if let Some(quote) = &manual { s.manual.reserved(&id, now, quote); }
     Ok(Some(Operation {
         pullback_peak: if action == Action::Open && level == moving::pullback::LEVEL {
             Some(s.pullback_peak.ok_or_else(||anyhow::anyhow!("missing confirmed pullback peak"))?)
@@ -795,6 +815,9 @@ fn evaluate_inner(
         failed: false,
     }))
 }
+
+#[path = "group_stop.rs"]
+pub(super) mod group_stop;
 
 #[path = "trailing_exit.rs"]
 pub(super) mod trailing_exit;
@@ -910,16 +933,16 @@ pub(super) fn close_slippage(s: &Snapshot, op: &Operation) -> Decimal {
 /// Each batch is independently checked for depth, dust and P&L at that guard.
 fn plan_profit_exit(
     s: &Snapshot, books: &[Book; 2], now: u64, dynamic: bool,
+    funding: &accounting::ProfitFunding,
     mut candidates: impl FnMut(Decimal, &accounting::ProfitFunding) -> Result<Vec<CloseAllocation>>,
 ) -> Result<(Vec<CloseAllocation>, Option<u32>)> {
-    let funding = accounting::ProfitFunding::new(s);
     let mut best = (Vec::new(), None);
     let mut best_units = 0_i64;
     for step in 1..=if dynamic { PROFIT_MAX_BPS } else { 1 } {
         let bps = if dynamic { Decimal::from(step) } else { s.config.execution_slippage_bps };
-        let slices = candidates(bps, &funding)?;
+        let slices = candidates(bps, funding)?;
         if slices.is_empty() { continue; }
-        let batch = select_close_batch_at(s, books, &slices, now, &funding, bps)?;
+        let batch = select_close_batch_at(s, books, &slices, now, funding, bps)?;
         let units = batch.iter().map(|a| a.units).sum::<i64>();
         if units > best_units {
             best = (batch, dynamic.then_some(step));
@@ -974,6 +997,9 @@ fn select_close_batch_at(s: &Snapshot, books: &[Book; 2], candidates: &[CloseAll
 pub fn refresh_unsent_close_batch(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
     let Some(op) = &s.pending else { return Ok(false); };
     if op.action != Action::Close || op.first.is_some() || op.close_allocations.is_empty() { return Ok(false); }
+    // A stop owns exactly one lot. Never merge it with another exit or
+    // change its size before dispatch. Stale reservations can be replanned.
+    if group_stop::owns(s, op) { return Ok(false); }
     // A fresh book can make a new low between the second confirmation and
     // first dispatch. Capture it before repricing. Never mutate a sent order.
     if s.config.moving_spread {
@@ -982,7 +1008,7 @@ pub fn refresh_unsent_close_batch(s: &mut Snapshot, books: &[Book; 2], now: u64)
     }
     let op = s.pending.as_ref().unwrap();
     let dynamic = dynamic_profit(s) && op.profit_slippage_bps.is_some();
-    let (selected, guard) = plan_profit_exit(s, books, now, dynamic, |_, _| Ok(op.close_allocations.clone()))?;
+    let (selected, guard) = plan_profit_exit(s, books, now, dynamic, &accounting::ProfitFunding::new(s), |_, _| Ok(op.close_allocations.clone()))?;
     if selected == op.close_allocations && guard == op.profit_slippage_bps { return Ok(false); }
     let op = s.pending.as_mut().unwrap();
     op.profit_slippage_bps = guard;
@@ -993,6 +1019,9 @@ pub fn refresh_unsent_close_batch(s: &mut Snapshot, books: &[Book; 2], now: u64)
 }
 
 pub fn normal_exit_eligible(s: &Snapshot, books: &[Book; 2], now: u64) -> Result<bool> {
+    if let Some(op) = &s.pending && group_stop::owns(s, op) {
+        return group_stop::dispatchable(s, op, books, now);
+    }
     if s.config.exit_policy == ExitPolicy::PerGroup && s.config.accumulation.is_some() {
         ensure!(funding_is_current(s, now), "funding reconciliation required before profit exit");
     }
@@ -1056,7 +1085,7 @@ fn shared_profit_exit_with_funding(s: &Snapshot, lot: Option<&Lot>, books: &[Boo
     let target_met = match lot {
         None => true,
         Some(lot) if s.config.moving_spread =>
-            trailing_exit::eligible(s, lot, books, qty, exit_spread, now)?,
+            trailing_exit::eligible(s, lot, books, qty, exit_spread, now, funding)?,
         Some(lot) => lot.entry_spread-exit_spread >= group_profit_target(&s.config, lot, now),
     };
     // Accumulation replaces the MA exit only for individual lots. A round still

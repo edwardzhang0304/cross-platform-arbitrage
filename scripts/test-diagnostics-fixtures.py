@@ -40,6 +40,8 @@ if len(sys.argv)>2 and sys.argv[2]=='--serve':
                     value['data']['startup_failure']=dict(at_ms=stamp,operation='launch',issue=dict(stage='entropy_contract',code='margin_mode_unsupported',message='Entropy margin mode unsupported https://private.invalid/?key=synthetic-credential-NOT-FOR-EXPORT',unexpected_secret='synthetic-credential-NOT-FOR-EXPORT'),unexpected_secret='synthetic-credential-NOT-FOR-EXPORT')
                 if profile['id']==extra_id:
                     secret='synthetic-credential-NOT-FOR-EXPORT'
+                    value['data']['manual_diagnostic']=dict(at_ms=stamp,stage='submit',accepted=False,reason='reprice',unexpected_secret=secret)
+                    value['data']['view']['profit_accounting']['lots'][0].update(group_loss_limit='10',breakeven_exit=True)
                     value['data']['recovery_policy']=dict(openai_entry=dict(
                         dispatch='parallel_ioc',completion_attempts=1,original_window_ms=5000,
                         completion_window_ms=3000,total_window_ms=10000,

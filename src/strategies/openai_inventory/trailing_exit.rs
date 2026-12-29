@@ -1,5 +1,5 @@
-//! Per-lot paired spread trailing exits. Only prices are observed here.
-//! Funding, fees, order sizing and confirmations remain in the normal exit path.
+//! Per-lot trailing exits with a cost-based exemption from the rebound.
+//! Confirmations and the strictly positive protected P&L gate are shared.
 use super::*;
 
 pub(crate) const FLOOR: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
@@ -7,6 +7,26 @@ const REBOUND_RATE: Decimal = Decimal::from_parts(1, 0, 0, false, 1);
 
 pub(super) fn unarmed_target(_lot: &Lot, _now: u64) -> Decimal {
     FLOOR
+}
+
+/// Use the whole remaining lot for both the monitor and every slice/guard
+/// candidate. The top closing prices estimate fees only. Actual execution
+/// still has to pass the full depth and P&L checks at both protected limits.
+pub(crate) fn cost_per_unit(s: &Snapshot, lot: &Lot, books: &[Book; 2], remaining_funding: Decimal) -> Option<Decimal> {
+    if !s.config.moving_spread || lot.units <= 0 { return None; }
+    let mut cost = lot.entry_spread - lot.entry_net_spread?
+        - remaining_funding / s.config.quantity(lot.units);
+    for (venue, fee) in [(Venue::Lighter, s.config.fee_lighter), (Venue::Entropy, s.config.fee_entropy)] {
+        if fee.is_zero() { continue; }
+        let book = &books[venue.index()];
+        let price = match s.direction.side(venue, Action::Close) {
+            Side::Buy => book.asks.first()?.price,
+            Side::Sell => book.bids.first()?.price,
+        };
+        if price <= Decimal::ZERO { return None; }
+        cost += price * fee;
+    }
+    Some(cost)
 }
 
 pub(crate) fn rebound_spread(s: &Snapshot, lot: &Lot) -> Option<Decimal> {
@@ -60,8 +80,13 @@ pub(super) fn observe(s: &mut Snapshot, books: &[Book; 2], now: u64) -> Result<(
 }
 
 pub(super) fn eligible(s: &Snapshot, lot: &Lot, books: &[Book; 2], qty: i64,
-    protected: Decimal, now: u64) -> Result<bool> {
+    protected: Decimal, now: u64, funding: &accounting::ProfitFunding) -> Result<bool> {
     if now < lot.opened_ms || lot.entry_spread - protected < FLOOR { return Ok(false); }
+    // Once costs consume the entire floor, do not require a rebound that
+    // might turn a small positive exit into a loss. Never bypass the floor.
+    if cost_per_unit(s, lot, books, funding.remaining(lot)?).is_some_and(|cost| cost >= FLOOR) {
+        return Ok(true);
+    }
     match rebound_spread(s, lot) {
         Some(trigger) => Ok(s.direction.exit(books, qty)? >= trigger),
         None => Ok(false),

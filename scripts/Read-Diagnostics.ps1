@@ -200,6 +200,11 @@ function Snapshot-View($s) {
     ledger=@(for ($i=0; $i -lt @($s.positions).Count; $i++) { [ordered]@{venue=@('lighter','entropy')[$i]; units=$s.positions[$i].units} })
     lots=@($s.lots | Select-Object @{Name='lot_ref';Expression={Ref $_.id}},level,units,opened_ms,entry_spread,@{Name='trailing_low';Expression={
       if ($null -ne $s.trailing_lows -and $_.id) { $s.trailing_lows.PSObject.Properties[$_.id].Value }
+    }},@{Name='group_stop_triggered';Expression={
+      if ($null -ne $s.group_stops -and $_.id) {
+        $triggered=$s.group_stops.PSObject.Properties[$_.id].Value
+        if ($triggered -is [bool]) { $triggered }
+      }
     }})
     sequence=$s.sequence; last_sample_ms=$s.last_sample_ms; last_action_ms=$s.last_action_ms; armed=$s.armed; first_armed=$s.first_armed
     direction=$s.direction; anchor=$s.anchor; entry_high_water=$s.entry_high_water; time_adds_used=$s.time_adds_used; last_open_completed=$s.last_open_completed
@@ -225,6 +230,12 @@ function Transport-View($items) {
       history=@($_.history | Select-Object -Last 32 | ForEach-Object { [ordered]@{at_ms=$_.at_ms; kind=(SafeText $_.kind); detail=(SafeText $_.detail)} })
     }
   })
+}
+function Manual-View($m) {
+  if ($null -eq $m -or $m.accepted -isnot [bool] -or $m.at_ms -isnot [long] -or
+      $m.stage -isnot [string] -or $m.stage -cnotin @('preview','submit') -or
+      $m.reason -isnot [string] -or $m.reason -cnotin @('ok','profile','account','ticket','expired','confirmation','busy','protection','full','funding','positions','stale_quote','depth','spread_floor','risk','quantity','slippage','reprice','other')) { return $null }
+  return [ordered]@{at_ms=$m.at_ms; stage=$m.stage; accepted=$m.accepted; reason=$m.reason}
 }
 function Capture-Market($Profile) {
   $Market=[string]$Profile.market; $ProfileId=[string]$Profile.id
@@ -266,6 +277,7 @@ function Capture-Market($Profile) {
       profile_id=$ProfileId; profile_label=(SafeText $Profile.label); market=$Market; captured_ms=$at; available=$true; loaded=($null -ne $s); flags=$flags.ToArray()
       startup_failure=$(if ($null -ne $d.startup_failure) { [ordered]@{at_ms=$d.startup_failure.at_ms; operation=(SafeText $d.startup_failure.operation); issue=[ordered]@{stage=(SafeText $d.startup_failure.issue.stage); code=(SafeText $d.startup_failure.issue.code); message=(SafeText $d.startup_failure.issue.message)}} })
       snapshot=(Snapshot-View $s)
+      manual_diagnostic=(Manual-View $d.manual_diagnostic)
       pullback_diagnostics=(Pullback-View $v.pullback_diagnostics)
       recovery_policy=($d.recovery_policy | Select-Object retry_interval_ms,initial_slippage_bps,step_slippage_bps,max_slippage_bps,entry_guard_bps,profit_guard_bps,minimum_order_failure,unknown_order_action,lighter_parallel_close,@{Name='entry_hedge_retry';Expression={$_.entry_hedge_retry | Select-Object retry_interval_ms,initial_slippage_bps,slippage_bps,after_exhaustion,unknown_order_action}},@{Name='openai_entry';Expression={$_.openai_entry | Select-Object dispatch,completion_attempts,original_window_ms,completion_window_ms,total_window_ms,completion_slippage_bps,spread_concession,spread_floor}})
       accounts=@($v.accounts | Select-Object venue,position_units,open_orders,authenticated,observed_ms,equity,free_margin,isolated,leverage,@{Name='entry_margin';Expression={$_.entry_margin | Select-Object reported_available,collateral,allocated_margin,unrealized_pnl,position_value,initial_margin_fraction,mark_price,isolated_only}})
@@ -275,7 +287,7 @@ function Capture-Market($Profile) {
       sampling=($v.sampling | Select-Object ready,continuity_active,covered_ms,required_ms); directional_means=$v.directional_means; submission_enabled=$v.submission_enabled
       warning=(SafeText $v.transient_warning); lookup_note=(SafeText $v.order_lookup_note)
       funding_complete=$v.profit_accounting.funding_complete
-      profit_accounting=($v.profit_accounting | Select-Object closed_net_profit,settled_funding,unallocated_funding,funding_complete,@{Name='lots';Expression={@($_.lots | Select-Object lot_id,remaining_funding,estimated_exit_net,take_profit_contraction,exit_spread_ceiling,trailing_rebound_spread)}})
+      profit_accounting=($v.profit_accounting | Select-Object closed_net_profit,settled_funding,unallocated_funding,funding_complete,@{Name='lots';Expression={@($_.lots | Select-Object lot_id,remaining_funding,estimated_exit_net,take_profit_contraction,exit_spread_ceiling,trailing_rebound_spread,breakeven_exit,group_loss_limit)}})
       notifications=[ordered]@{saved=$d.notifications.saved; unlocked=$d.notifications.unlocked; delivery=($d.notifications.delivery | Select-Object enabled,pending,dropped,last_sent_ms,@{Name='error';Expression={SafeText $_.error}})}
     }
   } catch {
@@ -586,7 +598,7 @@ if (!$SkipNetwork) { $clock.public_references=@((Public-Clock 'https://api.hyper
 $space=$null
 try { $drive=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($root)); $space=[ordered]@{available_bytes=$drive.AvailableFreeSpace; total_bytes=$drive.TotalSize} } catch {}
 $report=[ordered]@{
-  schema=1; tool_version='rc63'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
+  schema=1; tool_version='rc64'; generated_utc=[DateTimeOffset]::UtcNow.ToString('o'); read_only=$true
   health=$health; requested_data_dir=$DataDirectory; active_data_dir=$root; processes=$processes
   profiles=$profiles; observations=$captured.ToArray(); ledgers=$disk; clock=$clock; disk_space=$space; collection_problems=$script:Problems.ToArray()
   limits='Separate readonly observations. OPENAI entry_execution_stats uses all retained history in a separate snapshot with a 20 second timeout. Detail event queries allow 2 seconds. Parallel entries cover up to 120 rows from the last 65536 sequence numbers. Entry timings summarize up to 10 recent operations. Other detail event queries and fills cap at 120 rows each. Null means unavailable. No private keys, wallet addresses, CSRF, notification credentials or raw ledger/config files exported.'

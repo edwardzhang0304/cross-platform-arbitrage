@@ -582,6 +582,10 @@ pub struct Snapshot {
     pub entry_mean: super::entry_mean::EntryMean,
     #[serde(default)]
     pub loss_stop: Option<LossStop>,
+    /// Membership is fixed at opening reservation. Legacy lots are never enrolled.
+    /// true commits this lot to reducing its remaining units even after a partial close.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_stops: BTreeMap<String, bool>,
     pub funding_synced_ms: u64,
     pub created_ms: u64,
     pub instance_id: String,
@@ -754,6 +758,7 @@ impl Snapshot {
             continuity_mean: None,
             entry_mean: super::entry_mean::EntryMean::default(),
             loss_stop: None,
+            group_stops: BTreeMap::new(),
             funding_synced_ms: 0,
             created_ms: crate::domain::now_ms(),
             instance_id: {
@@ -1090,6 +1095,7 @@ impl Snapshot {
                 }
             }
         }
+        self.group_stops.retain(|id,_| self.lots.iter().any(|lot| &lot.id == id));
         if self.lots.is_empty() {
             self.previous_group_exit.clear();
             self.reset_time_quota();

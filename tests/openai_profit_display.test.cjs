@@ -353,6 +353,21 @@ test('moving-spread lot tooltips distinguish activation from tracking',()=>{
   assert.doesNotMatch(f.element('inventory-tables').innerHTML,/线性降低/);
 });
 
+test('per-lot break-even replaces the rebound hint, with a stop only for protected groups',()=>{
+  const f=fixture(),v=f.payload.view;
+  v.snapshot.config.moving_spread=true;
+  v.profit_accounting={lots:[
+    {lot_id:'b',take_profit_contraction:'5',exit_spread_ceiling:'5.2',breakeven_exit:false,group_loss_limit:'10'},
+    {lot_id:'a',take_profit_contraction:'6.8409',exit_spread_ceiling:'0.7691',trailing_rebound_spread:'1.25',breakeven_exit:true}
+  ]};
+  f.render();
+  const rows=f.element('lots').innerHTML.split('</tr>');
+  assert.match(rows[0],/保本退出.*0.77 U.*不等反弹.*>6.84 U<\/td>/);
+  assert.doesNotMatch(rows[0],/反弹到|触发止损/);
+  assert.match(rows[1],/移动止盈.*10.00 U 时触发止损/);
+  assert.doesNotMatch(rows[1],/保本退出/);
+});
+
 test('U amounts round to cents, preserve small fees and keep their sign across cards and bars',()=>{
   const {amount,amountNumber}=require('../frontend/glass-ui.js');
   for(const [value,label] of [[0,'0.00'],[-0,'0.00'],['0.120','0.12'],['0.126','0.13'],['0.00300','0.003'],

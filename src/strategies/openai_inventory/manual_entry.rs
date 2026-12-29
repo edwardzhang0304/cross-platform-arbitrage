@@ -16,6 +16,8 @@ pub struct Quote {
     pub direction: Direction,
     pub spread: Decimal,
     pub protected_spread: Decimal,
+    /// The server-issued floor is fixed at preview, never rebased on a later quote.
+    pub minimum_spread: Decimal,
     pub quantity: Decimal,
     pub margin: Decimal,
     pub leverage: u32,
@@ -35,27 +37,39 @@ struct Intent {
     observations: Option<(u64, u64)>,
 }
 
+#[derive(Debug, Clone)]
+struct Reservation {
+    created_ms: u64,
+    id: String,
+    add_expires_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Session {
     intent: Option<Intent>,
     receipt: Option<(u64, String)>,
-    order: Option<(u64, String)>,
+    order: Option<Reservation>,
 }
 
 impl Session {
     pub(super) fn confirming(&self) -> bool { self.intent.is_some() }
-    pub(super) fn reserved(&mut self, id: &str, now: u64) {
-        self.order = Some((now, id.to_owned()));
+    pub(super) fn immediate_add(&self) -> bool { self.intent.as_ref().is_some_and(|i| i.quote.adding) }
+    pub(super) fn reserved(&mut self, id: &str, now: u64, quote: &Quote) {
+        self.order = Some(Reservation {
+            created_ms: now, id: id.to_owned(),
+            add_expires_ms: quote.adding.then_some(quote.expires_ms),
+        });
         self.receipt = None;
     }
     fn outcome(&self, s: &Snapshot, now: u64) -> String {
+        if self.immediate_add() { return "正在核对手动加仓条件".into(); }
         if self.confirming() { return "正在连续核对 3 秒行情".into(); }
-        if let Some((at, id)) = &self.order {
-            if s.pending.as_ref().is_some_and(|p| &p.id == id) {
+        if let Some(order) = &self.order {
+            if s.pending.as_ref().is_some_and(|p| p.id == order.id) {
                 return "手动订单正在核对，请勿重复操作".into();
             }
-            if now.saturating_sub(*at) < 15_000 {
-                return if s.manual_entry_ids.contains(id) { "手动订单已配对成交".into() }
+            if now.saturating_sub(order.created_ms) < 15_000 {
+                return if s.manual_entry_ids.contains(&order.id) { "手动订单已配对成交".into() }
                     else { "手动订单未形成新持仓，请核对账户状态".into() };
             }
         }
@@ -137,7 +151,8 @@ pub(super) fn admission(s: &Snapshot, now: u64) -> Result<()> {
 // is durable the usual order reconciliation path owns the entire operation.
 pub(super) fn revalidate(s: &Snapshot, op: &Operation, books: &[Book;2], now: u64) -> Result<Decimal> {
     admission(s, now)?;
-    ensure!(s.manual.order.as_ref().is_some_and(|(at,id)| *at == op.created_ms && id == &op.id)
+    ensure!(s.manual.order.as_ref().is_some_and(|order| order.created_ms == op.created_ms && order.id == op.id
+            && order.add_expires_ms.is_none_or(|expires| now < expires))
         && now >= op.created_ms && now - op.created_ms <= CONFIRM_TIMEOUT_MS, "手动指令已失效");
     ensure!(op.entry_slippage_bps.is_some_and(|t| (1..=5).contains(&t))
         && op.min_entry_spread.is_some() && size(s,books,now)? == op.requested_units
@@ -160,7 +175,8 @@ fn quote(s: &Snapshot, books: &[Book;2], accounts: Option<&[AccountEvidence;2]>,
     ensure!(direction == Direction::LighterLong || s.config.direction_policy == DirectionPolicy::Both, "交易方向不匹配");
     let guard = execution::entry_quote(s, books, direction, units, now, true).context("整组盘口深度不足")?;
     let spread = direction.entry(books, units)?;
-    ensure!(spread.min(guard.spread) >= s.config.entry_threshold(Decimal::ZERO), "保护价差未达到开仓底线");
+    let floor = s.config.entry_threshold(Decimal::ZERO);
+    ensure!(spread.min(guard.spread) >= floor, "保护价差未达到开仓底线");
     strategy::risk_for_direction(s, books, accounts, now, units, Action::Open, guard.tier, direction)
         .context("账户、保证金或风险检查未通过")?;
     let quantity = s.config.quantity(units);
@@ -170,6 +186,7 @@ fn quote(s: &Snapshot, books: &[Book;2], accounts: Option<&[AccountEvidence;2]>,
     };
     Ok(Quote {
         adding: !s.lots.is_empty(), direction, spread, protected_spread: guard.spread,
+        minimum_spread: if s.lots.is_empty() { guard.spread } else { (guard.spread - Decimal::ONE).max(floor) },
         quantity, units, margin: s.config.group_notional / Decimal::from(s.config.leverage),
         leverage: s.config.leverage, estimated_fee: fee(Venue::Lighter,s.config.fee_lighter)?
             + fee(Venue::Entropy,s.config.fee_entropy)?,
@@ -182,9 +199,10 @@ fn recheck(expected: &Quote, current: &Quote) -> Result<()> {
     ensure!(expected.instance_id == current.instance_id && expected.sequence == current.sequence
         && expected.held == current.held && expected.adding == current.adding
         && expected.direction == current.direction, "仓位或方向已变，请重新预览");
-    ensure!(expected.units == current.units && expected.quantity == current.quantity
-        && current.slippage_bps <= expected.slippage_bps && current.protected_spread >= expected.protected_spread,
-        "数量或保护报价已变，请重新预览");
+    ensure!(expected.units == current.units && expected.quantity == current.quantity, "每边数量已变，请重新预览");
+    ensure!(current.slippage_bps <= expected.slippage_bps, "所需滑点超过预览上限，请重新预览");
+    ensure!(current.protected_spread.min(current.spread) >= expected.minimum_spread,
+        "当前保护价差低于预览允许的最低价差，请重新预览");
     Ok(())
 }
 
@@ -207,7 +225,8 @@ pub(super) fn cancel(s: &mut Snapshot, now: u64, message: &str) {
 
 pub(super) fn expire(s: &mut Snapshot, now: u64) {
     if let Some(intent) = &s.manual.intent {
-        if now < intent.accepted || now - intent.accepted >= CONFIRM_TIMEOUT_MS {
+        if now < intent.accepted || now - intent.accepted >= CONFIRM_TIMEOUT_MS
+            || (intent.quote.adding && now >= intent.quote.expires_ms) {
             cancel(s, now, "本次手动请求已超时，未下单");
         } else if admission(s, now).is_err() || s.pending.is_some() {
             cancel(s, now, "交易条件已变，手动请求已取消");
@@ -215,8 +234,8 @@ pub(super) fn expire(s: &mut Snapshot, now: u64) {
     }
 }
 
-/// Called only on new paired decision observations. Do not borrow a prior
-/// automatic timer, queue an entry for later, or retry after a failed check.
+/// A confirmed add uses one fresh protected observation. First entries still
+/// need three seconds of independent observations. Never queue a failed intent.
 pub(super) fn observe(s: &mut Snapshot, books: &[Book;2], accounts: &[AccountEvidence;2], now: u64) -> Option<Quote> {
     expire(s, now);
     let intent = s.manual.intent.as_ref()?;
@@ -224,6 +243,7 @@ pub(super) fn observe(s: &mut Snapshot, books: &[Book;2], accounts: &[AccountEvi
         cancel(s, now, &error.to_string());
         return None;
     }
+    if intent.quote.adding { return s.manual.intent.take().map(|i| i.quote); }
     let intent = s.manual.intent.as_mut()?;
     let (start,last) = intent.observations.unwrap_or((now,now));
     if now < last || now - last > 2_000 {

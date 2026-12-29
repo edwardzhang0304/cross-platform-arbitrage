@@ -83,6 +83,7 @@ struct Command {
 #[derive(Clone)]
 pub struct InventoryService {
     view: Arc<RwLock<InventoryView>>,
+    manual_books: Arc<RwLock<[Book; 2]>>,
     commands: mpsc::Sender<Command>,
     pub notifications: crate::notifications::NotificationHandle,
     transport: Arc<RwLock<[crate::crossvenue_a::MarketStreamHealth; 2]>>,
@@ -208,6 +209,7 @@ impl InventoryService {
         let risk_notifications=notifications.clone();
         let output = view.clone();
         let transport_output = transport.clone();
+        let manual_books = books.clone();
         tokio::spawn(async move {
             let _feed=feed; // Dropping one account must not disconnect other subscribers.
             let mut timer = tokio::time::interval(Duration::from_millis(250));
@@ -293,6 +295,9 @@ impl InventoryService {
                         // Acknowledgement must describe the actor's committed state,
                         // including when a control arrives between market-data ticks.
                         {let mut v=output.write().unwrap();v.snapshot=state.clone();v.accounts=accounts.clone();v.submission_enabled=false;}
+                        if outcome.is_ok() && state.manual.immediate_add() {
+                            timer.reset_immediately();
+                        }
                         let _=command.reply.send(outcome);
                         if shutdown {let mut v=output.write().unwrap();v.snapshot=state.clone();v.submission_enabled=false;break;}
 
@@ -503,7 +508,10 @@ impl InventoryService {
                                     let evaluated=strategy::evaluate(&mut state,&decision_books,a,decision_now);
                                     decision_sample=Some((decision_now, decision_books));
                                     if let Some(operation)=evaluated? {
+                                        let manual_add = operation.action == Action::Open
+                                            && operation.level == manual_entry::LEVEL && !state.lots.is_empty();
                                         state.pending=Some(operation);store.commit(&state,decision_now,"operation_reserved")?;
+                                        if manual_add { timer.reset_immediately(); }
                                     } else if !prior_loss_stop && state.loss_stop.is_some() {store.commit(&state,decision_now,"loss_limit_latched")?;}
                                     else if prior_entry_pause!=state.automatic_entry_pause.as_ref().map(|p|(p.active,p.cause)) {store.commit(&state,now,"automatic_entry_availability_changed")?;}
                                     else if state.last_sample_ms!=prior || state.decision_observation!=prior_decision {store.commit(&state,now,"sample")?;}
@@ -566,11 +574,18 @@ impl InventoryService {
             delivery_task.abort();
             market_notice_task.abort();
         });
-        Ok(Self { view, commands, notifications, transport })
+        Ok(Self { view, manual_books, commands, notifications, transport })
+    }
+    /// Re-read the feed for each ticket. A delayed monitor snapshot never
+    /// supplies the price authorized by the user.
+    pub fn manual_preview(&self, view: &InventoryView) -> Result<manual_entry::Quote> {
+        let books = self.manual_books.read().unwrap().clone();
+        manual_entry::preview(&view.snapshot, &books, view.accounts.as_ref(), crate::domain::now_ms())
     }
     pub fn status(&self) -> InventoryView {
         let mut view=self.view.read().unwrap().clone();
-        view.manual_entry=manual_entry::panel(&view.snapshot,&view.books,view.accounts.as_ref(),crate::domain::now_ms());
+        let books = self.manual_books.read().unwrap().clone();
+        view.manual_entry=manual_entry::panel(&view.snapshot,&books,view.accounts.as_ref(),crate::domain::now_ms());
         view.market_transport=self.transport.read().unwrap().clone();
         view
     }

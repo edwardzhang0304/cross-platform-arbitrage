@@ -45,11 +45,11 @@
     <div><dt>每边保证金 · 杠杆</dt><dd id="manual-size"></dd></div>
     <div><dt>每边数量</dt><dd id="manual-quantity"></dd></div>
     <div><dt>整组报价</dt><dd id="manual-price"></dd></div>
-    <div><dt>最低允许价差</dt><dd id="manual-floor"></dd></div>
+    <div><dt>原单最低价差</dt><dd id="manual-floor"></dd></div>
     <div><dt>每边滑点上限</dt><dd id="manual-slip"></dd></div>
     <div><dt>本次双边预估手续费</dt><dd id="manual-fee"></dd></div>
   </dl>
-  <p id="manual-terms">确认后连续核验 3 秒，满足保护条件才会下单。自动策略会继续运行。</p>
+  <p id="manual-terms" role="status"></p>
   <div class="manual-actions">
     <button type="button" id="manual-cancel" autofocus>取消</button>
     <button type="button" id="manual-confirm" class="primary" disabled>确认实盘交易</button>
@@ -78,7 +78,7 @@ function render(payload){
   $('mode-tag').textContent=profile.mode==='paper'?'模拟账户 · 虚拟资金':'';
   $('mode-tag').className='badge';$('updated').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
   const confirmationMs=Number(v.snapshot.config.entry_confirmation_ms);
-  $('status-line').textContent=(confirmationMs>0?`开仓和加仓确认 ${confirmationMs/1000} 秒 · `:'')+`逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
+  $('status-line').textContent=(confirmationMs>0?`自动开仓和加仓确认 ${confirmationMs/1000} 秒 · `:'')+`逐组止盈 · 两边逐仓 3 倍${profile.mode==='paper'?' · 模拟成交与资金费估算':''}`;
   const market=marketPayload(v),visuals=window.OpenaiMarketVisuals;
   const quotes=visuals.quoteRows(market,Date.now(),true);
   const fresh=quotes.length===2&&quotes.every(q=>q.fresh);

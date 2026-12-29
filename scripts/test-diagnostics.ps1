@@ -150,6 +150,8 @@ class Fixture {
     if ($OnlineReport.health.entropy_info.limit -ne 900 -or $OnlineReport.health.entropy_info.local_deferrals -ne 7) { throw 'Info limiter diagnostics were lost' }
     if ($OnlineReport.observations.Count -ne 3 -or $OnlineReport.health.shared_market_feeds[0].consumers -ne 2) { throw 'Online multi-account discovery or shared feed diagnostics failed' }
     $Extra=$OnlineReport.observations | Where-Object { $_.profile_id -eq $ExtraId }
+    if ($Extra.manual_diagnostic.stage -cne 'submit' -or $Extra.manual_diagnostic.accepted -ne $false -or
+        $Extra.manual_diagnostic.reason -cne 'reprice' -or !$Extra.manual_diagnostic.at_ms) { throw 'Missing manual request diagnostic' }
     $Entry=$Extra.recovery_policy.openai_entry
     if ($Entry.dispatch -cne 'parallel_ioc' -or $Entry.completion_attempts -ne 1 -or
         $Entry.original_window_ms -ne 5000 -or $Entry.completion_window_ms -ne 3000 -or
@@ -157,7 +159,7 @@ class Fixture {
         $Entry.spread_concession -ne '1' -or $Entry.spread_floor -ne '5') { throw 'Parallel entry policy missing from diagnostics' }
     if ($Extra.market -ne 'openai' -or $Extra.snapshot.closed_groups -ne 99) { throw 'Same-market account observation mixed up' }
     $Summary=Get-Content (Join-Path $OnlineOutput 'report/说明.txt') -Raw -Encoding utf8
-    if ($OnlineReport.tool_version -ne 'rc63' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
+    if ($OnlineReport.tool_version -ne 'rc64' -or $Summary -match 'synthetic-credential|unexpected_secret|private_key') { throw 'Unexpected collector version or summary leak' }
     foreach ($marker in '最近同时发单耗时','原单确认 9760','首次持仓核对 10010','首轮返回 3100',
       'Lighter  原单提交含首查 601','Entropy  原单提交含首查 310','后续查单 1 次共 139',
       '可用补差窗口 3000，补差提交 430','可用补差窗口 0，补差提交 —，回滚提交 440',

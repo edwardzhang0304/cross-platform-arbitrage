@@ -42,23 +42,50 @@ fn reserve(s: &mut Snapshot, price: &str, start: u64, trace: &mut Vec<Value>) ->
         let t = start + seconds * 1000;
         let op = tick(s,price,t);
         trace.push(json!({"manual":q,"at":t,"reservation":op,"direction":s.direction,"ids":s.manual_entry_ids}));
-        if seconds < 3 {
+        if !q.adding && seconds < 3 {
             assert!(op.is_none() && s.manual.confirming(),"{:?}",s.manual);
             continue;
         }
         let op = op.unwrap();
         assert_eq!((op.action,op.level,op.requested_units),(Action::Open,LEVEL,q.units));
-        assert_eq!(op.min_entry_spread,Some(q.protected_spread));
+        assert_eq!(op.min_entry_spread,Some(q.minimum_spread));
+        assert_eq!(q.minimum_spread,if q.adding { q.protected_spread - Decimal::ONE } else { q.protected_spread });
         assert!(!s.manual.confirming() && !s.manual_entry_ids.contains(&op.id));
         return op;
     }
     unreachable!()
 }
 
+// Narrow both books symmetrically to leave the common order quantity fixed.
+fn narrowed(s: &Snapshot, spread: &str, cents: i64, now: u64) -> [Book;2] {
+    let mut b = books(s, spread, now);
+    let half = Decimal::new(cents, 2) / Decimal::TWO;
+    for (i,book) in b.iter_mut().enumerate() {
+        let change = if i == s.direction.short() { -half } else { half };
+        book.bids[0].price += change;
+        book.asks[0].price += change;
+    }
+    b
+}
+
 pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
     let mut s = seed(mode,dir);
     let mut trace = vec![];
     for (i,price) in ["30","36"].into_iter().enumerate() {
+        if i == 1 {
+            let now = NOW + 4000;
+            let q = preview(&s,&books(&s,price,now),Some(&accounts(&s,now)),now).unwrap();
+            for (cents,t,ok) in [(100,now,true),(101,now,false),(0,q.expires_ms,false)] {
+                let mut next = s.clone();
+                let b = narrowed(&s,price,cents,t);
+                let a = accounts(&s,t);
+                let accepted = accept(&mut next,&q,&b,Some(&a),t).is_ok();
+                assert_eq!(accepted,ok);
+                let op = if accepted { strategy::evaluate(&mut next,&b,&a,t).unwrap() } else { None };
+                assert_eq!(op.is_some(),ok);
+                trace.push(json!({"manual_add":q,"narrowed_cents":cents,"at":t,"accepted":accepted,"reservation":op}));
+            }
+        }
         let op = reserve(&mut s,price,NOW+i as u64*4000,&mut trace);
         let id = op.id.clone();
         let units = op.requested_units;
@@ -78,6 +105,75 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
     assert!(s.armed[1]); // Crossed by a manual fill, never booked as a grid order.
     assert_eq!(s.remaining_time_floor(),Some(Decimal::from(36)));
     trace
+}
+
+#[test]
+fn add_uses_the_first_new_decision_without_borrowing_a_tick_or_rebasing_the_floor() {
+    for dir in [Direction::LighterLong,Direction::LighterShort] {
+        let mut s=seed(Mode::Paper,dir);
+        let first=reserve(&mut s,"30",NOW,&mut vec![]);
+        let n=first.requested_units;
+        finish(&mut s,first,"30",n);
+        let now=NOW+4000;
+        assert!(tick(&mut s,"36",now).is_none());
+        let b=books(&s,"36",now);
+        let a=accounts(&s,now);
+        let q=preview(&s,&b,Some(&a),now).unwrap();
+        let lower=narrowed(&s,"36",80,now);
+        let mut cancel_once=s.clone();
+        accept(&mut cancel_once,&q,&lower,Some(&a),now+1).unwrap();
+        let below=narrowed(&s,"36",101,now+1000);
+        assert!(strategy::evaluate(&mut cancel_once,&below,&a,now+1000).unwrap().is_none());
+        assert!(!cancel_once.manual.confirming());
+        assert_eq!(cancel_once.sequence,s.sequence);
+        assert!(tick(&mut cancel_once,"36",now+2000).is_none());
+
+        accept(&mut s,&q,&lower,Some(&a),now+1).unwrap();
+        let previous=s.decision_observation;
+        assert!(strategy::evaluate(&mut s,&lower,&a,now+2).unwrap().is_none());
+        assert!(strategy::evaluate(&mut s,&lower,&a,now+1000).unwrap().is_none());
+        assert_eq!(s.decision_observation,previous);
+        let next=narrowed(&s,"36",100,now+1001);
+        let op=strategy::evaluate(&mut s,&next,&a,now+1001).unwrap().unwrap();
+        assert_eq!(op.level,LEVEL);
+        assert_eq!(op.min_entry_spread,Some(q.protected_spread-Decimal::ONE));
+        s.pending=Some(op.clone());
+        assert!(accept(&mut s,&q,&next,Some(&a),now+1002).is_err());
+        assert!(revalidate(&s,&op,&next,now+1002).is_ok());
+        let restarted:Snapshot=serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(revalidate(&restarted,&op,&next,now+1002).is_err());
+    }
+}
+
+#[test]
+fn manual_add_keeps_entry_floor_quantity_slippage_and_expiry_checks() {
+    let mut s=seed(Mode::Paper,Direction::LighterShort);
+    let first=reserve(&mut s,"5.5",NOW,&mut vec![]);
+    let n=first.requested_units;
+    finish(&mut s,first,"5.5",n);
+    let now=NOW+4000;
+    let a=accounts(&s,now);
+    let b=books(&s,"5.5",now);
+    let q=preview(&s,&b,Some(&a),now).unwrap();
+    assert_eq!(q.minimum_spread,Decimal::from(5));
+    let below=narrowed(&s,"5.5",49,now);
+    assert!(accept(&mut s,&q,&below,Some(&a),now).is_err());
+    let changed=books(&s,"30",now);
+    assert!(accept(&mut s,&q,&changed,Some(&a),now).is_err());
+    let mut wider=b.clone();
+    wider[1].asks[0].units=1;
+    wider[1].asks.push(Level{price:Decimal::new(10002,2),units:1_000_000});
+    assert_eq!(preview(&s,&wider,Some(&a),now).unwrap().slippage_bps,2);
+    assert!(accept(&mut s,&q,&wider,Some(&a),now).is_err());
+    let t=q.expires_ms-1;
+    let b=books(&s,"5.5",t);
+    let a=accounts(&s,t);
+    accept(&mut s,&q,&b,Some(&a),t).unwrap();
+    let mut expired=s.clone();
+    expire(&mut expired,t+1);
+    assert!(!expired.manual.confirming());
+    let op=strategy::evaluate(&mut s,&b,&a,t).unwrap().unwrap();
+    assert!(revalidate(&s,&op,&b,t+1).is_err());
 }
 
 #[test]

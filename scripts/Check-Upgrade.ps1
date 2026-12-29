@@ -7,8 +7,8 @@ function Assert-CpaCheck([bool]$Valid,[string]$Message) {
     if (!$Valid) { $script:CpaBlocker=$Message; throw 'Upgrade check failed' }
 }
 function Test-CpaInteger($Value) { return ($Value -is [int] -or $Value -is [long]) }
-function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58','0.2.0-rc.59','0.2.0-rc.60','0.2.0-rc.61','0.2.0-rc.62') }
-function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58','0.2.0-rc.59','0.2.0-rc.60','0.2.0-rc.61','0.2.0-rc.62') }
+function Test-CpaSingleUpgrade([string]$Version) { return $Version -cin @('0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58','0.2.0-rc.59','0.2.0-rc.60','0.2.0-rc.61','0.2.0-rc.62','0.2.0-rc.63') }
+function Test-CpaSingleHost([string]$Version) { return $Version -cin @('0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58','0.2.0-rc.59','0.2.0-rc.60','0.2.0-rc.61','0.2.0-rc.62','0.2.0-rc.63') }
 function Read-CpaLocal([string]$Route) {
     $req=[Net.HttpWebRequest]::Create("http://127.0.0.1:$Port$Route")
     $req.Method='GET'; $req.Proxy=$null; $req.AllowAutoRedirect=$false
@@ -517,9 +517,16 @@ function Invoke-CpaUpgradeCheck {
         $worker=Get-CpaListener
         $health=Read-CpaLocal '/health'
         Assert-CpaCheck ($health.application -ceq 'openai-paired-trader' -and
-            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58','0.2.0-rc.59','0.2.0-rc.60','0.2.0-rc.61','0.2.0-rc.62') -and $health.build.version -ceq $health.version -and
-            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc62 的正式 Windows 实盘包。'
+            $health.version -cin @('0.2.0-rc.36','0.2.0-rc.37','0.2.0-rc.38','0.2.0-rc.39','0.2.0-rc.40','0.2.0-rc.41','0.2.0-rc.42','0.2.0-rc.43','0.2.0-rc.44','0.2.0-rc.45','0.2.0-rc.46','0.2.0-rc.47','0.2.0-rc.48','0.2.0-rc.49','0.2.0-rc.50','0.2.0-rc.51','0.2.0-rc.52','0.2.0-rc.53','0.2.0-rc.54','0.2.0-rc.55','0.2.0-rc.56','0.2.0-rc.57','0.2.0-rc.58','0.2.0-rc.59','0.2.0-rc.60','0.2.0-rc.61','0.2.0-rc.62','0.2.0-rc.63') -and $health.build.version -ceq $health.version -and
+            $health.build.runtime -ceq 'live' -and $health.build.dirty -is [bool] -and !$health.build.dirty) '请检查旧版号，本工具只核对 rc36 至 rc63 的正式 Windows 实盘包。'
         $singleHost=Test-CpaSingleHost $health.version
+        if ($health.version -ceq '0.2.0-rc.63') {
+            Assert-CpaCheck ($health.build.source_commit -is [string] -and
+                $health.build.source_commit -ceq 'b157f997c29b6242233d161c12c1d1a5ee2ed198' -and
+                $health.build.strategy_core_sha256 -is [string] -and
+                $health.build.strategy_core_sha256 -ceq '155c71edb3fa01ea0e23ae519bb11f9a0511126f7765e982ebc6b781049fd85d' -and
+                $health.build.target -is [string] -and $health.build.target -ceq 'x86_64-pc-windows-msvc') '无法验证 rc63 原版 Windows 构建。'
+        }
         if ($health.version -ceq '0.2.0-rc.62') {
             Assert-CpaCheck ($health.build.source_commit -is [string] -and
                 $health.build.source_commit -ceq 'babd6412a6591d4dd4a594e8ec4abc92602f79c9' -and

@@ -70,7 +70,7 @@ try {
   # Inspect the selected profile, not just the list of available accounts.
   $Selected=[regex]::Match($ExtraMonitor,'window\.InventoryProfile=(\{.*?\});').Groups[1].Value | ConvertFrom-Json
   if ($Selected.id -cne $ExtraProfile.id -or $Selected.control_api -cne $ExtraProfile.control_api) { throw 'Manual entry control API targets wrong account' }
-  foreach ($Control in @('entry-trend','manual-entry','manual-status','manual-dialog','manual-price','manual-confirm')) {
+  foreach ($Control in @('entry-trend','manual-entry','manual-status','manual-dialog','manual-price','manual-floor','manual-terms','manual-confirm')) {
     if (!$ExtraMonitor.Contains(('id="'+$Control+'"'))) { throw "Missing manual entry control $Control" }
   }
   $ChartHeading=[regex]::Match($ExtraMonitor,'(?s)<section id="comparison-chart-panel".*?<div class="chart-toolbar">').Value
@@ -78,13 +78,14 @@ try {
   if ($ExtraMonitor -match 'id="entry-(high|low|spread|threshold)"') { throw 'Removed manual entry figures still visible' }
   $MonitorScript=(Invoke-WebRequest "$Base/assets/monitor-shell.js").Content
   if (!$MonitorScript.Contains('manual_preview') -or !$MonitorScript.Contains('manual_entry')) { throw 'Manual quote preview or confirmation missing' }
+  if (!$MonitorScript.Contains('q.minimum_spread')) { throw 'Manual order spread floor missing' }
   # No credentials or real orders. Never use a valid ticket during a smoke test.
   $Preview=@{command='manual_preview';id=[guid]::NewGuid().ToString()} | ConvertTo-Json -Compress
   $PreviewReply=Invoke-RestMethod "$Base$($ExtraProfile.control_api)" -Method Post -ContentType 'application/json' -Headers @{'X-Inventory-Token'=$Extra.csrf} -Body $Preview
   if ($PreviewReply.ok -ne $false -or $PreviewReply.data.ticket) { throw 'Unloaded account received a manual trade quote' }
   if ((Invoke-WebRequest "$Base/accounts").Content -notmatch 'addAccount') { throw 'Account management missing' }
   # Exercise the shipped collector with Windows PowerShell 5.1, not only pwsh.
-  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc63升级说明.txt')) {
+  foreach ($Name in @('Check-Upgrade.cmd','Check-Upgrade.ps1','DiagnosticsSqlite.cs','rc64升级说明.txt')) {
     if (!(Test-Path -LiteralPath (Join-Path (Split-Path $Exe) $Name) -PathType Leaf)) { throw "Missing packaged file $Name" }
   }
   # No loaded account. Give the bundled collector a synthetic, empty history
@@ -202,6 +203,7 @@ db.close()
   if (!$Monitor.Contains('id="comparison-direction"') -or !$Monitor.Contains('id="comparison-spread"') -or $Monitor.Contains('MA5m') -or $Monitor.Contains('真实账户 · 只读')) { throw 'Unexpected OPENAI monitor header' }
   $InventoryScript=(Invoke-WebRequest "$Base/assets/inventory-components.js").Content
   if (!$InventoryScript.Contains('window.InventoryComponents')) { throw 'Inventory component asset unavailable' }
+  if (!$InventoryScript.Contains('breakeven_exit') -or !$InventoryScript.Contains('group_loss_limit')) { throw 'Per-group exit details missing' }
   if (!$InventoryScript.Contains('entry_status') -or !$InventoryScript.Contains('同价加仓') -or !$InventoryScript.Contains('阶梯加仓') -or $InventoryScript.Contains("label:'方向'")) { throw 'Paired lot entry status column is missing or stale' }
   if (!$InventoryScript.Contains('daily-profit') -or $InventoryScript.Contains('最近成交')) { throw 'Daily profit chart missing or legacy fill table still present' }
   if (!$InventoryScript.Contains('daily-opportunities') -or !$InventoryScript.Contains('view.opportunities') -or !$InventoryScript.Contains('未抓住')) { throw 'K-line opportunity counts unavailable' }

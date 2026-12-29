@@ -45,6 +45,10 @@ pub struct LotNetProfit {
     /// Required contraction for this group's current stage, in spread units.
     pub take_profit_contraction: Option<Decimal>,
     pub exit_spread_ceiling: Option<Decimal>,
+    /// Costs have consumed the normal contraction floor. Rebound waived.
+    pub breakeven_exit: bool,
+    /// The independent loss budget is present only for enrolled lots.
+    pub group_loss_limit: Option<Decimal>,
     /// A tracked lot must also see its executable spread rebound to this value.
     pub trailing_rebound_spread: Option<Decimal>,
 }
@@ -379,6 +383,9 @@ fn unsent_close(s: &Snapshot) -> bool {
 /// Built once for a candidate batch. Unknown attribution blocks profit-taking,
 /// never the independent loss, liquidation or emergency reducing paths.
 pub(super) struct ProfitFunding {
+    /// Cash already earned/spent over the lifetime of each protected group.
+    /// Includes earlier partial exits and funding on the subsequently released size.
+    pub(super) stop_cash: BTreeMap<String, Decimal>,
     remaining: Option<BTreeMap<String, Decimal>>,
 }
 impl ProfitFunding {
@@ -387,18 +394,35 @@ impl ProfitFunding {
             && s.live_orphan.is_none() && !super::emergency_exit::active(s);
         // With no settlement cash flows there is nothing to allocate. This also
         // supports old ledgers which predate retained opening-fill detail.
-        if safe && s.funding_records.is_empty() {
-            return Self { remaining: Some(s.lots.iter().map(|l| (l.id.clone(), Decimal::ZERO)).collect()) };
+        let no_settlements = safe && s.funding_records.is_empty();
+        let zero_funding = || Some(s.lots.iter().map(|l| (l.id.clone(), Decimal::ZERO)).collect());
+        if no_settlements && s.group_stops.is_empty() {
+            return Self { stop_cash: BTreeMap::new(), remaining: zero_funding() };
         }
         let a = attribute_with_reservation(s, true);
-        Self { remaining: (safe && a.complete).then(|| a.groups.into_iter()
-            .map(|(id, b)| (id, b.iter().map(|x| x.remaining).sum())).collect()) }
+        let mut stop_cash = BTreeMap::new();
+        if safe && a.complete {
+            for id in s.group_stops.keys() {
+                if let Some(pair) = a.groups.get(id) {
+                    stop_cash.insert(id.clone(), pair.iter().map(|b| b.opening_cash + b.closing_cash + b.total).sum());
+                }
+            }
+        }
+        // Adding a protected lot must not disable the original zero-settlement
+        // profit path on a legacy ledger. Stop losses still require verified cash.
+        let remaining = if no_settlements { zero_funding() } else {
+            (safe && a.complete).then(|| a.groups.into_iter()
+                .map(|(id, b)| (id, b.iter().map(|x| x.remaining).sum())).collect())
+        };
+        Self { stop_cash, remaining }
+    }
+    pub(super) fn remaining(&self, lot: &Lot) -> Result<Decimal> {
+        self.remaining.as_ref().and_then(|m| m.get(&lot.id)).copied()
+            .ok_or_else(|| anyhow::anyhow!("group funding attribution unavailable; normal profit exit waiting"))
     }
     pub fn slice(&self, lot: &Lot, qty: i64) -> Result<Decimal> {
         ensure!(qty > 0 && qty <= lot.units, "invalid profit funding slice");
-        let remaining = self.remaining.as_ref().and_then(|m| m.get(&lot.id))
-            .ok_or_else(|| anyhow::anyhow!("group funding attribution unavailable; normal profit exit waiting"))?;
-        Ok(*remaining * Decimal::from(qty) / Decimal::from(lot.units))
+        Ok(self.remaining(lot)? * Decimal::from(qty) / Decimal::from(lot.units))
     }
 }
 
@@ -628,14 +652,18 @@ impl AccountingCache {
                 let b = a.groups.get(&lot.id);
                 let total = a.complete.then(|| b.map_or(Decimal::ZERO, |b| b.iter().map(|x| x.total).sum()));
                 let remaining = a.complete.then(|| b.map_or(Decimal::ZERO, |b| b.iter().map(|x| x.remaining).sum()));
-                let rebound = strategy::trailing_exit::rebound_spread(s, lot);
-                let target = (s.config.exit_policy == ExitPolicy::PerGroup).then(|| {
-                    if rebound.is_some() { strategy::trailing_exit::FLOOR }
-                    else { strategy::group_profit_target(&s.config, lot, now) }
-                });
+                let cost = remaining.and_then(|paid| strategy::trailing_exit::cost_per_unit(s, lot, books, paid));
+                let breakeven_exit = cost.is_some_and(|c| c >= strategy::trailing_exit::FLOOR);
+                let rebound = if breakeven_exit { None } else { strategy::trailing_exit::rebound_spread(s, lot) };
+                let target = if s.config.moving_spread {
+                    cost.map(|c| c.max(strategy::trailing_exit::FLOOR))
+                } else {
+                    (s.config.exit_policy == ExitPolicy::PerGroup).then(|| strategy::group_profit_target(&s.config, lot, now))
+                };
                 LotNetProfit { lot_id: lot.id.clone(), settled_funding: total, remaining_funding: remaining,
                     take_profit_contraction: target, exit_spread_ceiling: target.map(|t| lot.entry_spread - t),
-                    trailing_rebound_spread: rebound,
+                    breakeven_exit, trailing_rebound_spread: rebound,
+                    group_loss_limit: s.group_stops.contains_key(&lot.id).then_some(strategy::group_stop::LIMIT),
                     estimated_exit_net: remaining.and_then(|funding| estimate_lot(s, lot, books, now, funding).ok()) }
             }).collect(),
         }
@@ -644,7 +672,11 @@ impl AccountingCache {
 
 fn estimate_lot(s: &Snapshot, lot: &Lot, books: &[Book; 2], now: u64, funding: Decimal) -> Result<Decimal> {
     let opening = lot.entry_net_spread.ok_or_else(|| anyhow::anyhow!("opening costs unavailable"))?;
-    let mut net = s.config.quantity(lot.units) * opening + funding;
+    Ok(s.config.quantity(lot.units) * opening + funding + estimate_close_cash(s, lot, books, now)?)
+}
+
+pub(super) fn estimate_close_cash(s: &Snapshot, lot: &Lot, books: &[Book; 2], now: u64) -> Result<Decimal> {
+    let mut net = Decimal::ZERO;
     for venue in [Venue::Lighter, Venue::Entropy] {
         let book = &books[venue.index()];
         book.validate(now, s.config.book_max_age_ms)?;
