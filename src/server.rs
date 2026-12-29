@@ -298,7 +298,7 @@ async fn health(State(host): State<Host>, h: HeaderMap) -> Json<Value> {
 async fn status(State(app): State<App>, h: HeaderMap) -> Json<Value> {
     if local(&h, app.port).is_err() { return Json(json!({"ok":false,"error":"只允许本机访问"})); }
     let s = app.inner.lock().await;
-    let view = s.service.as_ref().map(InventoryService::status);
+    let view = s.service.as_ref().map(|svc| svc.status_with_ticket(s.manual_ticket.as_ref().map(|t| &t.quote)));
     let rules = view.as_ref().map(|v| &v.snapshot.config).or(s.settings.as_ref().map(|x| &x.strategy)).map(crate::build_info::rules_fingerprint);
     let mut result=json!({"ok":true,"data":{
         "view":view,"csrf":app.token.as_str(),
@@ -423,7 +423,7 @@ async fn manual_action(app: &App, r: &Request) -> Result<Value> {
     let message = if quote.adding {
         "手动加仓已受理，正在核对行情和账户。请以双腿成交结果为准。"
     } else {
-        "手动请求已受理，等待连续 3 秒确认和风控检查。请以双腿成交结果为准。"
+        "手动开仓已受理，正在核对行情和账户。请以双腿成交结果为准。"
     };
     service.control(r.id.clone(), Control::ManualEntry { quote }).await?;
     Ok(json!({"accepted":true,"message":message}))
@@ -899,7 +899,7 @@ mod account_host_tests {
         r.command = "manual_entry".into();
         for (adding, correct, wrong) in [(false, "MANUAL_OPEN_ONE", "MANUAL_ADD_ONE"), (true, "MANUAL_ADD_ONE", "MANUAL_OPEN_ONE")] {
             quote.adding = adding;
-            quote.minimum_spread = quote.protected_spread - if adding { Decimal::ONE } else { Decimal::ZERO };
+            quote.minimum_spread = (quote.protected_spread - Decimal::ONE).max(Decimal::from(5));
             let issue = |slot: &mut Option<ManualTicket>| {
                 let response = ManualTicket::issue(slot, quote.clone(), now);
                 assert_eq!(response["quote"]["adding"], adding);

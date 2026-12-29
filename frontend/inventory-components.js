@@ -29,8 +29,6 @@
     const p=row.profit;
     if(p?.exit_spread_ceiling==null)return '等待后台计算';
     if(row.movingSpread){
-      if(p.breakeven_exit===true)
-        return `保本退出，平仓价差需低于约 ${amount(p.exit_spread_ceiling)}。按保护价扣除手续费和资金费后净收益为正即可，不等反弹。`;
       if(p.trailing_rebound_spread!=null)
         return `平仓价差反弹到 ${amount(p.trailing_rebound_spread)} 且收窄至少 ${amount(p.take_profit_contraction)}，净收益为正才平仓。`;
       return `平仓价差降至 ${amount(p.exit_spread_ceiling)} 时启动移动止盈。`;
@@ -122,7 +120,7 @@
           {key:'entry_spread', label:'开仓价差', width:11, numeric:true, value:r => amount(r.entry_spread)},
           {key:'take_profit_contraction', label:'当前需收窄', width:12, numeric:true, value:r => ({
             text:amount(r.profit?.take_profit_contraction),
-            title:targetTitle(r)+(number(r.profit?.group_loss_limit)>0?` 本组预计净亏损达到 ${amount(r.profit.group_loss_limit)} 时触发止损。`:'')}),
+            title:targetTitle(r)}),
             title:'每组独立计算所需的价差收窄幅度，单位为 U / 份'},
           {key:'remaining_funding', label:'资金费净收支', width:14, numeric:true, value:r => profit(r.profit?.remaining_funding),
             title:'分摊给剩余持仓的已结算资金费：收入为正，支出为负'},

@@ -45,10 +45,6 @@ pub struct LotNetProfit {
     /// Required contraction for this group's current stage, in spread units.
     pub take_profit_contraction: Option<Decimal>,
     pub exit_spread_ceiling: Option<Decimal>,
-    /// Costs have consumed the normal contraction floor. Rebound waived.
-    pub breakeven_exit: bool,
-    /// The independent loss budget is present only for enrolled lots.
-    pub group_loss_limit: Option<Decimal>,
     /// A tracked lot must also see its executable spread rebound to this value.
     pub trailing_rebound_spread: Option<Decimal>,
 }
@@ -98,8 +94,6 @@ struct Bucket {
     closing_units: i64,
     opening_cash: Decimal,
     closing_cash: Decimal,
-    // For lifetime group risk only. Closed P&L already counts the bridge separately.
-    minimum_net: Decimal,
 }
 impl Bucket {
     fn fill(&mut self, signed: i64) {
@@ -135,6 +129,8 @@ struct ClosedPortion {
 struct CloseHistory {
     portions: BTreeMap<String, BTreeMap<String, ClosedPortion>>,
     repair_funding: BTreeMap<String, Decimal>,
+    minimum_lot: Option<String>,
+    minimum_total: Decimal,
     days: BTreeMap<u64, Decimal>,
 }
 
@@ -193,8 +189,6 @@ struct MinimumExposure {
     units: i64,
     cash: Decimal,
     funding: Decimal,
-    last_lot: Option<String>,
-    allocated: Decimal,
 }
 
 fn owns(order: &str, operation: &str) -> bool {
@@ -385,9 +379,6 @@ fn unsent_close(s: &Snapshot) -> bool {
 /// Built once for a candidate batch. Unknown attribution blocks profit-taking,
 /// never the independent loss, liquidation or emergency reducing paths.
 pub(super) struct ProfitFunding {
-    /// Cash already earned/spent over the lifetime of each protected group.
-    /// Includes earlier partial exits and funding on the subsequently released size.
-    pub(super) stop_cash: BTreeMap<String, Decimal>,
     remaining: Option<BTreeMap<String, Decimal>>,
 }
 impl ProfitFunding {
@@ -396,35 +387,18 @@ impl ProfitFunding {
             && s.live_orphan.is_none() && !super::emergency_exit::active(s);
         // With no settlement cash flows there is nothing to allocate. This also
         // supports old ledgers which predate retained opening-fill detail.
-        let no_settlements = safe && s.funding_records.is_empty();
-        let zero_funding = || Some(s.lots.iter().map(|l| (l.id.clone(), Decimal::ZERO)).collect());
-        if no_settlements && s.group_stops.is_empty() {
-            return Self { stop_cash: BTreeMap::new(), remaining: zero_funding() };
+        if safe && s.funding_records.is_empty() {
+            return Self { remaining: Some(s.lots.iter().map(|l| (l.id.clone(), Decimal::ZERO)).collect()) };
         }
         let a = attribute_with_reservation(s, true);
-        let mut stop_cash = BTreeMap::new();
-        if safe && a.complete {
-            for id in s.group_stops.keys() {
-                if let Some(pair) = a.groups.get(id) {
-                    stop_cash.insert(id.clone(), pair.iter().map(|b| b.opening_cash + b.closing_cash + b.total + b.minimum_net).sum());
-                }
-            }
-        }
-        // Adding a protected lot must not disable the original zero-settlement
-        // profit path on a legacy ledger. Stop losses still require verified cash.
-        let remaining = if no_settlements { zero_funding() } else {
-            (safe && a.complete).then(|| a.groups.into_iter()
-                .map(|(id, b)| (id, b.iter().map(|x| x.remaining).sum())).collect())
-        };
-        Self { stop_cash, remaining }
-    }
-    pub(super) fn remaining(&self, lot: &Lot) -> Result<Decimal> {
-        self.remaining.as_ref().and_then(|m| m.get(&lot.id)).copied()
-            .ok_or_else(|| anyhow::anyhow!("group funding attribution unavailable; normal profit exit waiting"))
+        Self { remaining: (safe && a.complete).then(|| a.groups.into_iter()
+            .map(|(id, b)| (id, b.iter().map(|x| x.remaining).sum())).collect()) }
     }
     pub fn slice(&self, lot: &Lot, qty: i64) -> Result<Decimal> {
         ensure!(qty > 0 && qty <= lot.units, "invalid profit funding slice");
-        Ok(self.remaining(lot)? * Decimal::from(qty) / Decimal::from(lot.units))
+        let remaining = self.remaining.as_ref().and_then(|m| m.get(&lot.id))
+            .ok_or_else(|| anyhow::anyhow!("group funding attribution unavailable; normal profit exit waiting"))?;
+        Ok(*remaining * Decimal::from(qty) / Decimal::from(lot.units))
     }
 }
 
@@ -514,10 +488,10 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 cash_left -= part;
                 let funding_before = b.remaining;
                 b.fill(take * f.side.sign());
-                if result.minimum.venue == Some(f.venue) && result.minimum.units != 0 {
-                    result.minimum.last_lot = Some(a.lot_id.clone());
-                }
                 if let Some(history) = &mut result.history {
+                    if result.minimum.venue == Some(f.venue) && result.minimum.units != 0 {
+                        history.minimum_lot = Some(a.lot_id.clone());
+                    }
                     let repair = history.repair_funding.remove(&a.lot_id).unwrap_or_default();
                     let p = history.portion(&a.lot_id, if forced.is_some() { "" } else { op });
                     p.units[i] += take;
@@ -542,19 +516,14 @@ fn apply_fill(f: &Fill, s: &Snapshot, ids: &BTreeSet<String>, result: &mut Attri
                 extra.units += left * f.side.sign();
                 extra.cash += cash_left;
                 if extra.units == 0 {
-                    // The minimum bucket is cumulative across recoveries. Assign
-                    // each completed bridge once, including its funding and fees.
-                    let total = extra.cash + extra.funding;
-                    let delta = total - extra.allocated;
-                    extra.allocated = total;
-                    let last_lot = extra.last_lot.take();
-                    if let Some(lot) = &last_lot {
-                        result.groups.get_mut(lot).unwrap()[i].minimum_net += delta;
-                    }
                     if let Some(history) = &mut result.history {
+                        // The minimum bucket is cumulative across recoveries.
+                        let total = extra.cash + extra.funding;
+                        let delta = total - history.minimum_total;
+                        history.minimum_total = total;
                         // A final top-up retry can cross midnight after the original units
                         // sold. Keep the last allocation and its recovery in the same day.
-                        if let Some(lot) = last_lot {
+                        if let Some(lot) = history.minimum_lot.take() {
                             let p = history.portion(&lot, if extra.emergency { "" } else { &extra.operation });
                             p.cash += delta;
                             p.completed_ms = p.completed_ms.max(f.time_ms);
@@ -659,18 +628,14 @@ impl AccountingCache {
                 let b = a.groups.get(&lot.id);
                 let total = a.complete.then(|| b.map_or(Decimal::ZERO, |b| b.iter().map(|x| x.total).sum()));
                 let remaining = a.complete.then(|| b.map_or(Decimal::ZERO, |b| b.iter().map(|x| x.remaining).sum()));
-                let cost = remaining.and_then(|paid| strategy::trailing_exit::cost_per_unit(s, lot, books, paid));
-                let breakeven_exit = cost.is_some_and(|c| c >= strategy::trailing_exit::FLOOR);
-                let rebound = if breakeven_exit { None } else { strategy::trailing_exit::rebound_spread(s, lot) };
-                let target = if s.config.moving_spread {
-                    cost.map(|c| c.max(strategy::trailing_exit::FLOOR))
-                } else {
-                    (s.config.exit_policy == ExitPolicy::PerGroup).then(|| strategy::group_profit_target(&s.config, lot, now))
-                };
+                let rebound = strategy::trailing_exit::rebound_spread(s, lot);
+                let target = (s.config.exit_policy == ExitPolicy::PerGroup).then(|| {
+                    if rebound.is_some() { strategy::trailing_exit::FLOOR }
+                    else { strategy::group_profit_target(&s.config, lot, now) }
+                });
                 LotNetProfit { lot_id: lot.id.clone(), settled_funding: total, remaining_funding: remaining,
                     take_profit_contraction: target, exit_spread_ceiling: target.map(|t| lot.entry_spread - t),
-                    breakeven_exit, trailing_rebound_spread: rebound,
-                    group_loss_limit: s.group_stops.contains_key(&lot.id).then_some(strategy::group_stop::LIMIT),
+                    trailing_rebound_spread: rebound,
                     estimated_exit_net: remaining.and_then(|funding| estimate_lot(s, lot, books, now, funding).ok()) }
             }).collect(),
         }
@@ -679,11 +644,7 @@ impl AccountingCache {
 
 fn estimate_lot(s: &Snapshot, lot: &Lot, books: &[Book; 2], now: u64, funding: Decimal) -> Result<Decimal> {
     let opening = lot.entry_net_spread.ok_or_else(|| anyhow::anyhow!("opening costs unavailable"))?;
-    Ok(s.config.quantity(lot.units) * opening + funding + estimate_close_cash(s, lot, books, now)?)
-}
-
-pub(super) fn estimate_close_cash(s: &Snapshot, lot: &Lot, books: &[Book; 2], now: u64) -> Result<Decimal> {
-    let mut net = Decimal::ZERO;
+    let mut net = s.config.quantity(lot.units) * opening + funding;
     for venue in [Venue::Lighter, Venue::Entropy] {
         let book = &books[venue.index()];
         book.validate(now, s.config.book_max_age_ms)?;

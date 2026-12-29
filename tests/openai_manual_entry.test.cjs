@@ -23,7 +23,7 @@ function fixture(adding=false,overrides={}){
     allowed:true,adding,confirming:false,reason:'',direction,outcome:''};
   const payload={profile:{...profile},live_build:true,vault_unlocked:true,process_dry_run:false,csrf:'mock',
     view:{snapshot,accounts,manual_entry:info}};
-  const quote={adding,direction,quantity:'0.0970',spread:'34.6',protected_spread:'33.95',minimum_spread:adding?'32.95':'33.95',margin:'50',
+  const quote={adding,direction,quantity:'0.0970',spread:'34.6',protected_spread:'33.95',minimum_spread:'32.95',margin:'50',
     leverage:3,slippage_bps:3,estimated_fee:'0.01349',expires_ms:now+15000};
   const posts=[],timers=[];
   const mock={preview:()=>({ok:true,data:{ticket:'single-use',quote}}),
@@ -114,8 +114,9 @@ test('preview is not a trade and only explicit confirmation posts one scoped tic
     assert.equal(f.$('manual-direction').textContent,adding?'多 Lighter / 空 Entropy':'空 Lighter / 多 Entropy');
     assert.equal(f.$('manual-quantity').textContent,'0.0970 份');
     assert.equal(f.$('manual-price').textContent,'34.60 U');
-    assert.equal(f.$('manual-floor').textContent,adding?'32.95 U':'33.95 U');
-    assert.match(f.$('manual-terms').textContent,adding?/立即复核.*1 U.*5 U/:/连续核验 3 秒/);
+    assert.equal(f.$('manual-floor').textContent,'32.95 U');
+    assert.match(f.$('manual-terms').textContent,/按预览份数立即复核.*1 U.*5 U/);
+    assert.equal(f.$('manual-confirm').disabled,false);
     assert.equal(f.$('manual-fee').textContent,'0.01 U');
     assert.equal(f.$('manual-slip').textContent,'0.03%');
     await Promise.all([f.submit(),f.submit(),f.preview()]);
@@ -127,7 +128,7 @@ test('preview is not a trade and only explicit confirmation posts one scoped tic
     assert.deepEqual(f.posts[1].body,{command:'manual_entry',id:'single-use',
       confirmation:adding?'MANUAL_ADD_ONE':'MANUAL_OPEN_ONE'});
     assert.equal(f.status.textContent,'请求已受理');
-    f.info.confirming=!adding;f.info.allowed=false;f.info.outcome=adding?'手动订单正在核对':'正在连续核对 3 秒行情';f.render();
+    f.info.confirming=true;f.info.allowed=false;f.info.outcome='手动订单正在核对';f.render();
     assert(f.button.disabled);assert.equal(f.status.textContent,f.info.outcome);
     f.info.confirming=false;f.info.allowed=true;f.info.outcome='手动订单已配对成交';f.render();
     assert.equal(f.status.textContent,f.info.outcome);
@@ -135,8 +136,9 @@ test('preview is not a trade and only explicit confirmation posts one scoped tic
   }
 });
 
-test('manual add pauses on stale or insufficient quotes without closing, extending or auto-confirming',async()=>{
-  const f=fixture(true);await f.preview();
+for(const adding of [false,true]){
+test(`manual ${adding?'add':'open'} pauses on stale or insufficient quotes without extending or auto-confirming`,async()=>{
+  const f=fixture(adding);await f.preview();
   f.tick(2000);f.render(false);
   assert(f.dialog.open&&f.$('manual-confirm').disabled);
   assert.equal(f.$('manual-terms').textContent,'等待两边有效报价');
@@ -152,19 +154,45 @@ test('manual add pauses on stale or insufficient quotes without closing, extendi
   assert.match(f.$('manual-confirm').textContent,/13s/);
   assert.equal(f.posts.length,1);
   await Promise.all([f.submit(),f.submit()]);assert.equal(f.posts.length,2);
-  const first=fixture();await first.preview();first.render(false);assert(!first.dialog.open);
 });
 
-test('manual add quotes must respect the minimum spread, including near 5 U',async()=>{
-  for(const minimum_spread of [undefined,'4.99','5','33.96','32.94']){
-    const f=fixture(true);f.quote.minimum_spread=minimum_spread;
+test(`manual ${adding?'add':'open'} applies the preview floor and reports a rejected request`,async()=>{
+  for(const minimum_spread of [undefined,'4.99','5','33.96','32.94','33.95']){
+    const f=fixture(adding);f.quote.minimum_spread=minimum_spread;
     await f.preview();assert(!f.dialog.open);assert.equal(f.posts.length,1);
   }
-  const f=fixture(true);Object.assign(f.quote,{spread:'6.01',protected_spread:'5.94',minimum_spread:'5'});
+  const f=fixture(adding);Object.assign(f.quote,{spread:'6.01',protected_spread:'5.94',minimum_spread:'5'});
   await f.preview();assert.equal(f.$('manual-floor').textContent,'5.00 U');
   f.mock.submit=()=>({ok:false,error:'保护价差低于预览底线'});
-  await f.submit();assert.match(f.status.textContent,/保护价差低于预览底线/);
+  await f.submit();assert.match(f.status.textContent,/未获确认.*保护价差低于预览底线/);
+  assert.equal(f.button.title,f.status.textContent);
   await f.submit();assert.equal(f.posts.length,2);
+});
+}
+
+test('a stale flat direction cannot close, replace or confirm a first-entry ticket',async()=>{
+  for(const changed of [false,true]){
+    const f=fixture();await f.preview();
+    f.info.direction='lighter_long';f.info.allowed=false;f.info.spread=null;f.render(false);
+    assert(f.dialog.open&&f.$('manual-confirm').disabled);
+    assert.equal(f.$('manual-direction').textContent,'空 Lighter / 多 Entropy');
+    await f.submit();assert.equal(f.posts.length,1);
+    f.info.allowed=true;f.info.spread='33.2';
+    if(!changed)f.info.direction='lighter_short';
+    f.render();assert.equal(f.dialog.open,!changed);
+    if(changed)assert.match(f.status.textContent,/交易方向已变化/);
+    await f.submit();assert.equal(f.posts.length,changed?1:2);
+  }
+});
+
+test('fresh first-entry preview supersedes the earlier monitor quote and needs one explicit confirmation',async()=>{
+  const f=fixture();f.info.spread='30';f.render();
+  await f.preview();assert(f.dialog.open&&!f.$('manual-confirm').disabled);
+  await f.submit();
+  assert.equal(f.posts.length,2);assert.equal(f.posts[1].body.confirmation,'MANUAL_OPEN_ONE');
+  f.info.outcome='手动订单未形成新持仓，请核对账户状态';f.render();
+  assert.equal(f.status.textContent,f.info.outcome);
+  f.tick(4000);assert.equal(f.posts.length,2);
 });
 
 test('cancel, Escape, disconnect, stale or changed account, quote expiry all invalidate the preview',async()=>{
@@ -203,4 +231,17 @@ test('blocked admission never posts and ambiguous submission never retries',asyn
   await f.preview();await f.submit();
   assert.match(f.status.textContent,/勿重复提交/);assert(f.button.disabled);
   await f.preview();f.tick(9000);f.render();assert.equal(f.posts.length,2);
+});
+
+test('a previous fill cannot masquerade as the outcome of another manual request',async()=>{
+  const f=fixture(true);
+  f.info.outcome='手动订单已配对成交';f.render();
+  f.mock.submit=()=>{throw new Error('连接中断')};
+  await f.preview();await f.submit();f.render();
+  assert.match(f.status.textContent,/未获确认/);
+  f.tick(8500);f.render();
+  assert.doesNotMatch(f.status.textContent,/已配对成交/);
+  f.info.outcome='本次手动请求已超时，未下单';f.render();
+  assert.equal(f.status.textContent,f.info.outcome);
+  assert.equal(f.posts.length,2);
 });

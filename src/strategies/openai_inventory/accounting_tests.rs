@@ -142,9 +142,6 @@ fn parallel_close_counts_only_original_deficit_after_entropy_minimum_recovery() 
     let r = AccountingCache::default().report(&s, &books(JAN_1_BEIJING+4), JAN_1_BEIJING+4);
     assert_eq!(r.closed_net_profit, Some(d("0.334")));
     assert_eq!(r.daily_profit.unwrap().values[6], d("0.334"));
-    s.group_stops.insert("held".into(), false);
-    // 0.334 already closed + 0.05 * 12 still held - 0.01 remaining funding.
-    assert_eq!(ProfitFunding::new(&s).stop_cash["held"], d("0.924"));
 }
 
 #[test]
@@ -350,10 +347,6 @@ fn minimum_close_replays_exact_cash_fees_and_late_funding_without_charging_held_
         < d("0.000000000000000000000001"));
     let mut restored: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
     record_funding(&mut restored, payment).unwrap();
-    for id in ["chosen","held"] { restored.group_stops.insert(id.into(), false); }
-    let net = ProfitFunding::new(&restored).stop_cash;
-    assert_eq!(net["chosen"], d("0.053")); // 0.017 closed + 0.003 * 12 remaining.
-    assert_eq!(net["held"], d("0.156")); // No bridge cost on the other lot.
     assert_eq!(report(&restored).closed_net_profit, r.closed_net_profit);
     close(&mut restored, "later", &[("held", 130)], 4000);
     assert_eq!(report(&restored).closed_net_profit, Some(d("0.108")));

@@ -203,7 +203,6 @@ db.close()
   if (!$Monitor.Contains('id="comparison-direction"') -or !$Monitor.Contains('id="comparison-spread"') -or $Monitor.Contains('MA5m') -or $Monitor.Contains('真实账户 · 只读')) { throw 'Unexpected OPENAI monitor header' }
   $InventoryScript=(Invoke-WebRequest "$Base/assets/inventory-components.js").Content
   if (!$InventoryScript.Contains('window.InventoryComponents')) { throw 'Inventory component asset unavailable' }
-  if (!$InventoryScript.Contains('breakeven_exit') -or !$InventoryScript.Contains('group_loss_limit')) { throw 'Per-group exit details missing' }
   if (!$InventoryScript.Contains('entry_status') -or !$InventoryScript.Contains('同价加仓') -or !$InventoryScript.Contains('阶梯加仓') -or $InventoryScript.Contains("label:'方向'")) { throw 'Paired lot entry status column is missing or stale' }
   if (!$InventoryScript.Contains('daily-profit') -or $InventoryScript.Contains('最近成交')) { throw 'Daily profit chart missing or legacy fill table still present' }
   if (!$InventoryScript.Contains('daily-opportunities') -or !$InventoryScript.Contains('view.opportunities') -or !$InventoryScript.Contains('未抓住')) { throw 'K-line opportunity counts unavailable' }

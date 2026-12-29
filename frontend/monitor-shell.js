@@ -12,7 +12,7 @@
       confirm=$('manual-confirm'),status=$('manual-status'),terms=$('manual-terms');
     const directions=new Map([['lighter_short','空 Lighter / 多 Entropy'],['lighter_long','多 Lighter / 空 Entropy']]);
     const trends=new Map([['rising','单边上涨'],['falling','单边下跌'],['sideways','震荡']]);
-    let state=null,request=null,notice=null,waitUntil=0;
+    let state=null,request=null,notice=null,waitUntil=0,priorReceipt=null;
     const numeric=x=>(typeof x==='number'||typeof x==='string'&&x.trim()!=='')&&Number.isFinite(Number(x));
     const price=ui.amount;
     const action=adding=>adding?'加仓':'开仓';
@@ -33,8 +33,10 @@
       if(!state)return;
       const now=Date.now(),m=state.info;
       if(request&&!request.sending){
+        // A flat account can report its previous ledger direction while one
+        // book is unavailable. Never replace the direction on a live ticket.
         if(!current()||request.key!==state.key)cancel('账户或持仓已变化，请重新预览');
-        else if(!m.adding&&!ready())cancel(state.reason+'，请重新预览');
+        else if((m.adding||ready())&&request.direction!==m.direction)cancel('交易方向已变化，请重新预览');
         else if(request.quote){
           const q=request.quote,seconds=Math.ceil((q.expires_ms-now)/1000);
           if(seconds<=0)cancel('报价已过期，请重新预览');
@@ -42,22 +44,22 @@
             // Keep the original ticket and deadline through short quote gaps.
             // A recovery only re-enables the button. It never confirms for the user.
             const blocked=!ready()?state.reason:
-              q.adding&&Number(m.spread)<Number(q.minimum_spread)?'当前价差低于最低允许价差':'';
+              request.previewState!==state&&Number(m.spread)<Number(q.minimum_spread)?'当前价差低于原单最低价差':'';
             confirm.disabled=!!blocked;
             confirm.textContent='确认实盘'+action(m.adding)+'（'+seconds+'s）';
-            const text=blocked||(q.adding?'确认后立即复核。原单保护价差最多回落 1 U，补差可再让 1 U，最低 5 U。':
-              '确认后连续核验 3 秒，满足保护条件才会下单。自动策略会继续运行。');
+            const text=blocked||'确认后按预览份数立即复核。原单保护价差最多回落 1 U，补差可再让 1 U，最低 5 U。';
             if(terms.textContent!==text)terms.textContent=text;
             terms.dataset.tone=blocked?'warn':'';
           }
         }
       }
       const waiting=m.confirming||now<waitUntil;
-      button.disabled=!!request||!ready()||waiting;
-      button.textContent=request?.sending?'提交中…':waiting?'确认中…':request?'正在预览…':'手动'+action(m.adding)+' 1 组';
-      button.title=button.disabled&&!request&&!waiting?(state.reason||'等待行情和账户更新'):'';
       if(notice&&now>=notice.until)notice=null;
-      const message=notice?.message||m.outcome||'';
+      button.disabled=!!request||!ready()||waiting;
+      button.textContent=request?.sending?'提交中…':waiting?'等待核对…':request?'正在预览…':'手动'+action(m.adding)+' 1 组';
+      button.title=waiting?(notice?.message||m.outcome||'等待订单核对'):
+        button.disabled&&!request?(state.reason||'等待行情和账户更新'):'';
+      const message=notice?.message||(priorReceipt?'':m.outcome)||'';
       if(status.textContent!==message)status.textContent=message;
       status.dataset.tone=notice?.warn?'warn':'';
     }
@@ -74,7 +76,7 @@
       const trend=$('entry-trend');
       trend.textContent=trends.get(m.trend)||'数据积累中';
       trend.dataset.trend=m.trend||'';
-      const key=JSON.stringify([payload.csrf,s.instance_id,s.sequence,m.direction,m.adding,s.lots?.map(l=>[l.id,l.units])]);
+      const key=JSON.stringify([payload.csrf,s.instance_id,s.sequence,m.adding,s.lots?.map(l=>[l.id,l.units])]);
       const eligible=payload.vault_unlocked===true&&m.confirming===false&&paired&&
         ['warming','running'].includes(s.status)&&!s.paused&&!s.stop_requested&&!s.pending&&
         typeof payload.csrf==='string'&&!!payload.csrf&&typeof root.crypto?.randomUUID==='function'&&
@@ -83,9 +85,13 @@
       const allowed=eligible&&m.allowed===true&&quotesFresh&&numeric(m.spread)&&Number(m.spread)>=5;
       const reason=allowed?'':m.reason||(!paired?'等待核对双边持仓':!eligible?'账户状态暂不支持手动交易':
         !quotesFresh||!numeric(m.spread)?'等待两边有效报价':'保护价差未达到开仓底线');
-      state={key,info:m,time:Date.now(),eligible,allowed,reason,csrf:payload.csrf};
-      if(m.confirming||m.outcome&&notice?.accepted&&m.outcome!==notice.previous){
-        waitUntil=0;notice=null;
+      state={key,info:m,sequence:s.sequence,time:Date.now(),eligible,allowed,reason,csrf:payload.csrf};
+      // An earlier fill can still be in the monitor cache. It cannot confirm
+      // a later request, especially if the second response was lost.
+      if(priorReceipt&&(m.confirming||m.outcome!==priorReceipt.outcome||s.sequence!==priorReceipt.sequence))priorReceipt=null;
+      if(m.confirming||m.outcome&&notice?.watch&&!priorReceipt){
+        if(m.confirming||notice?.accepted)waitUntil=0;
+        notice=null;
       }
       update();
     }
@@ -97,26 +103,28 @@
       if(!response.ok||!json.ok||!json.data)throw new Error(json.error||'未收到有效响应');
       return json.data;
     }
-    function validQuote(q){
-      return q&&q.adding===state.info.adding&&q.direction===state.info.direction&&
+    function validQuote(q,direction){
+      return q&&q.adding===state.info.adding&&q.direction===direction&&
         [q.spread,q.protected_spread,q.minimum_spread,q.quantity,q.margin,q.estimated_fee].every(numeric)&&
         Number(q.margin)===50&&q.leverage===3&&Number(q.quantity)>0&&Number(q.estimated_fee)>=0&&
         Number(q.protected_spread)>=5&&Number(q.spread)>=Number(q.protected_spread)&&
         Number(q.minimum_spread)>=5&&Number(q.minimum_spread)<=Number(q.protected_spread)&&
-        Math.abs(Number(q.minimum_spread)-Math.max(5,Number(q.protected_spread)-(q.adding?1:0)))<1e-8&&
+        Math.abs(Number(q.minimum_spread)-Math.max(5,Number(q.protected_spread)-1))<1e-8&&
         Number.isInteger(q.slippage_bps)&&q.slippage_bps>=1&&q.slippage_bps<=5&&
         Number.isSafeInteger(q.expires_ms)&&q.expires_ms>Date.now()&&q.expires_ms-Date.now()<=15000;
     }
     async function preview(){
       if(request||!ready()||Date.now()<waitUntil)return;
-      const attempt=request={key:state.key,previous:state.info.outcome};
+      const attempt=request={key:state.key,direction:state.info.direction};
       show();update();
       try{
         const {ticket,quote:q}=await post({command:'manual_preview',id:root.crypto.randomUUID()},state.csrf);
         if(request!==attempt)return;
-        if(!current()||attempt.key!==state.key||typeof ticket!=='string'||!ticket||!validQuote(q))
+        if(!current()||attempt.key!==state.key||typeof ticket!=='string'||!ticket||!validQuote(q,attempt.direction))
           throw new Error('报价已失效或账户发生变化，请重新预览');
-        Object.assign(attempt,{ticket,quote:q});
+        // The preview supersedes the monitor snapshot preceding it. Later
+        // polls can pause confirmation, never loosen the ticket's floor.
+        Object.assign(attempt,{ticket,quote:q,previewState:state});
         $('manual-title').textContent='手动'+action(q.adding)+' 1 组';
         $('manual-account').textContent=profile.label+' · 实盘';
         $('manual-direction').textContent=directions.get(q.direction);
@@ -136,18 +144,19 @@
       update();
       if(!dialog.open||!request?.quote||request.sending||!ready()||confirm.disabled)return;
       const attempt=request;
+      priorReceipt=state.info.outcome?{outcome:state.info.outcome,sequence:state.sequence}:null;
       attempt.sending=true;confirm.disabled=true;dialog.close();update();
       try{
         const result=await post({command:'manual_entry',id:attempt.ticket,
           confirmation:attempt.quote.adding?'MANUAL_ADD_ONE':'MANUAL_OPEN_ONE'},state.csrf);
         if(result.accepted!==true)throw new Error('请求状态待核对');
         show(result.message||'请求已受理，正在核验成交条件',false);
-        notice.accepted=true;notice.previous=attempt.previous;
+        notice.accepted=true;
       }catch(error){
-        show((error.message||'请求状态未知')+'。请核对订单，勿重复提交');
+        show('手动'+action(attempt.quote.adding)+'未获确认。'+(error.message||'请求状态未知')+'。请核对订单，勿重复提交');
       }finally{
         // Never retry a submission. The next account polls report its actual outcome.
-        request=null;waitUntil=Date.now()+8000;update();
+        notice.watch=true;request=null;waitUntil=Date.now()+8000;update();
       }
     }
     button.addEventListener('click',preview);

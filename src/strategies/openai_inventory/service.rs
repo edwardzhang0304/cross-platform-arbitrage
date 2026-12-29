@@ -295,7 +295,7 @@ impl InventoryService {
                         // Acknowledgement must describe the actor's committed state,
                         // including when a control arrives between market-data ticks.
                         {let mut v=output.write().unwrap();v.snapshot=state.clone();v.accounts=accounts.clone();v.submission_enabled=false;}
-                        if outcome.is_ok() && state.manual.immediate_add() {
+                        if outcome.is_ok() && state.manual.confirming() {
                             timer.reset_immediately();
                         }
                         let _=command.reply.send(outcome);
@@ -508,10 +508,10 @@ impl InventoryService {
                                     let evaluated=strategy::evaluate(&mut state,&decision_books,a,decision_now);
                                     decision_sample=Some((decision_now, decision_books));
                                     if let Some(operation)=evaluated? {
-                                        let manual_add = operation.action == Action::Open
-                                            && operation.level == manual_entry::LEVEL && !state.lots.is_empty();
+                                        let manual_order = operation.action == Action::Open
+                                            && operation.level == manual_entry::LEVEL;
                                         state.pending=Some(operation);store.commit(&state,decision_now,"operation_reserved")?;
-                                        if manual_add { timer.reset_immediately(); }
+                                        if manual_order { timer.reset_immediately(); }
                                     } else if !prior_loss_stop && state.loss_stop.is_some() {store.commit(&state,decision_now,"loss_limit_latched")?;}
                                     else if prior_entry_pause!=state.automatic_entry_pause.as_ref().map(|p|(p.active,p.cause)) {store.commit(&state,now,"automatic_entry_availability_changed")?;}
                                     else if state.last_sample_ms!=prior || state.decision_observation!=prior_decision {store.commit(&state,now,"sample")?;}
@@ -582,10 +582,11 @@ impl InventoryService {
         let books = self.manual_books.read().unwrap().clone();
         manual_entry::preview(&view.snapshot, &books, view.accounts.as_ref(), crate::domain::now_ms())
     }
-    pub fn status(&self) -> InventoryView {
+    pub fn status(&self) -> InventoryView { self.status_with_ticket(None) }
+    pub(crate) fn status_with_ticket(&self, ticket: Option<&manual_entry::Quote>) -> InventoryView {
         let mut view=self.view.read().unwrap().clone();
         let books = self.manual_books.read().unwrap().clone();
-        view.manual_entry=manual_entry::panel(&view.snapshot,&books,view.accounts.as_ref(),crate::domain::now_ms());
+        view.manual_entry=manual_entry::panel(&view.snapshot,&books,view.accounts.as_ref(),crate::domain::now_ms(),ticket);
         view.market_transport=self.transport.read().unwrap().clone();
         view
     }

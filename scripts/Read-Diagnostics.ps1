@@ -200,11 +200,6 @@ function Snapshot-View($s) {
     ledger=@(for ($i=0; $i -lt @($s.positions).Count; $i++) { [ordered]@{venue=@('lighter','entropy')[$i]; units=$s.positions[$i].units} })
     lots=@($s.lots | Select-Object @{Name='lot_ref';Expression={Ref $_.id}},level,units,opened_ms,entry_spread,@{Name='trailing_low';Expression={
       if ($null -ne $s.trailing_lows -and $_.id) { $s.trailing_lows.PSObject.Properties[$_.id].Value }
-    }},@{Name='group_stop_triggered';Expression={
-      if ($null -ne $s.group_stops -and $_.id) {
-        $triggered=$s.group_stops.PSObject.Properties[$_.id].Value
-        if ($triggered -is [bool]) { $triggered }
-      }
     }})
     sequence=$s.sequence; last_sample_ms=$s.last_sample_ms; last_action_ms=$s.last_action_ms; armed=$s.armed; first_armed=$s.first_armed
     direction=$s.direction; anchor=$s.anchor; entry_high_water=$s.entry_high_water; time_adds_used=$s.time_adds_used; last_open_completed=$s.last_open_completed
@@ -287,7 +282,7 @@ function Capture-Market($Profile) {
       sampling=($v.sampling | Select-Object ready,continuity_active,covered_ms,required_ms); directional_means=$v.directional_means; submission_enabled=$v.submission_enabled
       warning=(SafeText $v.transient_warning); lookup_note=(SafeText $v.order_lookup_note)
       funding_complete=$v.profit_accounting.funding_complete
-      profit_accounting=($v.profit_accounting | Select-Object closed_net_profit,settled_funding,unallocated_funding,funding_complete,@{Name='lots';Expression={@($_.lots | Select-Object lot_id,remaining_funding,estimated_exit_net,take_profit_contraction,exit_spread_ceiling,trailing_rebound_spread,breakeven_exit,group_loss_limit)}})
+      profit_accounting=($v.profit_accounting | Select-Object closed_net_profit,settled_funding,unallocated_funding,funding_complete,@{Name='lots';Expression={@($_.lots | Select-Object lot_id,remaining_funding,estimated_exit_net,take_profit_contraction,exit_spread_ceiling,trailing_rebound_spread)}})
       notifications=[ordered]@{saved=$d.notifications.saved; unlocked=$d.notifications.unlocked; delivery=($d.notifications.delivery | Select-Object enabled,pending,dropped,last_sent_ms,@{Name='error';Expression={SafeText $_.error}})}
     }
   } catch {

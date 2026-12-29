@@ -38,22 +38,13 @@ fn tick(s: &mut Snapshot, price: &str, t: u64) -> Option<Operation> {
 
 fn reserve(s: &mut Snapshot, price: &str, start: u64, trace: &mut Vec<Value>) -> Operation {
     let q = request(s,price,start);
-    for seconds in 0..=3 {
-        let t = start + seconds * 1000;
-        let op = tick(s,price,t);
-        trace.push(json!({"manual":q,"at":t,"reservation":op,"direction":s.direction,"ids":s.manual_entry_ids}));
-        if !q.adding && seconds < 3 {
-            assert!(op.is_none() && s.manual.confirming(),"{:?}",s.manual);
-            continue;
-        }
-        let op = op.unwrap();
-        assert_eq!((op.action,op.level,op.requested_units),(Action::Open,LEVEL,q.units));
-        assert_eq!(op.min_entry_spread,Some(q.minimum_spread));
-        assert_eq!(q.minimum_spread,if q.adding { q.protected_spread - Decimal::ONE } else { q.protected_spread });
-        assert!(!s.manual.confirming() && !s.manual_entry_ids.contains(&op.id));
-        return op;
-    }
-    unreachable!()
+    let op = tick(s,price,start).expect("one immediate manual reservation");
+    trace.push(json!({"manual":q,"at":start,"reservation":op,"direction":s.direction,"ids":s.manual_entry_ids}));
+    assert_eq!((op.action,op.level,op.requested_units),(Action::Open,LEVEL,q.units));
+    assert_eq!(op.min_entry_spread,Some(q.minimum_spread));
+    assert_eq!(q.minimum_spread,(q.protected_spread - Decimal::ONE).max(Decimal::from(5)));
+    assert!(!s.manual.confirming() && !s.manual_entry_ids.contains(&op.id));
+    op
 }
 
 // Narrow both books symmetrically to leave the common order quantity fixed.
@@ -72,8 +63,8 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
     let mut s = seed(mode,dir);
     let mut trace = vec![];
     for (i,price) in ["30","36"].into_iter().enumerate() {
-        if i == 1 {
-            let now = NOW + 4000;
+        {
+            let now = NOW + i as u64 * 4000;
             let q = preview(&s,&books(&s,price,now),Some(&accounts(&s,now)),now).unwrap();
             for (cents,t,ok) in [(100,now,true),(101,now,false),(0,q.expires_ms,false)] {
                 let mut next = s.clone();
@@ -83,7 +74,7 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
                 assert_eq!(accepted,ok);
                 let op = if accepted { strategy::evaluate(&mut next,&b,&a,t).unwrap() } else { None };
                 assert_eq!(op.is_some(),ok);
-                trace.push(json!({"manual_add":q,"narrowed_cents":cents,"at":t,"accepted":accepted,"reservation":op}));
+                trace.push(json!({"manual_preview":q,"narrowed_cents":cents,"at":t,"accepted":accepted,"reservation":op}));
             }
         }
         let op = reserve(&mut s,price,NOW+i as u64*4000,&mut trace);
@@ -108,7 +99,7 @@ pub(crate) fn trace(mode: Mode, dir: Direction) -> Vec<Value> {
 }
 
 #[test]
-fn add_uses_the_first_new_decision_without_borrowing_a_tick_or_rebasing_the_floor() {
+fn confirmed_add_uses_fresh_books_without_advancing_automatic_clocks_or_rebasing_the_floor() {
     for dir in [Direction::LighterLong,Direction::LighterShort] {
         let mut s=seed(Mode::Paper,dir);
         let first=reserve(&mut s,"30",NOW,&mut vec![]);
@@ -130,11 +121,9 @@ fn add_uses_the_first_new_decision_without_borrowing_a_tick_or_rebasing_the_floo
 
         accept(&mut s,&q,&lower,Some(&a),now+1).unwrap();
         let previous=s.decision_observation;
-        assert!(strategy::evaluate(&mut s,&lower,&a,now+2).unwrap().is_none());
-        assert!(strategy::evaluate(&mut s,&lower,&a,now+1000).unwrap().is_none());
+        let op=strategy::evaluate(&mut s,&lower,&a,now+2).unwrap().unwrap();
         assert_eq!(s.decision_observation,previous);
         let next=narrowed(&s,"36",100,now+1001);
-        let op=strategy::evaluate(&mut s,&next,&a,now+1001).unwrap().unwrap();
         assert_eq!(op.level,LEVEL);
         assert_eq!(op.min_entry_spread,Some(q.protected_spread-Decimal::ONE));
         s.pending=Some(op.clone());
@@ -177,6 +166,27 @@ fn manual_add_keeps_entry_floor_quantity_slippage_and_expiry_checks() {
 }
 
 #[test]
+fn manual_preview_tier_remains_a_ceiling_when_intermediate_depth_improves() {
+    let mut s = seed(Mode::Paper,Direction::LighterShort);
+    let a = accounts(&s,NOW);
+    let mut deep = books(&s,"30",NOW);
+    let mut shallow = deep.clone();
+    shallow[1].asks[0].units = 1;
+    shallow[1].asks.push(Level{price: Decimal::new(10002,2), units:1_000_000});
+    let q = preview(&s,&shallow,Some(&a),NOW).unwrap();
+    assert_eq!(q.slippage_bps,2);
+    accept(&mut s,&q,&deep,Some(&a),NOW).unwrap();
+    let op = strategy::evaluate(&mut s,&deep,&a,NOW).unwrap().unwrap();
+    assert_eq!(op.entry_slippage_bps,Some(2));
+    assert!(revalidate(&s,&op,&shallow,NOW).is_ok());
+    let mut wrong = op.clone();
+    wrong.min_entry_spread = Some(Decimal::from(5));
+    assert!(revalidate(&s,&wrong,&shallow,NOW).is_err());
+    deep[1].received_ms = 0;
+    assert!(revalidate(&s,&op,&deep,NOW).is_err());
+}
+
+#[test]
 fn manual_opens_and_adds_keep_the_clock_without_advancing_the_grid() {
     for dir in [Direction::LighterLong, Direction::LighterShort] {
         assert_eq!(trace(Mode::Live,dir),trace(Mode::Paper,dir));
@@ -184,7 +194,7 @@ fn manual_opens_and_adds_keep_the_clock_without_advancing_the_grid() {
 }
 
 #[test]
-fn confirmation_cannot_survive_pause_reprice_expiry_gap_restart_or_a_new_order() {
+fn confirmation_cannot_survive_pause_reprice_expiry_stale_books_restart_or_a_new_order() {
     let s = seed(Mode::Paper,Direction::LighterShort);
     let a = accounts(&s,NOW);
     let b = books(&s,"30",NOW);
@@ -195,24 +205,20 @@ fn confirmation_cannot_survive_pause_reprice_expiry_gap_restart_or_a_new_order()
     for t in [NOW-1,q.expires_ms] {
         assert!(accept(&mut changed,&q,&b,Some(&a),t).is_err());
     }
-    for case in ["pause","cancel","price","gap","restart","timeout","frozen","expiry"] {
+    for case in ["pause","cancel","price","stale","restart","timeout","expiry"] {
         let mut next = s.clone();
         request(&mut next,"30",NOW);
-        assert!(tick(&mut next,"30",NOW).is_none());
         match case {
             "pause" => { next.paused = true; expire(&mut next,NOW+1); }
             "cancel" => cancel(&mut next,NOW+1,"停止"),
-            "price" => assert!(tick(&mut next,"29.99",NOW+1000).is_none()),
-            "gap" => assert!(tick(&mut next,"30",NOW+2100).is_none()),
+            "price" => assert!(tick(&mut next,"28.98",NOW+1000).is_none()),
+            "stale" => {
+                let mut stale=b.clone();
+                stale[0].received_ms=0;
+                assert!(strategy::evaluate(&mut next,&stale,&a,NOW+1).is_err());
+            }
             "restart" => next = serde_json::from_value(serde_json::to_value(next).unwrap()).unwrap(),
             "timeout" => expire(&mut next,NOW+CONFIRM_TIMEOUT_MS),
-            "frozen" => {
-                for ms in [1000,2000,3000] {
-                    let _ = strategy::evaluate(&mut next,&b,&a,NOW+ms);
-                    assert!(next.pending.is_none() && next.sequence == s.sequence);
-                }
-                expire(&mut next,NOW+CONFIRM_TIMEOUT_MS);
-            }
             "expiry" => expire(&mut next,NOW-1),
             _ => unreachable!(),
         }
@@ -241,7 +247,7 @@ fn manual_never_bypasses_protection_and_only_appears_on_the_target_profile() {
             "stopped" => x.status=Status::Stopped,
             "paused" => x.paused=true,
             "stop" => x.stop_requested=true,
-            "profile" => { x.config.set_initial_capital(1).unwrap();assert!(panel(&x,&b,Some(&a),NOW).is_none()); }
+            "profile" => { x.config.set_initial_capital(1).unwrap();assert!(panel(&x,&b,Some(&a),NOW,None).is_none()); }
             "rollback" => x.consecutive_rollbacks=3,
             "limit" => {
                 let op=reserve(&mut x,"30",NOW,&mut vec![]);
@@ -282,7 +288,7 @@ async fn unsent_orders_are_not_replayed_and_submitted_orders_finish_reconciliati
             let mut a=a.clone();
             match scenario {
                 "restart" => x=serde_json::from_value(serde_json::to_value(x).unwrap()).unwrap(),
-                "reprice" => b=books(&x,"29.99",t),
+                "reprice" => b=narrowed(&x,"30",101,t),
                 "funding" => x.funding_synced_ms=t-90_001,
                 "stop" => x.stop_requested=true,
                 "funds" => a[0].free_margin=Decimal::ZERO,
@@ -291,6 +297,9 @@ async fn unsent_orders_are_not_replayed_and_submitted_orders_finish_reconciliati
             }
             execution::advance_with_hedge_evidence(&mut x,&mut db,&workers,&b,t,Some(&a)).await.unwrap();
             assert!(x.pending.is_none() && x.fills.is_empty() && x.manual_entry_ids.is_empty(),"{scenario}");
+            if matches!(scenario,"reprice"|"funds"|"stop"|"funding"|"timeout") {
+                assert!(x.manual.outcome(&x,t).contains("未下单"), "{scenario}");
+            }
         }
         execution::advance_with_hedge_evidence(&mut s,&mut db,&workers,&b,t,Some(&a)).await.unwrap();
         assert_eq!(s.pending.as_ref().unwrap().first_filled,op.requested_units);
@@ -318,7 +327,7 @@ fn falling_market_panel_uses_the_same_closed_bars_no_breakout_and_trailing_exit_
     for dir in [Direction::LighterLong,Direction::LighterShort] {
         let mut s=seed(Mode::Paper,dir);
         falling(&mut s);
-        let p=panel(&s,&books(&s,"30",NOW),Some(&accounts(&s,NOW)),NOW).unwrap();
+        let p=panel(&s,&books(&s,"30",NOW),Some(&accounts(&s,NOW)),NOW,None).unwrap();
         assert_eq!(p.trend,Some("falling"));
         assert_eq!((p.low,p.high,p.first_threshold),(Some(24.into()),Some(40.into()),Some(Decimal::new(368,1))));
         assert!(p.allowed && !p.adding);
@@ -344,7 +353,7 @@ fn falling_market_panel_uses_the_same_closed_bars_no_breakout_and_trailing_exit_
 }
 
 #[test]
-fn manual_confirmation_starts_from_zero_when_automatic_confirmation_was_already_underway() {
+fn manual_confirmation_replaces_pending_automatic_signal_with_one_order() {
     let mut s=seed(Mode::Paper,Direction::LighterLong);
     falling(&mut s);
     for i in 0..3 { assert!(tick(&mut s,"39",NOW+i*1000).is_none()); }

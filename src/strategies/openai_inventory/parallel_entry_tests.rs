@@ -206,16 +206,16 @@ impl Run {
         };
         s.status = Status::Running;
         s.funding_synced_ms = now - 3000;
-        let b = quotes(&s, "30", now - 3000);
+        // Authorize the same protected 30 U floor as the original execution
+        // scenarios, using the full 1 U manual allowance before dispatch.
+        let preview = quotes(&s, "31", now - 3000);
         let a = accounts(&s, now - 3000);
-        let q = manual_entry::preview(&s, &b, Some(&a), now - 3000).unwrap();
-        manual_entry::accept(&mut s, &q, &b, Some(&a), now - 3000).unwrap();
-        for t in [now - 3000, now - 2000, now - 1000, now] {
-            let b = quotes(&s, "30", t);
-            let a = accounts(&s, t);
-            s.pending = strategy::evaluate(&mut s, &b, &a, t).unwrap();
-            assert_eq!(s.pending.is_some(), t == now);
-        }
+        let q = manual_entry::preview(&s, &preview, Some(&a), now - 3000).unwrap();
+        let b = quotes(&s, "30", now);
+        let a = accounts(&s, now);
+        manual_entry::accept(&mut s, &q, &b, Some(&a), now).unwrap();
+        s.pending = strategy::evaluate(&mut s, &b, &a, now).unwrap();
+        assert_eq!(s.pending.as_ref().unwrap().created_ms, now);
         s
     }
 
@@ -324,6 +324,54 @@ async fn parallel_originals_share_strict_threshold_and_are_durable_before_either
         let mut blocked = Run::new(reverse, [vec![], vec![]]);
         blocked.tick("29.9").await;
         assert!(blocked.sent(0).is_empty() && blocked.sent(1).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn manual_open_then_add_survives_rounding_boundary_without_resizing_or_resubmitting() {
+    for reverse in [false, true] {
+        let mut r = Run::new(reverse, [vec![Done(QTY)], vec![Done(QTY)]]);
+        r.tick("30").await;
+        r.tick("30").await;
+        r.assert_balanced(QTY);
+        for ex in &r.exchanges {
+            ex.lock().unwrap().script.push_back(Done(950));
+        }
+        let t = r.now.max(crate::domain::now_ms());
+        let a = accounts(&r.s, t);
+        let mut b = quotes(&r.s, "36", t);
+        for book in &mut b {
+            book.asks[0].price += Decimal::new(4094, 2);
+            book.bids[0].price += Decimal::new(4094, 2);
+        }
+        let q = manual_entry::preview(&r.s, &b, Some(&a), t).unwrap();
+        assert!(q.adding);
+        assert_eq!(q.units, 950);
+        // A 0.01 move on both sides changes the rounded 150 U order size,
+        // but the original 0.095 is still available at the original spread.
+        for book in &mut b {
+            book.asks[0].price += Decimal::new(1, 2);
+            book.bids[0].price += Decimal::new(1, 2);
+        }
+        assert_eq!(manual_entry::preview(&r.s, &b, Some(&a), t).unwrap().units, 940);
+        let mut thin = b.clone();
+        thin[0].asks[0].units = 940;
+        thin[0].bids[0].units = 940;
+        assert!(manual_entry::accept(&mut r.s, &q, &thin, Some(&a), t).is_err());
+        manual_entry::accept(&mut r.s, &q, &b, Some(&a), t).unwrap();
+        r.s.pending = strategy::evaluate(&mut r.s, &b, &a, t).unwrap();
+        assert_eq!(r.s.pending.as_ref().unwrap().requested_units, 950);
+        r.db.commit(&r.s, t, "operation_reserved").unwrap();
+        r.drive(b.clone(), t).await;
+        r.drive(b.clone(), t).await;
+        assert!(r.s.pending.is_none());
+        assert_eq!(r.s.lots.len(), 2);
+        assert_eq!(r.s.manual_entry_ids.len(), 2);
+        assert_eq!(r.s.paired_units(), QTY + 950);
+        assert!(manual_entry::accept(&mut r.s, &q, &b, Some(&a), t).is_err());
+        for i in 0..2 {
+            assert_eq!(r.sent(i).iter().map(|o| o.units).collect::<Vec<_>>(), [QTY, 950]);
+        }
     }
 }
 

@@ -189,7 +189,6 @@ fn finish(s:&mut Snapshot,now:u64)->Result<()> {
     if !lots.is_empty() {next.closed_lot_allocations.insert(e.id.clone(),lots.iter().map(|l|CloseAllocation{lot_id:l.id.clone(),units:l.units}).collect());}
     // All original paired ownership is retired only after authentic fills and actual flatness agree.
     next.closed_groups+=next.lots.len() as u64;
-    next.group_stops.clear();
     next.lots.clear();next.pending=None;next.anchor=None;next.last_open_completed=None;next.reset_time_quota();
     next.entry_high_water=None;
     next.time_add_rebased_ms=None;

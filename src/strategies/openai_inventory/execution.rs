@@ -644,6 +644,9 @@ pub(super) fn reserved_entry(s: &Snapshot) -> bool {
 
 pub fn cancel_unsent_entry(s: &mut Snapshot) -> bool {
     if !reserved_entry(s) { return false; }
+    if let Some(op) = s.pending.as_ref().filter(|p| p.level == manual_entry::LEVEL) {
+        s.manual.rejected(&op.id, crate::domain::now_ms(), "未下单，交易已暂停或处于风控保护中");
+    }
     s.pending = None;
     strategy::clear_entry_confirmation(s);
     s.reason = "unsent entry cancelled by risk control".into();
@@ -679,6 +682,9 @@ pub(super) fn defer_reserved_entry(s: &mut Snapshot, store: &mut Store, now: u64
     reason: String) -> Result<()> {
     ensure!(reserved_entry(s), "cannot discard an attempted order");
     let mut next = s.clone();
+    if let Some(op) = next.pending.as_ref().filter(|p| p.level == manual_entry::LEVEL) {
+        next.manual.rejected(&op.id, now, "未下单，发单前账户或保证金核对未通过");
+    }
     next.pending = None;
     next.reason = format!("开仓前复查暂缓：{reason}");
     let note = next.reason.clone();
@@ -784,7 +790,21 @@ pub(super) async fn advance_with_hedge_evidence(
         Ok((quote.tier, threshold))
     };
     let refreshed = (unsent_entry && s.loss_stop.is_none()).then(entry_ready);
-    if matches!(refreshed, Some(Err(_))) {
+    if let Some(Err(error)) = &refreshed {
+        if let Some(op) = s.pending.as_ref().filter(|p| p.level == manual_entry::LEVEL) {
+            let why = match error.to_string().as_str() {
+                "entry spread moved below threshold" | "paired protected limits no longer meet entry threshold"
+                    => "未下单，价差已跌破预览底线",
+                "entry intention expired" | "手动指令已失效" => "未下单，预览或确认已过期",
+                "每边数量已变，请重新预览" => "未下单，数量变化超出预览范围",
+                "manual slippage changed" | "depth exceeds protected execution price" | "insufficient depth"
+                    => "未下单，预览滑点内深度不足",
+                "book disconnected or stale" | "empty book" | "crossed book" => "未下单，发单前报价失效",
+                "资金费记录待核对" => "未下单，资金费记录待核对",
+                _ => "未下单，发单前交易条件已变化",
+            };
+            s.manual.rejected(&op.id, now, why);
+        }
         s.pending = None;
         s.previous_signal = None;
         s.previous_reverse_signal = None;
@@ -823,6 +843,9 @@ pub(super) async fn advance_with_hedge_evidence(
         });
         if let Err(error) = ownership {
             let mut next = s.clone();
+            if op.level == manual_entry::LEVEL {
+                next.manual.rejected(&op.id, now, "未下单，双边持仓或挂单待核对");
+            }
             next.pending = None;
             next.status = Status::NeedsAttention;
             next.reason = error.to_string();
